@@ -1194,7 +1194,7 @@ fn send_loop(
         }
         drain_count += 1;
         let drained = {
-            let mut send = |msg: Message| conn.send(&msg);
+            let mut send = |msg: Message| conn.send_with_heartbeat(&msg);
             let mut await_ack = |upto: u64| await_action_ack_live(&acks, &conn, upto);
             drain_action_journal(&engine, &mut send, &mut await_ack)
         };
@@ -1621,7 +1621,15 @@ fn flush_to_server(
     bus: &Option<Arc<MessageBus>>,
     gui_state: &Option<SharedState>,
 ) -> io::Result<()> {
+    // Local live actions become live-action records before anything is sent,
+    // so the wire carries a stamp newer than any tombstone the server may
+    // hold (mirrors server `flush_local_changes`; single batch stamp).
+    let rename_at = crate::ledger::now_ms();
     let renames = pending.take_renames();
+    let mut actions = pending.take_live();
+    actions.extend(renames.iter().map(|(_, to)| (to.clone(), rename_at)));
+    engine.record_live_actions(&actions);
+
     if !renames.is_empty() {
         debug!("filesync send: flushing {} rename(s)", renames.len());
     }
@@ -1631,6 +1639,7 @@ fn flush_to_server(
         conn.send_with_heartbeat(&Message::Rename {
             from: from.clone(),
             to: to.clone(),
+            action_ms: rename_at,
         })?;
         if let Some(ref gs) = gui_state {
             gs.write().begin_sync_activity();
@@ -1697,6 +1706,95 @@ fn flush_to_server(
         }
     }
 
+    Ok(())
+}
+
+fn send_paths_to_server(
+    engine: &Arc<SyncEngine>,
+    conn: &Arc<Connection>,
+    bus: &Option<Arc<MessageBus>>,
+    gui_state: &Option<SharedState>,
+    paths: Vec<PathBuf>,
+) -> io::Result<()> {
+    // Outgoing resurrection guard: drop paths whose local version loses
+    // to a covering tombstone (same policy as filter_resurrected, applied
+    // live before streaming). Paths without a manifest entry pass through
+    // (no mtime to compare); legitimate recreates (local mtime strictly
+    // newer) pass through.
+    let manifest = engine.get_manifest();
+    let mut vetoed = 0usize;
+    let paths: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|p| {
+            match manifest.files.get(p) {
+                Some(meta)
+                    if engine
+                        .covering_tombstone_veto(p, meta.modified_ms)
+                        .is_some() =>
+                {
+                    log::warn!(
+                        "filesync send: vetoing {p:?} (covering tombstone beats local mtime {})",
+                        meta.modified_ms,
+                    );
+                    vetoed += 1;
+                    false
+                }
+                _ => true,
+            }
+        })
+        .collect();
+    if paths.is_empty() {
+        if vetoed > 0 {
+            log::debug!("filesync send: all {} path(s) vetoed by tombstones", vetoed);
+        }
+        return Ok(());
+    }
+    let files_count = paths
+        .iter()
+        .filter(|p| manifest.files.get(*p).map(|m| !m.is_dir).unwrap_or(true))
+        .count();
+    let bytes_sent: u64 = paths
+        .iter()
+        .filter_map(|p| manifest.files.get(p))
+        .map(|m| m.size)
+        .sum();
+
+    debug!(
+        "filesync send: send_paths — {} path(s): {} file(s) {} B",
+        paths.len(),
+        files_count,
+        bytes_sent
+    );
+    if let Some(ref gs) = gui_state {
+        gs.write().begin_sync_activity();
+    }
+    // `engine.send_paths` is heartbeat-aware (bulk-safe on slow links).
+    engine.send_paths(&paths, conn)?;
+    debug!(
+        "filesync send: send_paths complete — {} file(s) {} B",
+        files_count, bytes_sent
+    );
+    if let Some(ref gs) = gui_state {
+        let mut s = gs.write();
+        s.begin_sync_activity();
+        s.files_sent += files_count as u64;
+        s.bytes_sent += bytes_sent;
+    }
+
+    if files_count > 0 {
+        if let Some(ref bus) = bus {
+            bus.publish(
+                "filesync",
+                "filesync.incremental_stats",
+                serde_json::json!({
+                    "node":          engine.node_id(),
+                    "peer":          "server",
+                    "files_changed": files_count,
+                    "bytes_sent":    bytes_sent,
+                }),
+            );
+        }
+    }
     Ok(())
 }
 

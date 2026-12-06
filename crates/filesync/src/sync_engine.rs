@@ -826,29 +826,6 @@ impl SyncEngine {
         thread::scope(|s| -> std::io::Result<()> {
             for slice in paths.chunks(chunk_size) {
                 let tx = msg_tx.clone();
-                thread::Builder::new()
-                    .name("file-reader".into())
-                    .spawn(move || {
-                        bundler::stream_messages(&root, &slice, &tx, None);
-                    })
-                    .expect("spawn file-reader")
-            })
-            .collect();
-
-        drop(msg_tx);
-
-        // Bulk send stays heartbeat-alive: `send_with_heartbeat` polls
-        // the bounded queue and pumps `heartbeat_maintenance` under
-        // backpressure, and the periodic check below surfaces a truly
-        // dead peer (suppressed while send progress is recent).
-        let mut n = 0usize;
-        for msg in msg_rx {
-            conn.send_with_heartbeat(&msg)?;
-            n += 1;
-            if n % 100 == 0 {
-                conn.heartbeat_maintenance()?;
-            }
-        }
                 s.spawn(move || {
                     let stamp = |rel: &Path, mtime: u64| self.wire_action_stamp(rel, mtime);
                     bundler::stream_messages(&self.root, slice, &tx, None, &stamp);
@@ -856,8 +833,17 @@ impl SyncEngine {
             }
             drop(msg_tx);
 
+            // Bulk send stays heartbeat-alive: `send_with_heartbeat` polls
+            // the bounded queue and pumps `heartbeat_maintenance` under
+            // backpressure, and the periodic check below surfaces a truly
+            // dead peer (suppressed while send progress is recent).
+            let mut n = 0usize;
             for msg in msg_rx {
-                conn.send(&msg)?;
+                conn.send_with_heartbeat(&msg)?;
+                n += 1;
+                if n % 100 == 0 {
+                    conn.heartbeat_maintenance()?;
+                }
             }
             Ok(())
         })
