@@ -833,8 +833,17 @@ impl SyncEngine {
             }
             drop(msg_tx);
 
+            // Bulk send stays heartbeat-alive: `send_with_heartbeat` polls
+            // the bounded queue and pumps `heartbeat_maintenance` under
+            // backpressure, and the periodic check below surfaces a truly
+            // dead peer (suppressed while send progress is recent).
+            let mut n = 0usize;
             for msg in msg_rx {
-                conn.send(&msg)?;
+                conn.send_with_heartbeat(&msg)?;
+                n += 1;
+                if n % 100 == 0 {
+                    conn.heartbeat_maintenance()?;
+                }
             }
             Ok(())
         })

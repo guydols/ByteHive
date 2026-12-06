@@ -195,8 +195,19 @@ impl ApiServer {
         std::thread::Builder::new()
             .name("http-api".into())
             .spawn(move || {
+                // Route handlers (`route_http`) are synchronous and do blocking
+                // filesystem/zip work. Keep them off the async workers via
+                // `spawn_blocking` in `dispatch_to_registry` (below), and size
+                // the pool generously so one big zip can't starve the portal.
+                // Override with BYTEHIVE_HTTP_WORKERS if needed.
+                let workers: usize = std::env::var("BYTEHIVE_HTTP_WORKERS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&n| n >= 2)
+                    .unwrap_or(8);
+                log::info!("http-api runtime worker_threads={workers}");
                 let rt = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
+                    .worker_threads(workers)
                     .enable_all()
                     .build()
                     .expect("tokio runtime");
@@ -1044,14 +1055,48 @@ async fn dispatch_to_registry(
         .map(|b| b.to_vec())
         .unwrap_or_default();
 
-    let resp = s.registry.route_http(&HttpRequest {
-        method,
-        path,
+    let http_req = HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
         query,
         headers,
         body,
         auth,
-    });
+    };
+    let body_len = http_req.body.len();
+    let registry = Arc::clone(&s.registry);
+    let start = std::time::Instant::now();
+    log::info!(
+        "dispatch_to_registry start {} {} body_bytes={}",
+        method,
+        path,
+        body_len
+    );
+    // `route_http` is synchronous and may do blocking fs/zip work. Offload it
+    // so the async workers stay responsive; without this a large folder zip
+    // blocks the runtime and the reverse proxy returns 504 while still
+    // waiting on the buffered response.
+    let resp = match tokio::task::spawn_blocking(move || registry.route_http(&http_req)).await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            log::error!(
+                "dispatch_to_registry panic {} {} elapsed_ms={} error={e}",
+                method,
+                path,
+                start.elapsed().as_millis()
+            );
+            HttpResponse::internal_error("handler panicked")
+        }
+    };
+    log::info!(
+        "dispatch_to_registry done {} {} status={} body_bytes={} elapsed_ms={}",
+        method,
+        path,
+        resp.status,
+        resp.body.len(),
+        start.elapsed().as_millis()
+    );
 
     let mut builder = Response::builder()
         .status(resp.status)
