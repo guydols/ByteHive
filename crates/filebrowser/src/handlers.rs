@@ -1,7 +1,10 @@
 use crate::app::FileBrowserApp;
 use crate::crypto::now_ms;
 use crate::file_type::{is_text_file, monaco_language, sniff_is_text};
-use crate::fs_util::{copy_dir_all, mime_for_file, resolve, search_dir, zip_directory, zip_paths};
+use crate::fs_util::{
+    copy_dir_all, dir_size, mime_for_file, resolve, search_dir, zip_directory, zip_paths,
+    DIR_SIZE_MAX_ENTRIES,
+};
 use crate::http_util::{query_param, share_error_page, share_password_page};
 use crate::share::Share;
 use bytehive_core::{HttpRequest, HttpResponse};
@@ -60,7 +63,6 @@ impl FileBrowserApp {
                     }
                     let meta = entry.metadata().ok();
                     let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-                    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
                     let mtime = meta
                         .as_ref()
                         .and_then(|m| m.modified().ok())
@@ -72,13 +74,27 @@ impl FileBrowserApp {
                     } else {
                         format!("{rel}/{name}")
                     };
+                    // Compat contract: for directories `size` IS the recursive
+                    // total (old clients show `size`; new clients prefer
+                    // `total_size` + `file_count`). Recursive walks are capped
+                    // via dir_size() so a huge tree can't stall `ls`.
+                    let (size, total_size, file_count) = if is_dir {
+                        let abs_child = abs.join(&name);
+                        let (bytes, count) = dir_size(&abs_child, DIR_SIZE_MAX_ENTRIES);
+                        (bytes, bytes, count)
+                    } else {
+                        let s = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                        (s, s, 1)
+                    };
                     entries.push(json!({
-                        "name":   name,
-                        "path":   path,
-                        "is_dir": is_dir,
-                        "size":   size,
-                        "mtime":  mtime,
-                        "ext":    crate::fs_util::extension(&name),
+                        "name":       name,
+                        "path":       path,
+                        "is_dir":     is_dir,
+                        "size":       size,
+                        "total_size": total_size,
+                        "file_count": file_count,
+                        "mtime":      mtime,
+                        "ext":        crate::fs_util::extension(&name),
                     }));
                 }
             }
@@ -1086,7 +1102,15 @@ impl FileBrowserApp {
         }
 
         let is_dir = abs.is_dir();
-        let size = abs.metadata().map(|m| m.len()).unwrap_or(0);
+        // For dirs `size`/`total_size` is the recursive total (capped) so the
+        // frontend can show folder sizes; `file_count` is the files inside.
+        let (size, total_size, file_count) = if is_dir {
+            let (bytes, count) = dir_size(&abs, DIR_SIZE_MAX_ENTRIES);
+            (bytes, bytes, count)
+        } else {
+            let s = abs.metadata().map(|m| m.len()).unwrap_or(0);
+            (s, s, 1)
+        };
         let by_extension = is_text_file(&rel);
         let by_content = if is_dir { false } else { sniff_is_text(&abs) };
         let is_text = by_extension || by_content;
@@ -1098,6 +1122,8 @@ impl FileBrowserApp {
             "by_content":   by_content,
             "language":     language,
             "size":         size,
+            "total_size":   total_size,
+            "file_count":   file_count,
             "is_dir":       is_dir,
         }))
     }

@@ -190,7 +190,16 @@ pub fn search_dir(base: &Path, cur: &Path, query: &str, max: usize, results: &mu
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
 
         if name.to_lowercase().contains(query) {
-            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            // Compat contract: `size` is the recursive total for dirs (see
+            // handle_ls), plus explicit `total_size`/`file_count` fields.
+            // A tight cap keeps search fast even with many dir hits.
+            let (size, total_size, file_count) = if is_dir {
+                let (bytes, count) = dir_size(&path, 5_000);
+                (bytes, bytes, count)
+            } else {
+                let s = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                (s, s, 1)
+            };
             let mtime = meta
                 .as_ref()
                 .and_then(|m| m.modified().ok())
@@ -198,12 +207,14 @@ pub fn search_dir(base: &Path, cur: &Path, query: &str, max: usize, results: &mu
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             results.push(json!({
-                "name":   name,
-                "path":   rel,
-                "is_dir": is_dir,
-                "size":   size,
-                "mtime":  mtime,
-                "ext":    extension(&name),
+                "name":       name,
+                "path":       rel,
+                "is_dir":     is_dir,
+                "size":       size,
+                "total_size": total_size,
+                "file_count": file_count,
+                "mtime":      mtime,
+                "ext":        extension(&name),
             }));
         }
 
