@@ -115,12 +115,41 @@ impl FileBrowserApp {
         };
 
         if abs.is_dir() {
-            return zip_directory(&abs, &rel);
+            log::info!("handle_download zip dir start path={rel}");
+            let start = std::time::Instant::now();
+            let resp = zip_directory(&abs, &rel);
+            log::info!(
+                "handle_download zip dir done path={rel} status={} bytes_out={} elapsed_ms={}",
+                resp.status,
+                resp.body.len(),
+                start.elapsed().as_millis()
+            );
+            if resp.status >= 500 {
+                log::error!(
+                    "handle_download zip dir failed path={rel} status={} body={}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                );
+            }
+            return resp;
         }
 
+        log::info!("handle_download file start path={rel}");
+        let start = std::time::Instant::now();
         match std::fs::read(&abs) {
-            Err(e) => HttpResponse::internal_error(e.to_string()),
+            Err(e) => {
+                log::error!(
+                    "handle_download file failed path={rel} error={e} elapsed_ms={}",
+                    start.elapsed().as_millis()
+                );
+                HttpResponse::internal_error(e.to_string())
+            }
             Ok(bytes) => {
+                log::info!(
+                    "handle_download file done path={rel} bytes={} elapsed_ms={}",
+                    bytes.len(),
+                    start.elapsed().as_millis()
+                );
                 let ct = mime_for_file(&rel);
                 let name = abs
                     .file_name()
@@ -262,10 +291,35 @@ impl FileBrowserApp {
             None => return HttpResponse::bad_request("paths required"),
         };
 
-        match zip_paths(&root, &paths) {
+        log::info!("handle_download_zip start count={} paths={:?}", paths.len(), paths);
+        let start = std::time::Instant::now();
+        let resp = match zip_paths(&root, &paths) {
             Ok(resp) => resp,
-            Err(e) => HttpResponse::bad_request(e),
+            Err(e) => {
+                log::warn!(
+                    "handle_download_zip rejected count={} error={e} elapsed_ms={}",
+                    paths.len(),
+                    start.elapsed().as_millis()
+                );
+                return HttpResponse::bad_request(e);
+            }
+        };
+        log::info!(
+            "handle_download_zip done count={} status={} bytes_out={} elapsed_ms={}",
+            paths.len(),
+            resp.status,
+            resp.body.len(),
+            start.elapsed().as_millis()
+        );
+        if resp.status >= 500 {
+            log::error!(
+                "handle_download_zip failed count={} status={} body={}",
+                paths.len(),
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
         }
+        resp
     }
 
     pub fn handle_batch_delete(&self, req: &HttpRequest, deleted_by: &str) -> HttpResponse {
@@ -573,7 +627,29 @@ impl FileBrowserApp {
         }
 
         if abs.is_dir() {
-            zip_directory(&abs, &share.path)
+            log::info!(
+                "handle_share_access zip dir start token={} path={}",
+                token,
+                share.path
+            );
+            let start = std::time::Instant::now();
+            let resp = zip_directory(&abs, &share.path);
+            log::info!(
+                "handle_share_access zip dir done token={} status={} bytes_out={} elapsed_ms={}",
+                token,
+                resp.status,
+                resp.body.len(),
+                start.elapsed().as_millis()
+            );
+            if resp.status >= 500 {
+                log::error!(
+                    "handle_share_access zip dir failed token={} status={} body={}",
+                    token,
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body)
+                );
+            }
+            resp
         } else {
             match std::fs::read(&abs) {
                 Err(e) => HttpResponse::internal_error(e.to_string()),
