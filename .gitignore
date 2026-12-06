@@ -4,3 +4,4 @@ target/*
 tarpaulin-report.html
 TODO.md
 bench_output/
+run-rapx.sh
