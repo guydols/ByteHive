@@ -754,7 +754,9 @@ fn handle_client(
         .spawn(move || loop {
             match bcast_rx.recv_timeout(Duration::from_secs(HEARTBEAT_POLL_SECS)) {
                 Ok(Some(frame)) => {
-                    if conn_fwd.send_frame(frame).is_err() {
+                    // Heartbeat-aware forward: slow-link backpressure polls
+                    // liveness instead of stalling into a false timeout.
+                    if conn_fwd.send_frame_with_heartbeat(frame).is_err() {
                         break;
                     }
                 }
@@ -1047,7 +1049,7 @@ fn handle_request_chunks(
                     continue;
                 }
                 data.truncate(filled);
-                match conn.send(&Message::LargeFileChunk {
+                match conn.send_with_heartbeat(&Message::LargeFileChunk {
                     path: path.clone(),
                     chunk_index: idx,
                     data,

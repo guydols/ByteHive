@@ -1,5 +1,7 @@
 use crate::protocol::{self, Message, MAX_FRAME_BYTES, SEND_QUEUE_DEPTH};
-use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError, TrySendError};
+use crossbeam_channel::{
+    SendTimeoutError, bounded, Receiver, Sender, TryRecvError, TrySendError,
+};
 use log::{debug, warn};
 use parking_lot::Mutex;
 use rustls::{ClientConnection, ServerConnection, StreamOwned};
@@ -30,6 +32,18 @@ pub const HEARTBEAT_TIMEOUT_SECS: u64 = 30;
 /// Blocking recv loops poll with this timeout so heartbeat maintenance runs
 /// even while idle (also keeps suspend-resume detection latency ≤ 2 s).
 pub const HEARTBEAT_POLL_SECS: u64 = 2;
+
+/// Grace window where recent outbound progress suppresses the recv timeout.
+///
+/// Rationale: a bulk uploader on a slow link may fill the TCP path (io_loop
+/// blocked in `write_all`, send queue full) so no inbound frames arrive for
+/// a while even though bytes are flowing out. `last_send` proves the app
+/// recently queued data the peer should receive; give the peer time to
+/// answer (Ping/Pong, acks) instead of tripping a false timeout. Once sends
+/// stall too (queue full, `last_send` goes stale) the timeout trips
+/// normally, so a truly dead peer is still detected. We deliberately do NOT
+/// bump `last_recv` on send — that would hide a dead peer.
+pub const SEND_PROGRESS_GRACE_SECS: u64 = 5;
 
 enum TlsStream {
     Server(StreamOwned<ServerConnection, TcpStream>),
@@ -342,6 +356,50 @@ impl Connection {
         r
     }
 
+    pub fn send_frame_with_heartbeat(&self, frame: Frame) -> io::Result<()> {
+        self.send_frame_with_heartbeat_poll(frame, Duration::from_secs(HEARTBEAT_POLL_SECS))
+    }
+
+    fn send_frame_with_heartbeat_poll(&self, frame: Frame, poll: Duration) -> io::Result<()> {
+        loop {
+            match self.send_tx.send_timeout(Some(frame.clone()), poll) {
+                Ok(()) => {
+                    self.record_send();
+                    return Ok(());
+                }
+                Err(SendTimeoutError::Timeout(_)) => {
+                    // Queue still full after `poll`: pump liveness. Returns
+                    // Err(TimedOut) only when truly dead (no recv AND no
+                    // recent send progress); grace suppresses the false
+                    // positive while bytes are still flowing.
+                    self.heartbeat_maintenance()?;
+                    // Queue may have drained while we checked — retry.
+                }
+                Err(SendTimeoutError::Disconnected(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "connection closed",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Send that stays heartbeat-alive under backpressure.
+    ///
+    /// Blocking `send` stalls the app thread when the bounded queue is full
+    /// (slow link, io_loop blocked in `write_all`), so the app would never
+    /// run `heartbeat_maintenance` and `last_recv` would go stale — the next
+    /// recv then trips a *false* timeout despite transfer progress. This
+    /// variant polls the queue with a 2 s timeout and runs
+    /// `heartbeat_maintenance` on each timeout: with recent send progress the
+    /// timeout is suppressed (see grace rule), while a truly dead peer
+    /// (sends stalled too) still trips and aborts the send.
+    pub fn send_with_heartbeat(&self, msg: &Message) -> io::Result<()> {
+        let frame = Arc::new(protocol::serialise_message(msg)?);
+        self.send_frame_with_heartbeat(frame)
+    }
+
     pub fn try_send_frame(&self, frame: Frame) -> bool {
         match self.send_tx.try_send(Some(frame)) {
             Ok(_) => {
@@ -400,6 +458,14 @@ impl Connection {
     /// Backwards clock jumps re-baseline instead of false-tripping.
     /// Only short parking_lot critical sections — never blocks on io_loop
     /// (io_loop only takes last_recv_wall briefly too).
+    /// Bulk-transfer tolerance: when `since_recv >= TIMEOUT` but `since_send`
+    /// is within [`SEND_PROGRESS_GRACE_SECS`], the timeout is suppressed
+    /// (Ok) instead of tripping. A bulk uploader on a slow link may see no
+    /// inbound frames for a while (io_loop blocked in `write_all`, queue
+    /// full) even though bytes flow out; `last_send` proves recent progress
+    /// the peer should receive, so we give it time to answer rather than
+    /// tearing down a healthy transfer. Once sends stall too, the timeout
+    /// trips normally. `last_recv` is deliberately never bumped on send.
     pub fn heartbeat_maintenance(&self) -> io::Result<()> {
         let now = SystemTime::now();
         let (since_send, since_recv) = {
@@ -418,10 +484,45 @@ impl Connection {
         let since_send = since_send.unwrap();
         let since_recv = since_recv.unwrap();
         if since_send >= Duration::from_secs(HEARTBEAT_INTERVAL_SECS) {
-            // send() records last_send on success.
-            self.send(&Message::Ping)?;
+            // Best-effort Ping: never block the caller. Blocking here would
+            // deadlock `send_with_heartbeat` under backpressure (queue full
+            // → Ping send blocks → liveness never checked). When the queue
+            // is full, data is already pending so no Ping is needed.
+            match protocol::serialise_message(&Message::Ping) {
+                Ok(raw) => {
+                    let frame = Arc::new(raw);
+                    match self.send_tx.try_send(Some(frame)) {
+                        Ok(_) => self.record_send(),
+                        Err(TrySendError::Full(_)) => {
+                            debug!(
+                                "heartbeat: Ping skipped, send queue full (data pending)"
+                            );
+                        }
+                        Err(TrySendError::Disconnected(_)) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "connection closed",
+                            ));
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
         if since_recv >= Duration::from_secs(HEARTBEAT_TIMEOUT_SECS) {
+            if since_send < Duration::from_secs(SEND_PROGRESS_GRACE_SECS) {
+                debug!(
+                    "heartbeat: suppressing timeout (no inbound for {} s but sent {} ms ago — bulk progress, giving peer time to respond)",
+                    since_recv.as_secs(),
+                    since_send.as_millis()
+                );
+                return Ok(());
+            }
+            warn!(
+                "heartbeat timeout: no data for {} s (last send {} s ago)",
+                since_recv.as_secs(),
+                since_send.as_secs()
+            );
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
@@ -435,5 +536,117 @@ impl Connection {
 
     pub fn shutdown(&self) {
         let _ = self.send_tx.send(None);
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn test_conn(send_depth: usize) -> (Connection, Receiver<Option<Frame>>) {
+        let (_recv_tx, recv_rx) = bounded::<io::Result<Message>>(16);
+        let (send_tx, send_rx) = bounded::<Option<Frame>>(send_depth);
+        let now = SystemTime::now();
+        let conn = Connection {
+            recv_rx: Mutex::new(recv_rx),
+            send_tx,
+            last_send_wall: Mutex::new(now),
+            last_recv_wall: Arc::new(Mutex::new(now)),
+            peer_cert: None,
+        };
+        (conn, send_rx)
+    }
+
+    fn set_walls(conn: &Connection, send_age: Duration, recv_age: Duration) {
+        let now = SystemTime::now();
+        *conn.last_send_wall.lock() = now - send_age;
+        *conn.last_recv_wall.lock() = now - recv_age;
+    }
+
+    #[test]
+    fn suppresses_timeout_when_send_progress_recent() {
+        let (conn, _rx) = test_conn(8);
+        // No inbound for > TIMEOUT, but we sent 2 s ago (< 5 s grace):
+        // bulk progress — must NOT trip.
+        set_walls(
+            &conn,
+            Duration::from_secs(2),
+            Duration::from_secs(HEARTBEAT_TIMEOUT_SECS + 1),
+        );
+        assert!(conn.heartbeat_maintenance().is_ok());
+    }
+
+    #[test]
+    fn times_out_when_truly_idle() {
+        let (conn, _rx) = test_conn(8);
+        // Nothing sent or received for > TIMEOUT: dead peer — must trip.
+        set_walls(
+            &conn,
+            Duration::from_secs(HEARTBEAT_TIMEOUT_SECS + 1),
+            Duration::from_secs(HEARTBEAT_TIMEOUT_SECS + 1),
+        );
+        let err = conn.heartbeat_maintenance().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(is_heartbeat_timeout(&err));
+    }
+
+    #[test]
+    fn ping_is_best_effort_when_queue_full() {
+        let (conn, _rx) = test_conn(1);
+        // Fill the queue so a blocking Ping would stall.
+        let filler = Arc::new(vec![0u8; 8]);
+        conn.send_tx.send(Some(filler)).unwrap();
+        // Idle long enough that a Ping is due, but recv is fresh.
+        set_walls(&conn, Duration::from_secs(HEARTBEAT_INTERVAL_SECS + 1), Duration::from_secs(1));
+        // Must return quickly (Ping skipped) rather than block.
+        let res = conn.heartbeat_maintenance();
+        assert!(res.is_ok());
+    }
+
+    #[test]
+    fn send_with_heartbeat_survives_backpressure_with_progress() {
+        let (conn, send_rx) = test_conn(1);
+        // Fill the queue; the io_loop drain is simulated by a thread that
+        // frees space after 150 ms (slow link draining).
+        let filler = Arc::new(vec![0u8; 8]);
+        conn.send_tx.send(Some(filler)).unwrap();
+        // Bulk state: no inbound for > TIMEOUT but last send recent.
+        set_walls(
+            &conn,
+            Duration::from_secs(1),
+            Duration::from_secs(HEARTBEAT_TIMEOUT_SECS + 1),
+        );
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = send_rx.try_recv();
+            // Hold the receiver open long enough for the queued send to land;
+            // dropping it early would surface as BrokenPipe instead of success.
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let frame: Frame = Arc::new(vec![1u8; 8]);
+        // Short poll keeps the test fast; production uses 2 s.
+        let res = conn.send_frame_with_heartbeat_poll(frame, Duration::from_millis(50));
+        assert!(res.is_ok(), "backpressure with recent progress must not false-timeout: {res:?}");
+        // Liveness was pumped but suppression kept it alive.
+        assert!(conn.heartbeat_maintenance().is_ok());
+    }
+
+    #[test]
+    fn send_with_heartbeat_times_out_when_truly_dead() {
+        let (conn, _rx) = test_conn(1);
+        // Fill the queue with nobody draining (dead peer).
+        let filler = Arc::new(vec![0u8; 8]);
+        conn.send_tx.send(Some(filler)).unwrap();
+        // Truly idle: no send AND no recv for > TIMEOUT.
+        set_walls(
+            &conn,
+            Duration::from_secs(HEARTBEAT_TIMEOUT_SECS + 1),
+            Duration::from_secs(HEARTBEAT_TIMEOUT_SECS + 1),
+        );
+        let frame: Frame = Arc::new(vec![2u8; 8]);
+        let res = conn.send_frame_with_heartbeat_poll(frame, Duration::from_millis(50));
+        let err = res.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 }

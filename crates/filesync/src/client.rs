@@ -669,7 +669,7 @@ impl Client {
                             debug!(
                                 "filesync session: missing chunk indices for {path:?}: {indices:?}"
                             );
-                            conn.send(&Message::RequestChunks {
+                            conn.send_with_heartbeat(&Message::RequestChunks {
                                 path: path.clone(),
                                 chunk_indices: indices,
                             })?;
@@ -960,7 +960,9 @@ fn recv_loop(
                     .collect();
 
                 if !sequence_numbers.is_empty() {
-                    if let Err(e) = conn.send(&Message::ChangeAcknowledgment {
+                    // Heartbeat-aware ack: never block the recv-loop under
+                    // backpressure (slow link, queue full).
+                    if let Err(e) = conn.send_with_heartbeat(&Message::ChangeAcknowledgment {
                         bundle_id: b.bundle_id,
                         sequence_numbers: sequence_numbers.clone(),
                     }) {
@@ -1286,7 +1288,8 @@ fn flush_to_server(
     }
     for (from, to) in renames {
         info!("filesync send: rename {from:?} → {to:?}");
-        conn.send(&Message::Rename {
+        // Heartbeat-aware: rename flushes can be bulk on catch-up.
+        conn.send_with_heartbeat(&Message::Rename {
             from: from.clone(),
             to: to.clone(),
         })?;
@@ -1332,7 +1335,8 @@ fn flush_to_server(
         // Reuse the single batch stamp from take_deletes_with_engine so
         // the ledger tombstone and the wire Delete share one timestamp
         // (no second now_ms() re-stamp); deleter is this node.
-        conn.send(&Message::Delete {
+        // Heartbeat-aware: delete flushes can be bulk on catch-up.
+        conn.send_with_heartbeat(&Message::Delete {
             paths,
             deleted_at_ms,
             deleter: engine.node_id().to_string(),
