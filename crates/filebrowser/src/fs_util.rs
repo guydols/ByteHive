@@ -13,9 +13,11 @@ pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const MAX_ZIP_FILE_COUNT: usize = 5_000;
 /// Cap for recursive `dir_size` walks so a huge tree can't stall `ls`.
 pub const DIR_SIZE_MAX_ENTRIES: usize = 20_000;
-/// TTL for `cached_dir_size` hits. Mutations via the filebrowser handlers
-/// invalidate explicitly; the TTL only bounds staleness from external
-/// (out-of-band) filesystem changes.
+/// TTL for background refresh of `cached_dir_size` entries. Hits are valid
+/// regardless of age as long as the single-level fingerprint still matches;
+/// the TTL only marks when a matching entry should be served stale *and*
+/// queued for async refresh, bounding staleness from out-of-band
+/// (external) filesystem changes without ever returning `size_pending`.
 pub const DIR_SIZE_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Global entry budget for the background full-tree scan (`scan_tree_into_cache`).
 /// Unlike the per-request `DIR_SIZE_MAX_ENTRIES` cap, the background scan has
@@ -86,8 +88,13 @@ fn fingerprint_dir(path: &Path) -> Option<(i64, usize)> {
 /// Cached variant of [`dir_size`].
 ///
 /// Fast path is a single-level `read_dir` fingerprint; on fingerprint match
-/// (plus TTL) the cached totals are returned without walking the tree.
-/// On miss the full [`dir_size`] walk runs and the cache is updated.
+/// the cached totals are returned without walking the tree, regardless of
+/// entry age (`computed_at` is kept for diagnostics and eviction ordering
+/// only). On fingerprint mismatch the full [`dir_size`] walk runs and the
+/// cache is updated. External (out-of-band) changes that leave the
+/// single-level fingerprint unchanged stay stale until explicit
+/// [`invalidate_dir_cache`] or a TTL-triggered background refresh (see
+/// [`dir_size_cache_is_stale`]).
 /// Thread-safe with short lock scopes (clone under read, compute outside).
 pub fn cached_dir_size(path: &Path, max_entries: usize, cache: &DirSizeCache) -> (u64, u64) {
     let Some((cur_max, cur_count)) = fingerprint_dir(path) else {
@@ -95,16 +102,13 @@ pub fn cached_dir_size(path: &Path, max_entries: usize, cache: &DirSizeCache) ->
     };
 
     // Short read-locked lookup; clone the totals and drop the guard before
-    // any expensive work.
+    // any expensive work. Hit iff fingerprint matches — no TTL check, so
+    // revisits after the TTL still hit instead of forcing a rewalk.
     let hit = {
         let guard = cache.read();
         guard
             .get(path)
-            .filter(|e| {
-                e.child_count == cur_count
-                    && e.max_mtime_secs == cur_max
-                    && e.computed_at.elapsed() < DIR_SIZE_CACHE_TTL
-            })
+            .filter(|e| e.child_count == cur_count && e.max_mtime_secs == cur_max)
             .map(|e| (e.bytes, e.count))
     };
     if let Some(v) = hit {
@@ -117,19 +121,17 @@ pub fn cached_dir_size(path: &Path, max_entries: usize, cache: &DirSizeCache) ->
     let (fp_max, fp_count) = fingerprint_dir(path).unwrap_or((cur_max, cur_count));
     {
         let mut guard = cache.write();
-        if guard.len() > DIR_SIZE_CACHE_SOFT_CAP {
-            guard.retain(|_, e| e.computed_at.elapsed() < DIR_SIZE_CACHE_TTL);
-        }
-        if guard.len() > DIR_SIZE_CACHE_HARD_CAP {
-            // Over hard cap even after TTL purge: evict oldest-first down to
-            // soft cap instead of clear() to avoid a thundering-herd rewalk
-            // of every folder on next ls.
+        // Opportunistic bound: evict oldest-first down to the soft cap so
+        // the cache can't grow without limit. Eviction runs *before* the
+        // insert so the just-computed entry is never evicted. `computed_at`
+        // is only used for oldest-first ordering — never for hit validity.
+        if guard.len() >= DIR_SIZE_CACHE_SOFT_CAP {
             let mut oldest: Vec<(PathBuf, Instant)> = guard
                 .iter()
                 .map(|(k, e)| (k.clone(), e.computed_at))
                 .collect();
             oldest.sort_by_key(|(_, t)| *t);
-            let to_remove = guard.len().saturating_sub(DIR_SIZE_CACHE_SOFT_CAP);
+            let to_remove = guard.len().saturating_sub(DIR_SIZE_CACHE_SOFT_CAP) + 1;
             for (k, _) in oldest.into_iter().take(to_remove) {
                 guard.remove(&k);
             }
@@ -150,21 +152,35 @@ pub fn cached_dir_size(path: &Path, max_entries: usize, cache: &DirSizeCache) ->
 
 /// Non-blocking cache lookup: fingerprint + read-lock hit only.
 ///
-/// Returns `Some((bytes, count))` when a fresh cache entry matches the
-/// directory's current single-level fingerprint, otherwise `None`. Never
-/// walks the tree and never writes to the cache — safe to call on the
-/// request path (`handle_ls` / `handle_detect`).
+/// Returns `Some((bytes, count))` when a cached entry matches the
+/// directory's current single-level fingerprint, regardless of entry age.
+/// Never walks the tree and never writes to the cache — safe to call on the
+/// request path (`handle_ls` / `handle_detect`). A fingerprint-matching
+/// entry always hits (never `size_pending`), even when older than
+/// [`DIR_SIZE_CACHE_TTL`]; callers use [`dir_size_cache_is_stale`] to decide
+/// whether to also queue a background refresh.
 pub fn cached_dir_size_fast(path: &Path, cache: &DirSizeCache) -> Option<(u64, u64)> {
     let (cur_max, cur_count) = fingerprint_dir(path)?;
     let guard = cache.read();
     guard
         .get(path)
-        .filter(|e| {
-            e.child_count == cur_count
-                && e.max_mtime_secs == cur_max
-                && e.computed_at.elapsed() < DIR_SIZE_CACHE_TTL
-        })
+        .filter(|e| e.child_count == cur_count && e.max_mtime_secs == cur_max)
         .map(|e| (e.bytes, e.count))
+}
+
+/// Returns `true` when the cached entry for `path` exists but is older than
+/// [`DIR_SIZE_CACHE_TTL`].
+///
+/// Handlers serve the stale totals immediately (still a hit — never
+/// `size_pending`) and queue a background refresh via the existing fill
+/// thread path (`scan_tree_into_cache`). Returns `false` for fresh entries
+/// and for missing entries (missing entries use the normal miss fill).
+pub fn dir_size_cache_is_stale(path: &Path, cache: &DirSizeCache) -> bool {
+    let guard = cache.read();
+    guard
+        .get(path)
+        .map(|e| e.computed_at.elapsed() >= DIR_SIZE_CACHE_TTL)
+        .unwrap_or(false)
 }
 
 /// Returns `true` when no fresh cached size exists for `path`.
@@ -178,17 +194,20 @@ pub fn dir_size_pending(path: &Path, cache: &DirSizeCache) -> bool {
 
 /// Insert a batch of scanned entries, applying the same soft/hard cap
 /// eviction policy as [`cached_dir_size`].
+///
+/// Eviction runs *before* the batch insert and is oldest-first by
+/// `computed_at`, so just-scanned entries are never evicted by their own
+/// batch. Sized to comfortably hold 10k+ folders (50k soft / 100k hard).
 fn insert_cached_batch(cache: &DirSizeCache, batch: Vec<(PathBuf, CachedDirSize)>) {
     if batch.is_empty() {
         return;
     }
     let mut guard = cache.write();
+    // Make room for the whole batch before inserting: evict oldest-first
+    // down so post-insert len lands at or below the soft cap when possible.
+    // No TTL-based purge — stale-but-fingerprint-matching entries are still
+    // valid hits, so only true oldest-first eviction applies.
     if guard.len() + batch.len() > DIR_SIZE_CACHE_SOFT_CAP {
-        guard.retain(|_, e| e.computed_at.elapsed() < DIR_SIZE_CACHE_TTL);
-    }
-    if guard.len() + batch.len() > DIR_SIZE_CACHE_HARD_CAP {
-        // Over hard cap even after TTL purge: evict oldest-first to make
-        // room for the batch instead of clear() to avoid a rewalk storm.
         let mut oldest: Vec<(PathBuf, Instant)> = guard
             .iter()
             .map(|(k, e)| (k.clone(), e.computed_at))
@@ -199,7 +218,22 @@ fn insert_cached_batch(cache: &DirSizeCache, batch: Vec<(PathBuf, CachedDirSize)
             guard.remove(&k);
         }
     }
+    // Safety net: batch itself larger than the hard cap (pathological
+    // tree) — still insert; the next batch/insert will trim oldest-first.
+    // Never clear() the whole cache: that would force a thundering-herd
+    // rewalk of every folder on next ls.
     for (k, v) in batch {
+        // If somehow over hard cap, evict a single oldest entry to keep the
+        // bound instead of dropping the just-scanned data.
+        if guard.len() >= DIR_SIZE_CACHE_HARD_CAP {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, e)| e.computed_at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
         guard.insert(k, v);
     }
 }
@@ -1170,7 +1204,7 @@ mod dir_size_cache_tests {
     }
 
     #[test]
-    fn ttl_expiry_forces_rewalk() {
+    fn stale_after_ttl_still_hits_and_queues_refresh() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("root");
         write_file(&root.join("a.txt"), b"12345");
@@ -1178,20 +1212,40 @@ mod dir_size_cache_tests {
         let cache = new_dir_size_cache();
         let (b1, _) = cached_dir_size(&root, DIR_SIZE_MAX_ENTRIES, &cache);
         assert_eq!(b1, 5);
+        assert!(!dir_size_cache_is_stale(&root, &cache));
 
-        // Age the entry past the TTL; fingerprint still matches but the hit
-        // must be rejected and the tree rewalked.
+        // Age the entry past the TTL; fingerprint still matches so both the
+        // blocking and fast paths must still hit (never size_pending).
         {
             let mut guard = cache.write();
             if let Some(e) = guard.get_mut(&root) {
                 e.computed_at = Instant::now() - DIR_SIZE_CACHE_TTL - Duration::from_secs(1);
             }
         }
+        assert!(dir_size_cache_is_stale(&root, &cache));
+        // Fast path still hits despite age.
+        assert_eq!(cached_dir_size_fast(&root, &cache), Some((5, 1)));
+        assert!(!dir_size_pending(&root, &cache));
+        // Blocking path still hits without rewalking (same totals).
         write_file(&root.join("a.txt"), b"12345");
         let (b2, c2) = cached_dir_size(&root, DIR_SIZE_MAX_ENTRIES, &cache);
         assert_eq!((b2, c2), (5, 1));
-        // Entry was refreshed.
-        assert!(cache.read().get(&root).unwrap().computed_at.elapsed() < DIR_SIZE_CACHE_TTL);
+        // Entry stays stale-aged until a background refresh rescans it.
+        assert!(dir_size_cache_is_stale(&root, &cache));
+    }
+
+    #[test]
+    fn fresh_entry_is_not_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        write_file(&root.join("a.txt"), b"12345");
+
+        let cache = new_dir_size_cache();
+        let _ = cached_dir_size(&root, DIR_SIZE_MAX_ENTRIES, &cache);
+        assert!(!dir_size_cache_is_stale(&root, &cache));
+        // Missing entry is not "stale" — it is a genuine miss for fill.
+        let missing = tmp.path().join("does-not-exist");
+        assert!(!dir_size_cache_is_stale(&missing, &cache));
     }
 
     #[test]
