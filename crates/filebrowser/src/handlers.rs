@@ -2,14 +2,16 @@ use crate::app::FileBrowserApp;
 use crate::crypto::now_ms;
 use crate::file_type::{is_text_file, monaco_language, sniff_is_text};
 use crate::fs_util::{
-    copy_dir_all, dir_size, mime_for_file, resolve, search_dir, zip_directory, zip_paths,
-    DIR_SIZE_MAX_ENTRIES,
+    cached_dir_size_fast, copy_dir_all, invalidate_dir_cache, mime_for_file, resolve,
+    scan_tree_into_cache, search_dir, zip_directory, zip_paths,
 };
 use crate::http_util::{query_param, share_error_page, share_password_page};
 use crate::share::Share;
 use bytehive_core::{HttpRequest, HttpResponse};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use uuid::Uuid;
 
@@ -52,6 +54,14 @@ impl FileBrowserApp {
         }
 
         let mut entries: Vec<Value> = Vec::with_capacity(32);
+        // Non-blocking dir sizes: fast cache-hit path only (fingerprint +
+        // read-lock, no walk, no write). On miss report zeros with
+        // `size_pending: true` for the frontend poll loop; a bounded
+        // detached thread fills the missing subtrees via
+        // `scan_tree_into_cache` without stalling this response.
+        // Compat: `size` is the recursive total for dirs (old clients show
+        // `size`; new clients prefer `total_size` + `file_count`).
+        let mut pending_fill: Vec<PathBuf> = Vec::new();
         match std::fs::read_dir(&abs) {
             Err(e) => return HttpResponse::internal_error(e.to_string()),
             Ok(rd) => {
@@ -74,17 +84,18 @@ impl FileBrowserApp {
                     } else {
                         format!("{rel}/{name}")
                     };
-                    // Compat contract: for directories `size` IS the recursive
-                    // total (old clients show `size`; new clients prefer
-                    // `total_size` + `file_count`). Recursive walks are capped
-                    // via dir_size() so a huge tree can't stall `ls`.
-                    let (size, total_size, file_count) = if is_dir {
+                    let (size, total_size, file_count, size_pending) = if is_dir {
                         let abs_child = abs.join(&name);
-                        let (bytes, count) = dir_size(&abs_child, DIR_SIZE_MAX_ENTRIES);
-                        (bytes, bytes, count)
+                        match cached_dir_size_fast(&abs_child, &self.dir_size_cache) {
+                            Some((bytes, count)) => (bytes, bytes, count, false),
+                            None => {
+                                pending_fill.push(abs_child);
+                                (0, 0, 0, true)
+                            }
+                        }
                     } else {
                         let s = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                        (s, s, 1)
+                        (s, s, 1, false)
                     };
                     entries.push(json!({
                         "name":       name,
@@ -93,11 +104,32 @@ impl FileBrowserApp {
                         "size":       size,
                         "total_size": total_size,
                         "file_count": file_count,
+                        "size_pending": size_pending,
                         "mtime":      mtime,
                         "ext":        crate::fs_util::extension(&name),
                     }));
                 }
             }
+        }
+
+        // On-demand fill for cache misses: one detached thread per `ls`
+        // (bounded to the first 32 misses) computes each missing subtree in
+        // the background. Debounced via a re-check — a concurrent fill or a
+        // fresh scan hit skips the work.
+        if !pending_fill.is_empty() {
+            pending_fill.truncate(32);
+            let cache = Arc::clone(&self.dir_size_cache);
+            std::thread::Builder::new()
+                .name("filebrowser-dirsize-fill".into())
+                .spawn(move || {
+                    for p in pending_fill {
+                        if cached_dir_size_fast(&p, &cache).is_some() {
+                            continue;
+                        }
+                        scan_tree_into_cache(&p, &cache, None);
+                    }
+                })
+                .ok();
         }
 
         entries.sort_by(|a, b| {
@@ -225,11 +257,15 @@ impl FileBrowserApp {
 
         let dest = target_dir.join(&name);
         match std::fs::write(&dest, &req.body) {
-            Ok(()) => HttpResponse::ok_json(json!({
-                "ok": true,
-                "path": if dir.is_empty() { name } else { format!("{dir}/{name}") },
-                "size": req.body.len(),
-            })),
+            Ok(()) => {
+                // New/overwritten file changes this dir and all ancestors.
+                invalidate_dir_cache(&self.dir_size_cache, &dest);
+                HttpResponse::ok_json(json!({
+                    "ok": true,
+                    "path": if dir.is_empty() { name } else { format!("{dir}/{name}") },
+                    "size": req.body.len(),
+                }))
+            }
             Err(e) => HttpResponse::internal_error(e.to_string()),
         }
     }
@@ -256,7 +292,15 @@ impl FileBrowserApp {
         };
 
         match std::fs::create_dir_all(&abs) {
-            Ok(()) => HttpResponse::ok_json(json!({"ok": true, "path": rel})),
+            Ok(()) => {
+                // New dir changes parent + ancestors; purge both the new
+                // path (stale/empty entry, if any) and its parent chain.
+                invalidate_dir_cache(&self.dir_size_cache, &abs);
+                if let Some(parent) = abs.parent() {
+                    invalidate_dir_cache(&self.dir_size_cache, parent);
+                }
+                HttpResponse::ok_json(json!({"ok": true, "path": rel}))
+            }
             Err(e) => HttpResponse::internal_error(e.to_string()),
         }
     }
@@ -284,6 +328,8 @@ impl FileBrowserApp {
 
         let rel = abs.strip_prefix(&inner.root).unwrap_or(&abs).to_path_buf();
         inner.trash_manager.move_to_trash(&abs, &rel, "filebrowser");
+        // Removal changes parent + ancestors (purge covers both directions).
+        invalidate_dir_cache(&self.dir_size_cache, &abs);
         HttpResponse::ok_json(json!({"ok": true}))
     }
 
@@ -307,7 +353,11 @@ impl FileBrowserApp {
             None => return HttpResponse::bad_request("paths required"),
         };
 
-        log::info!("handle_download_zip start count={} paths={:?}", paths.len(), paths);
+        log::info!(
+            "handle_download_zip start count={} paths={:?}",
+            paths.len(),
+            paths
+        );
         let start = std::time::Instant::now();
         let resp = match zip_paths(&root, &paths) {
             Ok(resp) => resp,
@@ -385,13 +435,13 @@ impl FileBrowserApp {
                         failed.push(json!({"path": rel, "error": "not found"}));
                         continue;
                     }
-                    let rel_path =
-                        abs.strip_prefix(&inner.root).unwrap_or(&abs).to_path_buf();
+                    let rel_path = abs.strip_prefix(&inner.root).unwrap_or(&abs).to_path_buf();
                     inner.trash_manager.move_to_trash(&abs, &rel_path, who);
                     if abs.exists() {
                         failed.push(json!({"path": rel, "error": "could not move to trash"}));
                     } else {
                         deleted += 1;
+                        invalidate_dir_cache(&self.dir_size_cache, &abs);
                     }
                 }
             }
@@ -435,7 +485,12 @@ impl FileBrowserApp {
         };
 
         match std::fs::rename(&abs_from, &abs_to) {
-            Ok(()) => HttpResponse::ok_json(json!({"ok": true})),
+            Ok(()) => {
+                // Both source and destination parent chains changed.
+                invalidate_dir_cache(&self.dir_size_cache, &abs_from);
+                invalidate_dir_cache(&self.dir_size_cache, &abs_to);
+                HttpResponse::ok_json(json!({"ok": true}))
+            }
             Err(e) => HttpResponse::internal_error(e.to_string()),
         }
     }
@@ -844,11 +899,14 @@ impl FileBrowserApp {
         }
 
         match std::fs::write(&abs, content.as_bytes()) {
-            Ok(()) => HttpResponse::ok_json(json!({
-                "ok":   true,
-                "path": rel,
-                "size": content.len(),
-            })),
+            Ok(()) => {
+                invalidate_dir_cache(&self.dir_size_cache, &abs);
+                HttpResponse::ok_json(json!({
+                    "ok":   true,
+                    "path": rel,
+                    "size": content.len(),
+                }))
+            }
             Err(e) => HttpResponse::internal_error(e.to_string()),
         }
     }
@@ -898,7 +956,10 @@ impl FileBrowserApp {
         };
 
         match result {
-            Ok(()) => HttpResponse::ok_json(json!({"ok": true, "from": from, "to": to})),
+            Ok(()) => {
+                invalidate_dir_cache(&self.dir_size_cache, &abs_to);
+                HttpResponse::ok_json(json!({"ok": true, "from": from, "to": to}))
+            }
             Err(e) => HttpResponse::internal_error(e),
         }
     }
@@ -949,10 +1010,7 @@ impl FileBrowserApp {
             if paths.len() > 500 {
                 return HttpResponse::bad_request("too many paths selected (max 500)");
             }
-            let dest_dir = body
-                .get("dest_dir")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let dest_dir = body.get("dest_dir").and_then(|v| v.as_str()).unwrap_or("");
             // Validate the destination folder early so traversal is rejected
             // before anything is copied.
             let abs_dest_dir = match resolve(&root, dest_dir) {
@@ -969,11 +1027,7 @@ impl FileBrowserApp {
             }
             jobs.reserve(paths.len());
             for p in paths {
-                let base = p
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&p)
-                    .to_string();
+                let base = p.rsplit('/').next().unwrap_or(&p).to_string();
                 if base.is_empty() {
                     continue;
                 }
@@ -1031,7 +1085,10 @@ impl FileBrowserApp {
                     .map_err(|e| e.to_string())
             };
             match result {
-                Ok(()) => copied.push(json!({"from": from, "to": to})),
+                Ok(()) => {
+                    invalidate_dir_cache(&self.dir_size_cache, &abs_to);
+                    copied.push(json!({"from": from, "to": to}))
+                }
                 Err(e) => failed.push(json!({"path": from, "error": e})),
             }
         }
@@ -1104,14 +1161,31 @@ impl FileBrowserApp {
         }
 
         let is_dir = abs.is_dir();
-        // For dirs `size`/`total_size` is the recursive total (capped) so the
-        // frontend can show folder sizes; `file_count` is the files inside.
-        let (size, total_size, file_count) = if is_dir {
-            let (bytes, count) = dir_size(&abs, DIR_SIZE_MAX_ENTRIES);
-            (bytes, bytes, count)
+        // Non-blocking: for dirs `size`/`total_size` come from the fast
+        // cache-hit path only. On miss report zeros + `size_pending: true`
+        // (frontend polls `ls` until the background fill lands) and spawn a
+        // detached single-dir fill. `file_count` likewise 0 while pending;
+        // truly-empty dirs report `size_pending: false`.
+        let (size, total_size, file_count, size_pending) = if is_dir {
+            match cached_dir_size_fast(&abs, &self.dir_size_cache) {
+                Some((bytes, count)) => (bytes, bytes, count, false),
+                None => {
+                    let cache = Arc::clone(&self.dir_size_cache);
+                    let p = abs.clone();
+                    std::thread::Builder::new()
+                        .name("filebrowser-dirsize-fill".into())
+                        .spawn(move || {
+                            if cached_dir_size_fast(&p, &cache).is_none() {
+                                scan_tree_into_cache(&p, &cache, None);
+                            }
+                        })
+                        .ok();
+                    (0, 0, 0, true)
+                }
+            }
         } else {
             let s = abs.metadata().map(|m| m.len()).unwrap_or(0);
-            (s, s, 1)
+            (s, s, 1, false)
         };
         let by_extension = is_text_file(&rel);
         let by_content = if is_dir { false } else { sniff_is_text(&abs) };
@@ -1126,6 +1200,7 @@ impl FileBrowserApp {
             "size":         size,
             "total_size":   total_size,
             "file_count":   file_count,
+            "size_pending": size_pending,
             "is_dir":       is_dir,
         }))
     }
@@ -1166,15 +1241,12 @@ impl FileBrowserApp {
             .iter()
             .find(|e| e.id == id)
             .map(|e| e.original_path.clone());
-        let dest: Option<std::path::PathBuf> = req
-            .json()
-            .ok()
-            .and_then(|v: Value| {
-                v.get("dest")
-                    .and_then(|d| d.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(std::path::PathBuf::from)
-            });
+        let dest: Option<std::path::PathBuf> = req.json().ok().and_then(|v: Value| {
+            v.get("dest")
+                .and_then(|d| d.as_str())
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+        });
         match inner
             .trash_manager
             .restore_entry_with_dest(id, dest.as_deref())
@@ -1183,6 +1255,8 @@ impl FileBrowserApp {
                 if let Some(prefix) = original {
                     bytehive_core::clear_ledger_covering(&inner.root, &[prefix]);
                 }
+                // Restored file/dir changes its parent + ancestors.
+                invalidate_dir_cache(&self.dir_size_cache, &inner.root.join(&restored));
                 HttpResponse::ok_json(json!({ "ok": true, "path": restored }))
             }
             Err(bytehive_core::TrashRestoreError::DestinationExists(p)) => {
