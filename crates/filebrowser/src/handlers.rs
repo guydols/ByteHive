@@ -2,8 +2,8 @@ use crate::app::FileBrowserApp;
 use crate::crypto::now_ms;
 use crate::file_type::{is_text_file, monaco_language, sniff_is_text};
 use crate::fs_util::{
-    cached_dir_size_fast, copy_dir_all, invalidate_dir_cache, mime_for_file, resolve,
-    scan_tree_into_cache, search_dir, zip_directory, zip_paths,
+    cached_dir_size_fast, copy_dir_all, dir_size_cache_is_stale, invalidate_dir_cache,
+    mime_for_file, resolve, scan_tree_into_cache, search_dir, zip_directory, zip_paths,
 };
 use crate::http_util::{query_param, share_error_page, share_password_page};
 use crate::share::Share;
@@ -55,13 +55,18 @@ impl FileBrowserApp {
 
         let mut entries: Vec<Value> = Vec::with_capacity(32);
         // Non-blocking dir sizes: fast cache-hit path only (fingerprint +
-        // read-lock, no walk, no write). On miss report zeros with
-        // `size_pending: true` for the frontend poll loop; a bounded
-        // detached thread fills the missing subtrees via
-        // `scan_tree_into_cache` without stalling this response.
+        // read-lock, no walk, no write). Hits are served regardless of entry
+        // age — a fingerprint-matching entry never reports `size_pending`,
+        // even when older than DIR_SIZE_CACHE_TTL. TTL-expired hits are
+        // served stale immediately and queued for background refresh below;
+        // genuine misses report zeros with `size_pending: true` for the
+        // frontend poll loop. A detached thread fills the missing subtrees
+        // and refreshes stale ones via `scan_tree_into_cache` without
+        // stalling this response.
         // Compat: `size` is the recursive total for dirs (old clients show
         // `size`; new clients prefer `total_size` + `file_count`).
         let mut pending_fill: Vec<PathBuf> = Vec::new();
+        let mut stale_refresh: Vec<PathBuf> = Vec::new();
         match std::fs::read_dir(&abs) {
             Err(e) => return HttpResponse::internal_error(e.to_string()),
             Ok(rd) => {
@@ -87,7 +92,16 @@ impl FileBrowserApp {
                     let (size, total_size, file_count, size_pending) = if is_dir {
                         let abs_child = abs.join(&name);
                         match cached_dir_size_fast(&abs_child, &self.dir_size_cache) {
-                            Some((bytes, count)) => (bytes, bytes, count, false),
+                            Some((bytes, count)) => {
+                                // Fingerprint hit: serve immediately even if
+                                // stale; queue an async refresh so external
+                                // changes that preserve the fingerprint are
+                                // eventually picked up.
+                                if dir_size_cache_is_stale(&abs_child, &self.dir_size_cache) {
+                                    stale_refresh.push(abs_child);
+                                }
+                                (bytes, bytes, count, false)
+                            }
                             None => {
                                 pending_fill.push(abs_child);
                                 (0, 0, 0, true)
@@ -112,18 +126,34 @@ impl FileBrowserApp {
             }
         }
 
-        // On-demand fill for cache misses: one detached thread per `ls`
-        // (bounded to the first 32 misses) computes each missing subtree in
-        // the background. Debounced via a re-check — a concurrent fill or a
-        // fresh scan hit skips the work.
-        if !pending_fill.is_empty() {
-            pending_fill.truncate(32);
+        // On-demand fill + stale refresh: one detached thread per `ls`
+        // handles every miss plus every TTL-expired hit. No truncate cap —
+        // the thread processes entries sequentially with a debounced
+        // re-check (a concurrent fill or fresh scan hit skips the work), so
+        // large listings (~10k folders, already warm from the startup scan)
+        // complete without forcing revisits into `size_pending`.
+        // Keys stay consistent: `abs.join(name)` here equals the
+        // `read_dir` `entry.path()` keys written by `scan_tree_into_cache`
+        // (both non-canonical `root.join(rel)`), so fills always land on the
+        // lookup key.
+        if !pending_fill.is_empty() || !stale_refresh.is_empty() {
             let cache = Arc::clone(&self.dir_size_cache);
             std::thread::Builder::new()
                 .name("filebrowser-dirsize-fill".into())
                 .spawn(move || {
                     for p in pending_fill {
                         if cached_dir_size_fast(&p, &cache).is_some() {
+                            continue;
+                        }
+                        scan_tree_into_cache(&p, &cache, None);
+                    }
+                    for p in stale_refresh {
+                        // Already refreshed concurrently, or evicted (miss
+                        // handled on next ls) — skip the rescan.
+                        if !dir_size_cache_is_stale(&p, &cache) {
+                            continue;
+                        }
+                        if cached_dir_size_fast(&p, &cache).is_none() {
                             continue;
                         }
                         scan_tree_into_cache(&p, &cache, None);
@@ -1162,13 +1192,33 @@ impl FileBrowserApp {
 
         let is_dir = abs.is_dir();
         // Non-blocking: for dirs `size`/`total_size` come from the fast
-        // cache-hit path only. On miss report zeros + `size_pending: true`
-        // (frontend polls `ls` until the background fill lands) and spawn a
-        // detached single-dir fill. `file_count` likewise 0 while pending;
-        // truly-empty dirs report `size_pending: false`.
+        // cache-hit path only (fingerprint match, any age — never
+        // `size_pending` on a matching entry). On miss report zeros +
+        // `size_pending: true` (frontend polls `ls` until the background
+        // fill lands) and spawn a detached single-dir fill. On a stale
+        // (TTL-expired) hit serve the cached totals immediately with
+        // `size_pending: false` and spawn a background refresh.
+        // `file_count` likewise 0 while pending; truly-empty dirs report
+        // `size_pending: false`.
         let (size, total_size, file_count, size_pending) = if is_dir {
             match cached_dir_size_fast(&abs, &self.dir_size_cache) {
-                Some((bytes, count)) => (bytes, bytes, count, false),
+                Some((bytes, count)) => {
+                    if dir_size_cache_is_stale(&abs, &self.dir_size_cache) {
+                        let cache = Arc::clone(&self.dir_size_cache);
+                        let p = abs.clone();
+                        std::thread::Builder::new()
+                            .name("filebrowser-dirsize-fill".into())
+                            .spawn(move || {
+                                if dir_size_cache_is_stale(&p, &cache)
+                                    && cached_dir_size_fast(&p, &cache).is_some()
+                                {
+                                    scan_tree_into_cache(&p, &cache, None);
+                                }
+                            })
+                            .ok();
+                    }
+                    (bytes, bytes, count, false)
+                }
                 None => {
                     let cache = Arc::clone(&self.dir_size_cache);
                     let p = abs.clone();
