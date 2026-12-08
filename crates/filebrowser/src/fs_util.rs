@@ -2,7 +2,8 @@ use bytehive_core::HttpResponse;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Guardrails for zip downloads. A 504 from a reverse proxy almost always
 /// means the request buffered for longer than the proxy's timeout, so fail
@@ -12,6 +13,406 @@ pub const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const MAX_ZIP_FILE_COUNT: usize = 5_000;
 /// Cap for recursive `dir_size` walks so a huge tree can't stall `ls`.
 pub const DIR_SIZE_MAX_ENTRIES: usize = 20_000;
+/// TTL for `cached_dir_size` hits. Mutations via the filebrowser handlers
+/// invalidate explicitly; the TTL only bounds staleness from external
+/// (out-of-band) filesystem changes.
+pub const DIR_SIZE_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Global entry budget for the background full-tree scan (`scan_tree_into_cache`).
+/// Unlike the per-request `DIR_SIZE_MAX_ENTRIES` cap, the background scan has
+/// no per-directory limit so small folders are exact; the budget only stops
+/// pathological trees (millions of entries) from running forever.
+pub const SCAN_TREE_MAX_ENTRIES: usize = 5_000_000;
+/// Opportunistic bounds so the cache can't grow without limit.
+// Each entry is ~100-200 bytes + path, so even 100k entries is only tens
+// of MB. Sized to comfortably hold 10k+ folders without thrashing.
+const DIR_SIZE_CACHE_SOFT_CAP: usize = 50_000;
+const DIR_SIZE_CACHE_HARD_CAP: usize = 100_000;
+
+/// Cached recursive size for one directory.
+#[derive(Debug, Clone)]
+pub struct CachedDirSize {
+    pub bytes: u64,
+    pub count: u64,
+    pub max_mtime_secs: i64,
+    pub child_count: usize,
+    pub computed_at: Instant,
+}
+
+/// In-memory cache for recursive directory sizes.
+///
+/// Keys are absolute paths (as built by `resolve()`); values hold the last
+/// full-walk totals plus a single-level fingerprint used for validation.
+pub type DirSizeCache = Arc<parking_lot::RwLock<HashMap<PathBuf, CachedDirSize>>>;
+
+/// Create an empty dir-size cache.
+pub fn new_dir_size_cache() -> DirSizeCache {
+    Arc::new(parking_lot::RwLock::new(HashMap::new()))
+}
+
+/// Single-level fingerprint: `(max_mtime_secs, child_count)` over the
+/// directory itself plus its immediate children (skipping `.bh_filesync`).
+///
+/// `None` when the directory can't be listed.
+fn fingerprint_dir(path: &Path) -> Option<(i64, usize)> {
+    let mut max_mtime: i64 = 0;
+    if let Ok(meta) = std::fs::metadata(path) {
+        if let Ok(m) = meta.modified() {
+            if let Ok(d) = m.duration_since(std::time::UNIX_EPOCH) {
+                max_mtime = d.as_secs() as i64;
+            }
+        }
+    }
+    let rd = std::fs::read_dir(path).ok()?;
+    let mut child_count: usize = 0;
+    for entry in rd.flatten() {
+        if entry.file_name().to_string_lossy() == ".bh_filesync" {
+            continue;
+        }
+        child_count += 1;
+        if let Ok(meta) = entry.metadata() {
+            if let Ok(m) = meta.modified() {
+                if let Ok(d) = m.duration_since(std::time::UNIX_EPOCH) {
+                    let s = d.as_secs() as i64;
+                    if s > max_mtime {
+                        max_mtime = s;
+                    }
+                }
+            }
+        }
+    }
+    Some((max_mtime, child_count))
+}
+
+/// Cached variant of [`dir_size`].
+///
+/// Fast path is a single-level `read_dir` fingerprint; on fingerprint match
+/// (plus TTL) the cached totals are returned without walking the tree.
+/// On miss the full [`dir_size`] walk runs and the cache is updated.
+/// Thread-safe with short lock scopes (clone under read, compute outside).
+pub fn cached_dir_size(path: &Path, max_entries: usize, cache: &DirSizeCache) -> (u64, u64) {
+    let Some((cur_max, cur_count)) = fingerprint_dir(path) else {
+        return dir_size(path, max_entries);
+    };
+
+    // Short read-locked lookup; clone the totals and drop the guard before
+    // any expensive work.
+    let hit = {
+        let guard = cache.read();
+        guard
+            .get(path)
+            .filter(|e| {
+                e.child_count == cur_count
+                    && e.max_mtime_secs == cur_max
+                    && e.computed_at.elapsed() < DIR_SIZE_CACHE_TTL
+            })
+            .map(|e| (e.bytes, e.count))
+    };
+    if let Some(v) = hit {
+        return v;
+    }
+
+    let (bytes, count) = dir_size(path, max_entries);
+    // Re-fingerprint after the walk so the stored fingerprint reflects the
+    // state the totals were computed from.
+    let (fp_max, fp_count) = fingerprint_dir(path).unwrap_or((cur_max, cur_count));
+    {
+        let mut guard = cache.write();
+        if guard.len() > DIR_SIZE_CACHE_SOFT_CAP {
+            guard.retain(|_, e| e.computed_at.elapsed() < DIR_SIZE_CACHE_TTL);
+        }
+        if guard.len() > DIR_SIZE_CACHE_HARD_CAP {
+            // Over hard cap even after TTL purge: evict oldest-first down to
+            // soft cap instead of clear() to avoid a thundering-herd rewalk
+            // of every folder on next ls.
+            let mut oldest: Vec<(PathBuf, Instant)> = guard
+                .iter()
+                .map(|(k, e)| (k.clone(), e.computed_at))
+                .collect();
+            oldest.sort_by_key(|(_, t)| *t);
+            let to_remove = guard.len().saturating_sub(DIR_SIZE_CACHE_SOFT_CAP);
+            for (k, _) in oldest.into_iter().take(to_remove) {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(
+            path.to_path_buf(),
+            CachedDirSize {
+                bytes,
+                count,
+                max_mtime_secs: fp_max,
+                child_count: fp_count,
+                computed_at: Instant::now(),
+            },
+        );
+    }
+    (bytes, count)
+}
+
+/// Non-blocking cache lookup: fingerprint + read-lock hit only.
+///
+/// Returns `Some((bytes, count))` when a fresh cache entry matches the
+/// directory's current single-level fingerprint, otherwise `None`. Never
+/// walks the tree and never writes to the cache — safe to call on the
+/// request path (`handle_ls` / `handle_detect`).
+pub fn cached_dir_size_fast(path: &Path, cache: &DirSizeCache) -> Option<(u64, u64)> {
+    let (cur_max, cur_count) = fingerprint_dir(path)?;
+    let guard = cache.read();
+    guard
+        .get(path)
+        .filter(|e| {
+            e.child_count == cur_count
+                && e.max_mtime_secs == cur_max
+                && e.computed_at.elapsed() < DIR_SIZE_CACHE_TTL
+        })
+        .map(|e| (e.bytes, e.count))
+}
+
+/// Returns `true` when no fresh cached size exists for `path`.
+///
+/// Convenience wrapper over [`cached_dir_size_fast`]: `true` means the
+/// caller should report `size_pending: true` (with zero sizes for compat)
+/// and let the background scan / on-demand fill populate the entry.
+pub fn dir_size_pending(path: &Path, cache: &DirSizeCache) -> bool {
+    cached_dir_size_fast(path, cache).is_none()
+}
+
+/// Insert a batch of scanned entries, applying the same soft/hard cap
+/// eviction policy as [`cached_dir_size`].
+fn insert_cached_batch(cache: &DirSizeCache, batch: Vec<(PathBuf, CachedDirSize)>) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut guard = cache.write();
+    if guard.len() + batch.len() > DIR_SIZE_CACHE_SOFT_CAP {
+        guard.retain(|_, e| e.computed_at.elapsed() < DIR_SIZE_CACHE_TTL);
+    }
+    if guard.len() + batch.len() > DIR_SIZE_CACHE_HARD_CAP {
+        // Over hard cap even after TTL purge: evict oldest-first to make
+        // room for the batch instead of clear() to avoid a rewalk storm.
+        let mut oldest: Vec<(PathBuf, Instant)> = guard
+            .iter()
+            .map(|(k, e)| (k.clone(), e.computed_at))
+            .collect();
+        oldest.sort_by_key(|(_, t)| *t);
+        let to_remove = (guard.len() + batch.len()).saturating_sub(DIR_SIZE_CACHE_SOFT_CAP);
+        for (k, _) in oldest.into_iter().take(to_remove) {
+            guard.remove(&k);
+        }
+    }
+    for (k, v) in batch {
+        guard.insert(k, v);
+    }
+}
+
+/// Background full-tree scan: populate `cache` for `root` and every
+/// subdirectory below it, without blocking any request.
+///
+/// Performs a single iterative post-order walk (`Vec<(PathBuf, bool)>`
+/// visited flag) from `root` with exactly one `read_dir` per directory.
+/// Each listing is reused both for the single-level fingerprint
+/// (`max_mtime_secs`, `child_count`) and for bottom-up aggregation of
+/// `(bytes, count)`, so no second fingerprint IO is needed. `.bh_filesync`
+/// is skipped everywhere. There is no per-directory entry cap during
+/// aggregation (small folders stay exact); a global
+/// [`SCAN_TREE_MAX_ENTRIES`] budget plus the `should_stop` poll bound
+/// pathological trees and let callers abort on shutdown.
+///
+/// `should_stop` is a poll closure (to avoid a `crossbeam-channel`
+/// dependency here); pass `Some(&|| shutdown.try_recv().is_ok())` from the
+/// `filebrowser-dirsize-scan` thread, or `None` for one-shot background
+/// fills. Completed subtrees are still flushed to the cache on early abort.
+///
+/// Returns the number of directories cached.
+pub fn scan_tree_into_cache(
+    root: &Path,
+    cache: &DirSizeCache,
+    should_stop: Option<&dyn Fn() -> bool>,
+) -> usize {
+    if !root.is_dir() {
+        return 0;
+    }
+    let stopped = || should_stop.map(|f| f()).unwrap_or(false);
+
+    struct Partial {
+        file_bytes: u64,
+        file_count: u64,
+        fp_max: i64,
+        fp_count: usize,
+        child_dirs: Vec<PathBuf>,
+    }
+
+    let mut stack: Vec<(PathBuf, bool)> = vec![(root.to_path_buf(), false)];
+    let mut partials: HashMap<PathBuf, Partial> = HashMap::new();
+    let mut done: HashMap<PathBuf, (u64, u64)> = HashMap::new();
+    let mut batch: Vec<(PathBuf, CachedDirSize)> = Vec::new();
+    let mut seen: usize = 0;
+    let mut pops: usize = 0;
+    let mut over_budget = false;
+    let now = Instant::now();
+
+    while let Some((path, visited)) = stack.pop() {
+        pops += 1;
+        if pops % 256 == 0 && stopped() {
+            log::info!("scan_tree_into_cache aborted by shutdown at {:?}", path);
+            break;
+        }
+        if visited {
+            if let Some(info) = partials.remove(&path) {
+                let mut bytes = info.file_bytes;
+                let mut count = info.file_count;
+                for child in &info.child_dirs {
+                    if let Some((cb, cc)) = done.get(child) {
+                        bytes = bytes.saturating_add(*cb);
+                        count += *cc;
+                    }
+                }
+                done.insert(path.clone(), (bytes, count));
+                batch.push((
+                    path,
+                    CachedDirSize {
+                        bytes,
+                        count,
+                        max_mtime_secs: info.fp_max,
+                        child_count: info.fp_count,
+                        computed_at: now,
+                    },
+                ));
+            }
+            continue;
+        }
+        if stopped() {
+            log::info!("scan_tree_into_cache aborted by shutdown before {:?}", path);
+            break;
+        }
+        // Single read_dir per directory; the listing feeds both the
+        // fingerprint and the bottom-up totals (no second IO).
+        let dir_mtime: i64 = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let Ok(rd) = std::fs::read_dir(&path) else {
+            partials.insert(
+                path.clone(),
+                Partial {
+                    file_bytes: 0,
+                    file_count: 0,
+                    fp_max: dir_mtime,
+                    fp_count: 0,
+                    child_dirs: Vec::new(),
+                },
+            );
+            stack.push((path, true));
+            continue;
+        };
+        let mut file_bytes: u64 = 0;
+        let mut file_count: u64 = 0;
+        let mut fp_max: i64 = dir_mtime;
+        let mut fp_count: usize = 0;
+        let mut child_dirs: Vec<PathBuf> = Vec::new();
+        if !over_budget {
+            for entry in rd.flatten() {
+                seen += 1;
+                if seen > SCAN_TREE_MAX_ENTRIES {
+                    over_budget = true;
+                    log::warn!(
+                        "scan_tree_into_cache truncated: root={:?} budget={} dirs_so_far={}",
+                        root,
+                        SCAN_TREE_MAX_ENTRIES,
+                        done.len()
+                    );
+                    break;
+                }
+                if entry.file_name().to_string_lossy() == ".bh_filesync" {
+                    continue;
+                }
+                fp_count += 1;
+                // One metadata call per child, reused for type + len + mtime.
+                let meta = entry.metadata().ok();
+                if let Some(m) = &meta {
+                    if let Ok(t) = m.modified() {
+                        if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                            let s = d.as_secs() as i64;
+                            if s > fp_max {
+                                fp_max = s;
+                            }
+                        }
+                    }
+                }
+                let is_dir = meta
+                    .as_ref()
+                    .map(|m| m.is_dir())
+                    .unwrap_or_else(|| entry.path().is_dir());
+                if is_dir {
+                    child_dirs.push(entry.path());
+                } else {
+                    file_count += 1;
+                    file_bytes =
+                        file_bytes.saturating_add(meta.as_ref().map(|m| m.len()).unwrap_or(0));
+                }
+            }
+        }
+        if over_budget {
+            // Budget exhausted: cache this dir as file-only (no further
+            // descent) so ancestors still get aggregated totals.
+            child_dirs.clear();
+        }
+        partials.insert(
+            path.clone(),
+            Partial {
+                file_bytes,
+                file_count,
+                fp_max,
+                fp_count,
+                child_dirs: child_dirs.clone(),
+            },
+        );
+        stack.push((path, true));
+        for child in child_dirs.into_iter().rev() {
+            stack.push((child, false));
+        }
+        if seen % 4096 == 0 && stopped() {
+            log::info!("scan_tree_into_cache aborted by shutdown during listing");
+            break;
+        }
+    }
+
+    let n = batch.len();
+    insert_cached_batch(cache, batch);
+    if over_budget || n == 0 {
+        log::info!(
+            "scan_tree_into_cache done root={:?} dirs={} entries_seen={} over_budget={}",
+            root,
+            n,
+            seen,
+            over_budget
+        );
+    } else {
+        log::info!(
+            "scan_tree_into_cache done root={:?} dirs={} entries_seen={}",
+            root,
+            n,
+            seen
+        );
+    }
+    n
+}
+
+/// Invalidate cache entries affected by a mutation at `path`.
+///
+/// Removes the exact entry plus:
+/// - descendants (`key.starts_with(path)` — e.g. deleting/renaming a dir
+///   invalidates cached sizes inside it), and
+/// - ancestors (`path.starts_with(key)` — e.g. a file write changes every
+///   parent dir's recursive total).
+///
+/// Callers pass the mutated absolute path (file or dir); ancestors are
+/// purged automatically so handlers only need one call per affected path.
+pub fn invalidate_dir_cache(cache: &DirSizeCache, path: &Path) {
+    let mut guard = cache.write();
+    guard.retain(|k, _| !(k == path || k.starts_with(path) || path.starts_with(k)));
+}
 
 pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let rel = rel.trim_start_matches('/').replace('\\', "/");
@@ -124,7 +525,8 @@ fn is_already_compressed(name: &str) -> bool {
             .unwrap_or("")
             .to_ascii_lowercase()
             .as_str(),
-        "zip" | "gz"
+        "zip"
+            | "gz"
             | "tgz"
             | "bz2"
             | "xz"
@@ -261,8 +663,7 @@ pub fn zip_directory(abs: &Path, _rel: &str) -> HttpResponse {
         );
         return HttpResponse::bad_request(format!(
             "folder too large to zip ({} > {} limit)",
-            total_bytes,
-            MAX_ZIP_UNCOMPRESSED_BYTES
+            total_bytes, MAX_ZIP_UNCOMPRESSED_BYTES
         ));
     }
 
@@ -296,8 +697,7 @@ pub fn zip_directory(abs: &Path, _rel: &str) -> HttpResponse {
                     let opts = zip_options_for(&rel_str);
                     zip.add_directory(format!("{rel_str}/"), opts)
                         .map_err(|e| {
-                            let msg =
-                                format!("add_directory {rel_str}: {e}");
+                            let msg = format!("add_directory {rel_str}: {e}");
                             log::error!("zip_directory {msg}");
                             msg
                         })?;
@@ -433,12 +833,9 @@ pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
                 }
             } else {
                 est_files += 1;
-                est_bytes =
-                    est_bytes.saturating_add(abs.metadata().map(|m| m.len()).unwrap_or(0));
+                est_bytes = est_bytes.saturating_add(abs.metadata().map(|m| m.len()).unwrap_or(0));
             }
-            if est_files as usize > MAX_ZIP_FILE_COUNT
-                || est_bytes > MAX_ZIP_UNCOMPRESSED_BYTES
-            {
+            if est_files as usize > MAX_ZIP_FILE_COUNT || est_bytes > MAX_ZIP_UNCOMPRESSED_BYTES {
                 break;
             }
             let _ = rel;
@@ -679,5 +1076,191 @@ pub fn mime_for_file(path: &str) -> &'static str {
         "ppt" => "application/vnd.ms-powerpoint",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod dir_size_cache_tests {
+    use super::*;
+    use std::fs;
+    use std::time::Duration;
+
+    fn write_file(path: &Path, contents: &[u8]) {
+        if let Some(p) = path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn cache_hit_avoids_rewalk_until_invalidated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let sub = root.join("sub");
+        write_file(&sub.join("file.txt"), b"hello");
+
+        let cache = new_dir_size_cache();
+        let (b1, c1) = cached_dir_size(&root, DIR_SIZE_MAX_ENTRIES, &cache);
+        assert_eq!((b1, c1), (5, 1));
+        assert!(cache.read().contains_key(&root));
+
+        // Mutate nested content out-of-band. The top-level fingerprint
+        // (immediate child dir mtime + child count) is unchanged, so the
+        // second call must be a hit returning stale totals without rewalking.
+        write_file(
+            &sub.join("file.txt"),
+            b"hello world, much longer content here",
+        );
+        let (b2, c2) = cached_dir_size(&root, DIR_SIZE_MAX_ENTRIES, &cache);
+        assert_eq!((b2, c2), (5, 1), "expected stale hit before invalidation");
+
+        // Explicit invalidation (as mutation handlers do) purges the root
+        // entry via the ancestor rule, so the next call rewalks.
+        invalidate_dir_cache(&cache, &sub.join("file.txt"));
+        assert!(!cache.read().contains_key(&root));
+        let (b3, c3) = cached_dir_size(&root, DIR_SIZE_MAX_ENTRIES, &cache);
+        assert_eq!(c3, 1);
+        assert!(b3 > b1, "expected rewalk after invalidation: {b3} > {b1}");
+        let _ = c2;
+    }
+
+    #[test]
+    fn new_file_changes_fingerprint_and_misses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        write_file(&root.join("a.txt"), b"12345");
+
+        let cache = new_dir_size_cache();
+        let (b1, c1) = cached_dir_size(&root, DIR_SIZE_MAX_ENTRIES, &cache);
+        assert_eq!((b1, c1), (5, 1));
+
+        // New immediate child changes child_count => automatic miss, no
+        // explicit invalidation needed.
+        write_file(&root.join("b.txt"), b"abcdef");
+        let (b2, c2) = cached_dir_size(&root, DIR_SIZE_MAX_ENTRIES, &cache);
+        assert_eq!(c2, 2);
+        assert_eq!(b2, 11);
+    }
+
+    #[test]
+    fn subtree_purge_removes_descendants_and_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let sub = root.join("sub");
+        let nested = sub.join("nested");
+        write_file(&nested.join("f.txt"), b"data");
+
+        let cache = new_dir_size_cache();
+        let _ = cached_dir_size(&root, DIR_SIZE_MAX_ENTRIES, &cache);
+        let _ = cached_dir_size(&sub, DIR_SIZE_MAX_ENTRIES, &cache);
+        let _ = cached_dir_size(&nested, DIR_SIZE_MAX_ENTRIES, &cache);
+        assert_eq!(cache.read().len(), 3);
+
+        // Invalidating the middle dir must purge its subtree (nested) and
+        // its ancestors (root) via the bidirectional prefix rule.
+        invalidate_dir_cache(&cache, &sub);
+        assert!(cache.read().is_empty());
+
+        // Repopulate, then invalidating a leaf file purges ancestors too.
+        let _ = cached_dir_size(&root, DIR_SIZE_MAX_ENTRIES, &cache);
+        let _ = cached_dir_size(&sub, DIR_SIZE_MAX_ENTRIES, &cache);
+        invalidate_dir_cache(&cache, &nested.join("f.txt"));
+        assert!(!cache.read().contains_key(&root));
+        assert!(!cache.read().contains_key(&sub));
+    }
+
+    #[test]
+    fn ttl_expiry_forces_rewalk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        write_file(&root.join("a.txt"), b"12345");
+
+        let cache = new_dir_size_cache();
+        let (b1, _) = cached_dir_size(&root, DIR_SIZE_MAX_ENTRIES, &cache);
+        assert_eq!(b1, 5);
+
+        // Age the entry past the TTL; fingerprint still matches but the hit
+        // must be rejected and the tree rewalked.
+        {
+            let mut guard = cache.write();
+            if let Some(e) = guard.get_mut(&root) {
+                e.computed_at = Instant::now() - DIR_SIZE_CACHE_TTL - Duration::from_secs(1);
+            }
+        }
+        write_file(&root.join("a.txt"), b"12345");
+        let (b2, c2) = cached_dir_size(&root, DIR_SIZE_MAX_ENTRIES, &cache);
+        assert_eq!((b2, c2), (5, 1));
+        // Entry was refreshed.
+        assert!(cache.read().get(&root).unwrap().computed_at.elapsed() < DIR_SIZE_CACHE_TTL);
+    }
+
+    #[test]
+    fn fast_path_returns_none_on_miss_without_walking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        write_file(&root.join("a.txt"), b"12345");
+
+        let cache = new_dir_size_cache();
+        // Miss: no entry yet, and the lookup must not populate the cache.
+        assert_eq!(cached_dir_size_fast(&root, &cache), None);
+        assert!(dir_size_pending(&root, &cache));
+        assert!(cache.read().is_empty());
+    }
+
+    #[test]
+    fn fast_path_hits_after_scan_without_rewalk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        write_file(&root.join("a.txt"), b"12345");
+
+        let cache = new_dir_size_cache();
+        // Populate via the blocking path once (test-only), then the fast
+        // path must hit with identical totals and no walk.
+        let (b1, c1) = cached_dir_size(&root, DIR_SIZE_MAX_ENTRIES, &cache);
+        assert_eq!((b1, c1), (5, 1));
+        assert_eq!(cached_dir_size_fast(&root, &cache), Some((5, 1)));
+        assert!(!dir_size_pending(&root, &cache));
+    }
+
+    #[test]
+    fn scan_tree_populates_root_and_sub() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let sub = root.join("sub");
+        let nested = sub.join("nested");
+        write_file(&root.join("top.txt"), b"12345"); // 5 bytes
+        write_file(&sub.join("mid.txt"), b"abcdef"); // 6 bytes
+        write_file(&nested.join("leaf.txt"), b"xyz"); // 3 bytes
+                                                      // Internal sync folder must be skipped by the scan.
+        write_file(
+            &root.join(".bh_filesync").join("skip.txt"),
+            b"should-not-count-1234567890",
+        );
+
+        let cache = new_dir_size_cache();
+        // Fast path misses everywhere before the scan.
+        assert_eq!(cached_dir_size_fast(&root, &cache), None);
+        assert_eq!(cached_dir_size_fast(&sub, &cache), None);
+
+        let n = scan_tree_into_cache(&root, &cache, None);
+        assert!(n >= 3, "expected root+sub+nested cached, got {n}");
+
+        // Bottom-up totals: nested=3/1, sub=9/2, root=14/3.
+        assert_eq!(cached_dir_size_fast(&nested, &cache), Some((3, 1)));
+        assert_eq!(cached_dir_size_fast(&sub, &cache), Some((9, 2)));
+        assert_eq!(cached_dir_size_fast(&root, &cache), Some((14, 3)));
+        assert!(!dir_size_pending(&root, &cache));
+
+        // Non-blocking contract: fast hit matches the blocking totals.
+        let (b, c) = cached_dir_size(&root, DIR_SIZE_MAX_ENTRIES, &cache);
+        assert_eq!((b, c), (14, 3));
+    }
+
+    #[test]
+    fn scan_tree_skips_missing_root() {
+        let cache = new_dir_size_cache();
+        let missing = std::path::PathBuf::from("/definitely/not/here/bytehive-scan-test");
+        assert_eq!(scan_tree_into_cache(&missing, &cache, None), 0);
+        assert!(cache.read().is_empty());
     }
 }

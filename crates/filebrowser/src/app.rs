@@ -1,4 +1,5 @@
 use crate::config::FileBrowserConfig;
+use crate::fs_util::CachedDirSize;
 use crate::share::Share;
 use bytehive_core::html::FILEBROWSER_HTML;
 use bytehive_core::{
@@ -20,6 +21,7 @@ pub struct FileBrowserApp {
     pub inner: RwLock<Option<Inner>>,
 
     pub shares: Arc<RwLock<HashMap<String, Share>>>,
+    pub dir_size_cache: Arc<RwLock<HashMap<PathBuf, CachedDirSize>>>,
     filesync_root: Option<PathBuf>,
     filesync_trash_expiry_days: Option<u64>,
 }
@@ -41,6 +43,7 @@ impl FileBrowserApp {
         Arc::new(Self {
             inner: RwLock::new(None),
             shares: Arc::new(RwLock::new(HashMap::new())),
+            dir_size_cache: crate::fs_util::new_dir_size_cache(),
             filesync_root,
             filesync_trash_expiry_days,
         })
@@ -48,6 +51,11 @@ impl FileBrowserApp {
 
     pub fn root(&self) -> Option<PathBuf> {
         self.inner.read().as_ref().map(|i| i.root.clone())
+    }
+
+    /// Clone the shared dir-size cache handle.
+    pub fn dir_size_cache_handle(&self) -> Arc<RwLock<HashMap<PathBuf, CachedDirSize>>> {
+        Arc::clone(&self.dir_size_cache)
     }
 }
 
@@ -89,12 +97,37 @@ impl App for FileBrowserApp {
         let trash_manager =
             bytehive_core::TrashManager::new(root.clone(), self.filesync_trash_expiry_days);
 
+        let scan_root = root.clone();
         *self.inner.write() = Some(Inner {
             root,
             max_upload_bytes: cfg.max_upload_mb * 1024 * 1024,
             allow_delete: cfg.allow_delete,
             trash_manager: trash_manager.clone(),
         });
+
+        // Active background BFS: single full-tree scan at startup so `ls`
+        // stays non-blocking (cache hits via `cached_dir_size_fast`).
+        // One-shot thread — exits after the scan; mutations invalidate
+        // explicitly and on-demand fill threads cover later misses.
+        // Never blocks start(): only the spawn runs here.
+        let scan_cache = Arc::clone(&self.dir_size_cache);
+        let shutdown3 = ctx.shutdown.clone();
+        std::thread::Builder::new()
+            .name("filebrowser-dirsize-scan".into())
+            .spawn(move || {
+                let should_stop = || shutdown3.try_recv().is_ok();
+                let n = crate::fs_util::scan_tree_into_cache(
+                    &scan_root,
+                    &scan_cache,
+                    Some(&should_stop as &dyn Fn() -> bool),
+                );
+                log::info!(
+                    "filebrowser-dirsize-scan done root={:?} dirs={}",
+                    scan_root,
+                    n
+                );
+            })
+            .map_err(CoreError::Io)?;
 
         let shares_arc = Arc::clone(&self.shares);
         let shutdown = ctx.shutdown.clone();
