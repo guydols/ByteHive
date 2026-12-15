@@ -1,7 +1,5 @@
-use argon2::{
-    password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
-    Argon2,
-};
+pub use crate::crypto::VerifyError;
+use crate::crypto::{constant_eq as crypto_constant_eq, hash_password as argon2_hash};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -125,11 +123,11 @@ impl AuthContext {
             method: AuthMethod::AdminToken,
         }
     }
-    fn for_api_key(key: &ApiKey) -> Self {
+    fn for_api_key(key: &ApiKey, groups: Vec<String>) -> Self {
         AuthContext {
             username: key.effective_username(),
             display_name: format!("API Key: {}", key.name),
-            groups: vec![GROUP_ADMIN.into(), GROUP_USER.into()],
+            groups,
             method: AuthMethod::ApiKey {
                 key_name: key.name.clone(),
             },
@@ -258,23 +256,11 @@ impl UserStore {
     }
 
     pub fn hash_password(password: &str) -> String {
-        let salt = SaltString::generate(&mut OsRng);
-        Argon2::default()
-            .hash_password(password.as_bytes(), &salt)
-            .expect("Argon2 hashing failed — OS random source unavailable")
-            .to_string()
+        argon2_hash(password)
     }
 
     pub fn verify_password(stored_hash: &str, password: &str) -> Result<bool, VerifyError> {
-        if is_legacy_sha256(stored_hash) {
-            return Err(VerifyError::LegacyHash);
-        }
-
-        let parsed = PasswordHash::new(stored_hash).map_err(|_| VerifyError::InvalidFormat)?;
-
-        Ok(Argon2::default()
-            .verify_password(password.as_bytes(), &parsed)
-            .is_ok())
+        crate::crypto::verify_password(stored_hash, password)
     }
 
     pub fn login(&self, username: &str, password: &str) -> Option<Session> {
@@ -351,15 +337,21 @@ impl UserStore {
             });
         }
         {
-            let keys = self.api_keys.read();
-            if let Some(key) = keys
-                .iter()
-                .find(|k| constant_eq(&k.key, credential) && !k.is_expired())
-            {
-                return Some(AuthContext::for_api_key(key));
+            let key = {
+                let keys = self.api_keys.read();
+                keys.iter()
+                    .find(|k| crypto_constant_eq(&k.key, credential) && !k.is_expired())
+                    .cloned()
+            };
+            if let Some(key) = key {
+                // API keys act as a real user label: their group memberships
+                // come from the actual user/group tables, never an implicit
+                // admin grant.
+                let groups = self.groups_for_user(&key.effective_username());
+                return Some(AuthContext::for_api_key(&key, groups));
             }
         }
-        if !self.admin_token.is_empty() && constant_eq(&self.admin_token, credential) {
+        if !self.admin_token.is_empty() && crypto_constant_eq(&self.admin_token, credential) {
             return Some(AuthContext::admin_token());
         }
         None
@@ -514,6 +506,11 @@ impl UserStore {
         let name = name.into();
         let as_user = as_user.into();
         let as_user = as_user.trim().to_string();
+        if as_user.is_empty() {
+            return Err(
+                "as_user must be a non-empty user label (empty as_user is not allowed)".into(),
+            );
+        }
         {
             let mut keys = self.api_keys.write();
             if keys.iter().any(|k| k.name == name) {
@@ -663,27 +660,6 @@ fn splice_auth_sections(original: &str, fresh_auth: &str) -> String {
         &["users", "groups", "api_keys"],
         fresh_auth,
     )
-}
-
-pub enum VerifyError {
-    LegacyHash,
-
-    InvalidFormat,
-}
-
-fn is_legacy_sha256(s: &str) -> bool {
-    s.len() == 64 && !s.starts_with('$') && s.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-fn constant_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
 }
 
 fn now_ms() -> u64 {

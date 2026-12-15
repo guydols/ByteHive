@@ -3,12 +3,14 @@ pub mod auth;
 pub mod bus;
 pub mod config;
 pub mod config_store;
+pub mod crypto;
 pub mod error;
 pub mod html;
 pub mod http;
 pub mod logging;
 pub mod registry;
 pub mod safefs;
+pub mod shares;
 pub mod trash;
 pub mod users;
 
@@ -22,6 +24,9 @@ pub use config_store::ConfigStore;
 pub use error::CoreError;
 pub use http::{ApiServer, HttpRequest, HttpResponse};
 pub use registry::{AppInfo, AppRegistry, AppStatus};
+pub use shares::{
+    normalize_prefix, role_at, CascadeReport, Role, ShareError, ShareId, ShareStore,
+};
 pub use trash::{TrashEntry, TrashManager, TrashRestoreError, clear_ledger_covering};
 pub use users::{
     ApiKey, ApiKeyInfo, AuthContext, AuthMethod, Group, Session, UserEntry, UserInfo, UserStore,

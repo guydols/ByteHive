@@ -1,10 +1,12 @@
 use bytehive_filebrowser::{
     crypto::{hash_password, now_ms},
-    share::Share,
+    share::PublicLink,
 };
 
-fn make_share(password: Option<&str>, expires_ms: Option<u64>) -> Share {
-    Share {
+fn make_share(password: Option<&str>, expires_ms: Option<u64>) -> PublicLink {
+    PublicLink {
+        share_id: String::new(),
+        prefix: String::new(),
         token: "tok123".into(),
         path: "docs/file.txt".into(),
         is_dir: false,

@@ -38,6 +38,21 @@ pub struct KnownClient {
     pub addr: String,
     pub first_seen_ms: u64,
     pub last_seen_ms: u64,
+    /// Optional user binding assigned at approval time (used for admission in
+    /// a later phase; cleared when the user is deleted).
+    #[serde(default)]
+    pub bound_user: Option<String>,
+}
+
+/// Validate an optional `bound_user` value: trim, reject control/bidi chars,
+/// cap at [`MAX_LABEL_CHARS`]. Empty becomes `None`.
+pub fn validate_bound_user(raw: &str) -> Result<Option<String>, String> {
+    let label = validate_label(raw)?;
+    if label.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(label))
+    }
 }
 
 /// Maximum label length, counted in Unicode scalar values (after trimming).
@@ -188,6 +203,7 @@ impl KnownClients {
                 addr: addr.to_string(),
                 first_seen_ms: now,
                 last_seen_ms: now,
+                bound_user: None,
             });
             self.save();
             true
@@ -223,6 +239,42 @@ impl KnownClients {
             }
             None => false,
         }
+    }
+
+    /// Set or clear the optional `bound_user` for a known client.
+    pub fn set_bound_user(&mut self, fingerprint: &str, bound_user: Option<String>) -> bool {
+        let bound_user = bound_user
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match self
+            .clients
+            .iter_mut()
+            .find(|c| c.fingerprint == fingerprint)
+        {
+            Some(c) => {
+                c.bound_user = bound_user;
+                self.save();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Clear `bound_user` on every client bound to `username` (user deletion
+    /// cascade). Returns the number of clients changed.
+    pub fn clear_bound_user(&mut self, username: &str) -> usize {
+        let username = username.trim();
+        let mut changed = 0usize;
+        for c in self.clients.iter_mut() {
+            if c.bound_user.as_deref() == Some(username) {
+                c.bound_user = None;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.save();
+        }
+        changed
     }
 
     pub fn remove(&mut self, fingerprint: &str) -> bool {

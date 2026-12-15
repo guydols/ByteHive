@@ -950,9 +950,14 @@ mod tests {
         let reader = std::thread::spawn(move || {
             let a = vec![b'a'; 4096];
             let b = vec![b'b'; 4096];
+            let initial = b"hello".to_vec();
             while !stop2.load(Ordering::Relaxed) {
                 let data = root2.read(&rel("f.bin")).unwrap();
-                assert!(data == a || data == b, "partial read: {}", data.len());
+                assert!(
+                    data == initial || data == a || data == b,
+                    "partial read: {}",
+                    data.len()
+                );
             }
         });
         let a = vec![b'a'; 4096];

@@ -2,6 +2,7 @@ use crate::bus::{BusMessage, MessageBus};
 use crate::config::AppConfig;
 use crate::error::CoreError;
 use crate::http::{HttpRequest, HttpResponse};
+use crate::shares::ShareStore;
 use crate::users::{AuthContext, UserStore};
 use crossbeam_channel::Receiver;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,9 @@ pub struct AppContext {
     pub shutdown: Receiver<()>,
     pub auth_service: Arc<UserStore>,
     pub config_path: PathBuf,
+    /// Multi-share ACL store (Phase 3): shared by core HTTP, filebrowser,
+    /// filesync and notes.
+    pub shares: Arc<ShareStore>,
 }
 
 impl AppContext {

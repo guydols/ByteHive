@@ -2,7 +2,7 @@ use bytehive_core::auth::Auth;
 use bytehive_core::config::FrameworkConfig;
 use bytehive_core::config_store::ConfigStore;
 use bytehive_core::logging;
-use bytehive_core::{ApiServer, AppRegistry, MessageBus, UserStore};
+use bytehive_core::{ApiServer, AppRegistry, MessageBus, ShareStore, UserStore};
 use bytehive_filebrowser::FileBrowserApp;
 
 use clap::Parser;
@@ -108,11 +108,16 @@ fn main() {
 
     let auth = Arc::new(Auth::new(cfg.framework.http_token.clone()));
 
+    // ShareStore is constructed once here from FrameworkConfig and shared with
+    // core HTTP, filebrowser, filesync and notes via AppContext.shares.
+    let shares = ShareStore::from_config(&cfg, Some(cli.config.clone()));
+
     let registry = AppRegistry::new(
         Arc::clone(&bus),
         Arc::clone(&cfg),
         Arc::clone(&user_store),
         cli.config.clone(),
+        Arc::clone(&shares),
     );
 
     register_filesync(&registry, &cfg);
@@ -124,6 +129,7 @@ fn main() {
         Arc::clone(&bus),
         auth,
         Arc::clone(&user_store),
+        Arc::clone(&shares),
         cfg.framework.web_root.clone(),
     );
 
@@ -281,11 +287,13 @@ mod tests {
         .unwrap();
         assert!(!cfg.apps.contains_key("filesync"));
         let cfg = Arc::new(cfg);
+        let shares = ShareStore::from_config(&cfg, Some(cfg_path.clone()));
         let registry = AppRegistry::new(
             MessageBus::new(),
             Arc::clone(&cfg),
             UserStore::empty(),
             cfg_path.clone(),
+            shares,
         );
         register_filebrowser(&registry, &cfg);
         let info = registry.app_info("filebrowser");

@@ -4,6 +4,7 @@ use bytehive_core::config::FrameworkSection;
 use bytehive_core::error::CoreError;
 use bytehive_core::http::{HttpRequest, HttpResponse};
 use bytehive_core::registry::{AppRegistry, AppStatus};
+use bytehive_core::shares::ShareStore;
 use bytehive_core::users::UserStore;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -68,7 +69,14 @@ fn test_setup() -> (Arc<AppRegistry>, Arc<MockApp>) {
         grants: vec![],
     });
     let user_store = UserStore::empty();
-    let reg = AppRegistry::new(bus, config, user_store, std::path::PathBuf::from("."));
+    let shares = ShareStore::from_config(&config, None);
+    let reg = AppRegistry::new(
+        bus,
+        config,
+        user_store,
+        std::path::PathBuf::from("."),
+        shares,
+    );
     let app = Arc::new(MockApp::new("mock"));
     (reg, app)
 }
@@ -182,7 +190,14 @@ fn responder_setup() -> Arc<AppRegistry> {
         grants: vec![],
     });
     let user_store = UserStore::empty();
-    AppRegistry::new(bus, config, user_store, std::path::PathBuf::from("."))
+    let shares = ShareStore::from_config(&config, None);
+    AppRegistry::new(
+        bus,
+        config,
+        user_store,
+        std::path::PathBuf::from("."),
+        shares,
+    )
 }
 
 #[test]

@@ -4,6 +4,7 @@ use crate::html::{
     ADMIN_DASHBOARD_HTML, BYTEHIVE_ICON_32_PNG, BYTEHIVE_ICON_64_PNG, PORTAL_HTML, SETUP_HTML,
 };
 use crate::registry::AppRegistry;
+use crate::shares::ShareStore;
 use crate::users::{AuthContext, AuthMethod, Group, UserEntry, UserStore};
 
 use axum::{
@@ -145,6 +146,7 @@ pub struct ApiState {
     pub bus: Arc<MessageBus>,
     pub auth: Arc<Auth>,
     pub users: Arc<UserStore>,
+    pub shares: Arc<ShareStore>,
     pub web_root: String,
 }
 
@@ -154,6 +156,7 @@ pub struct ApiServer {
     bus: Arc<MessageBus>,
     auth: Arc<Auth>,
     users: Arc<UserStore>,
+    shares: Arc<ShareStore>,
     web_root: String,
 }
 
@@ -164,6 +167,7 @@ impl ApiServer {
         bus: Arc<MessageBus>,
         auth: Arc<Auth>,
         users: Arc<UserStore>,
+        shares: Arc<ShareStore>,
         web_root: impl Into<String>,
     ) -> Self {
         Self {
@@ -172,6 +176,7 @@ impl ApiServer {
             bus,
             auth,
             users,
+            shares,
             web_root: web_root.into(),
         }
     }
@@ -183,6 +188,7 @@ impl ApiServer {
             bus,
             auth,
             users,
+            shares,
             web_root,
         } = self;
         let state = ApiState {
@@ -190,6 +196,7 @@ impl ApiServer {
             bus,
             auth,
             users,
+            shares,
             web_root,
         };
         std::thread::Builder::new()
@@ -886,7 +893,19 @@ async fn update_user_handler(
 
 async fn delete_user_handler(State(s): State<ApiState>, Path(username): Path<String>) -> Response {
     match s.users.remove_user(&username) {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => {
+            // Cascade: remove user grants + reassign owned shares to admin.
+            if let Err(e) = s.shares.remove_user_cascade(&username) {
+                log::error!("delete_user cascade for '{username}': {e}");
+            }
+            // Filesync clears KnownClient.bound_user on this event.
+            s.bus.publish(
+                "core",
+                "core.user_deleted",
+                json!({ "username": username }),
+            );
+            Json(json!({"ok":true})).into_response()
+        }
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
     }
 }
@@ -921,7 +940,12 @@ async fn create_group_handler(
 
 async fn delete_group_handler(State(s): State<ApiState>, Path(name): Path<String>) -> Response {
     match s.users.remove_group(&name) {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => {
+            if let Err(e) = s.shares.remove_group_cascade(&name) {
+                log::error!("delete_group cascade for '{name}': {e}");
+            }
+            Json(json!({"ok":true})).into_response()
+        }
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
     }
 }
@@ -962,6 +986,13 @@ async fn create_apikey_handler(
     State(s): State<ApiState>,
     Json(b): Json<CreateApiKeyBody>,
 ) -> Response {
+    if b.as_user.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"as_user must be a non-empty user label"})),
+        )
+            .into_response();
+    }
     match s.users.create_api_key(b.name, b.as_user, b.expires_ms) {
         Ok(key) => Json(
             json!({"ok":true,"key":key,"note":"Store this value — it will not be shown again."}),
@@ -1235,17 +1266,20 @@ mod export_tests {
     fn state_with(users: Arc<UserStore>) -> ApiState {
         let bus = MessageBus::new();
         let cfg = Arc::new(FrameworkConfig::default());
+        let shares = ShareStore::from_config(&cfg, None);
         let registry = AppRegistry::new(
             bus.clone(),
             cfg,
             Arc::clone(&users),
             PathBuf::from("config.toml"),
+            Arc::clone(&shares),
         );
         ApiState {
             registry,
             bus,
             auth: Arc::new(Auth::new("")),
             users,
+            shares,
             web_root: String::new(),
         }
     }

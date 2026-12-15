@@ -1,9 +1,17 @@
-use crate::crypto::{constant_eq, hash_password, now_ms};
-use serde::Serialize;
+use crate::crypto::{now_ms, verify_password};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize)]
-pub struct Share {
+/// A public download link. ("Share" now means a sync root/share definition;
+/// public links are `PublicLink`.)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicLink {
     pub token: String,
+    /// Share definition this link belongs to (`""` for legacy links).
+    #[serde(default)]
+    pub share_id: String,
+    /// Prefix (relative path inside the share) this link targets.
+    #[serde(default)]
+    pub prefix: String,
     pub path: String,
     pub is_dir: bool,
     pub name: String,
@@ -16,7 +24,7 @@ pub struct Share {
     pub download_count: u64,
 }
 
-impl Share {
+impl PublicLink {
     pub fn is_expired_at(&self, now: u64) -> bool {
         self.expires_ms.map(|e| e < now).unwrap_or(false)
     }
@@ -28,10 +36,7 @@ impl Share {
     pub fn check_password(&self, provided: &str) -> bool {
         match &self.password_hash {
             None => true,
-            Some(hash) => {
-                let provided_hash = hash_password(provided);
-                constant_eq(hash, &provided_hash)
-            }
+            Some(hash) => verify_password(hash, provided),
         }
     }
 }

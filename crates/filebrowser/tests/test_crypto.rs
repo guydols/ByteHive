@@ -1,10 +1,12 @@
-use bytehive_filebrowser::crypto::{constant_eq, hash_password};
+use bytehive_filebrowser::crypto::{constant_eq, hash_password, verify_password};
 
 #[test]
-fn hash_password_returns_hex_string() {
+fn hash_password_returns_argon2_phc_string() {
     let h = hash_password("test");
-    assert_eq!(h.len(), 64);
-    assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(h.starts_with("$argon2id$"), "hash: {h}");
+    assert!(verify_password(&h, "test"));
+    assert!(!verify_password(&h, "wrong"));
+    assert!(!verify_password(&"a".repeat(64), "test"));
 }
 
 #[test]

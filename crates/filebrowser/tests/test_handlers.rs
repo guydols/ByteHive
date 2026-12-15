@@ -1,6 +1,6 @@
 #![cfg(test)]
 use bytehive_core::{FrameworkConfig, HttpRequest, HttpResponse};
-use bytehive_filebrowser::{hash_password, now_ms, FileBrowserApp, Inner, Share};
+use bytehive_filebrowser::{hash_password, now_ms, FileBrowserApp, Inner, PublicLink};
 use serde_json::Value;
 use std::collections::HashMap;
 use tempfile::TempDir;
@@ -123,8 +123,10 @@ fn status_counts_only_active_shares() {
 
     app.shares.write().insert(
         "expired".into(),
-        Share {
+        PublicLink {
             token: "expired".into(),
+            share_id: String::new(),
+            prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
             name: "f.txt".into(),
@@ -139,8 +141,10 @@ fn status_counts_only_active_shares() {
 
     app.shares.write().insert(
         "active".into(),
-        Share {
+        PublicLink {
             token: "active".into(),
+            share_id: String::new(),
+            prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
             name: "f.txt".into(),
@@ -645,8 +649,10 @@ fn list_shares_excludes_expired() {
 
     app.shares.write().insert(
         "tok1".into(),
-        Share {
+        PublicLink {
             token: "tok1".into(),
+            share_id: String::new(),
+            prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
             name: "f.txt".into(),
@@ -660,8 +666,10 @@ fn list_shares_excludes_expired() {
     );
     app.shares.write().insert(
         "tok2".into(),
-        Share {
+        PublicLink {
             token: "tok2".into(),
+            share_id: String::new(),
+            prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
             name: "f.txt".into(),
@@ -701,8 +709,10 @@ fn delete_share_unauthorized_other_user() {
     let app = make_app(&tmp, true);
     app.shares.write().insert(
         "tok".into(),
-        Share {
+        PublicLink {
             token: "tok".into(),
+            share_id: String::new(),
+            prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
             name: "f.txt".into(),
@@ -725,8 +735,10 @@ fn delete_share_own_share() {
     let app = make_app(&tmp, true);
     app.shares.write().insert(
         "tok".into(),
-        Share {
+        PublicLink {
             token: "tok".into(),
+            share_id: String::new(),
+            prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
             name: "f.txt".into(),
@@ -750,8 +762,10 @@ fn delete_share_admin_can_delete_anybodys() {
     let app = make_app(&tmp, true);
     app.shares.write().insert(
         "tok".into(),
-        Share {
+        PublicLink {
             token: "tok".into(),
+            share_id: String::new(),
+            prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
             name: "f.txt".into(),
@@ -770,8 +784,10 @@ fn delete_share_admin_can_delete_anybodys() {
 fn insert_share(app: &FileBrowserApp, token: &str, path: &str, password: Option<&str>) {
     app.shares.write().insert(
         token.into(),
-        Share {
+        PublicLink {
             token: token.into(),
+            share_id: String::new(),
+            prefix: String::new(),
             path: path.into(),
             is_dir: false,
             name: path.into(),
@@ -808,8 +824,10 @@ fn share_access_expired_returns_html_error() {
     let app = make_app(&tmp, true);
     app.shares.write().insert(
         "tok".into(),
-        Share {
+        PublicLink {
             token: "tok".into(),
+            share_id: String::new(),
+            prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
             name: "f.txt".into(),

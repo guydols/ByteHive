@@ -1,7 +1,12 @@
 use crate::config::FileBrowserConfig;
+use crate::crypto::now_ms;
 use crate::fs_util::CachedDirSize;
-use crate::share::Share;
+use crate::http_util::query_param;
+use crate::share::PublicLink;
 use bytehive_core::html::FILEBROWSER_HTML;
+use bytehive_core::safefs::RelPath;
+use bytehive_core::shares::{Role, ShareStore};
+use bytehive_core::users::{AuthContext, AuthMethod, UserStore};
 use bytehive_core::{
     App, AppContext, AppManifest, BusMessage, CoreError, FrameworkConfig, HttpRequest, HttpResponse,
 };
@@ -10,6 +15,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Maximum failed password attempts per link token within the window.
+pub const SHARE_PASSWORD_MAX_ATTEMPTS: u32 = 5;
+/// Password attempt window (15 minutes).
+pub const SHARE_PASSWORD_WINDOW_MS: u64 = 15 * 60 * 1000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct PasswordAttempt {
+    pub count: u32,
+    pub window_start_ms: u64,
+}
+
 pub struct Inner {
     pub root: PathBuf,
     pub max_upload_bytes: u64,
@@ -17,11 +33,25 @@ pub struct Inner {
     pub trash_manager: std::sync::Arc<bytehive_core::TrashManager>,
 }
 
+#[derive(Clone)]
+pub(crate) struct RequestScope {
+    pub root: PathBuf,
+    pub legacy: bool,
+    pub share_id: Option<String>,
+    pub auth: Option<AuthContext>,
+}
+
 pub struct FileBrowserApp {
     pub inner: RwLock<Option<Inner>>,
 
-    pub shares: Arc<RwLock<HashMap<String, Share>>>,
+    /// Public download links (still served at `GET /shares`).
+    pub shares: Arc<RwLock<HashMap<String, PublicLink>>>,
     pub dir_size_cache: Arc<RwLock<HashMap<PathBuf, CachedDirSize>>>,
+    /// Multi-share ACL store. Replaced with `AppContext.shares` on start.
+    pub share_store: RwLock<Arc<ShareStore>>,
+    /// Real user/group store; used to revalidate link creators.
+    pub auth_service: RwLock<Option<Arc<UserStore>>>,
+    pub password_attempts: Arc<RwLock<HashMap<String, PasswordAttempt>>>,
     filesync_root: Option<PathBuf>,
     filesync_trash_expiry_days: Option<u64>,
 }
@@ -40,10 +70,15 @@ impl FileBrowserApp {
             .and_then(|v| v.as_integer())
             .map(|v| v as u64);
 
+        let shares = ShareStore::from_config(fw_config, None);
+
         Arc::new(Self {
             inner: RwLock::new(None),
             shares: Arc::new(RwLock::new(HashMap::new())),
             dir_size_cache: crate::fs_util::new_dir_size_cache(),
+            share_store: RwLock::new(shares),
+            auth_service: RwLock::new(None),
+            password_attempts: Arc::new(RwLock::new(HashMap::new())),
             filesync_root,
             filesync_trash_expiry_days,
         })
@@ -56,6 +91,241 @@ impl FileBrowserApp {
     /// Clone the shared dir-size cache handle.
     pub fn dir_size_cache_handle(&self) -> Arc<RwLock<HashMap<PathBuf, CachedDirSize>>> {
         Arc::clone(&self.dir_size_cache)
+    }
+
+    pub fn share_store(&self) -> Arc<ShareStore> {
+        self.share_store.read().clone()
+    }
+
+    pub fn set_share_store(&self, store: Arc<ShareStore>) {
+        *self.share_store.write() = store;
+    }
+
+    pub(crate) fn auth_from_req(req: &HttpRequest) -> Option<AuthContext> {
+        if let Some(ctx) = &req.auth {
+            if !ctx.username.trim().is_empty() {
+                return Some(ctx.clone());
+            }
+        }
+        let user = req
+            .headers
+            .get("x-bytehive-user")
+            .cloned()
+            .unwrap_or_default();
+        let user = user.trim();
+        if user.is_empty() {
+            return None;
+        }
+        let role = req
+            .headers
+            .get("x-bytehive-role")
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        let groups = match role {
+            "admin" => vec!["admin".to_string(), "user".to_string()],
+            "user" => vec!["user".to_string()],
+            _ => Vec::new(),
+        };
+        Some(AuthContext {
+            username: user.to_string(),
+            display_name: user.to_string(),
+            groups,
+            method: AuthMethod::DevMode,
+        })
+    }
+
+    pub(crate) fn resolve_scope(&self, req: &HttpRequest) -> Result<RequestScope, HttpResponse> {
+        let inner_root = self
+            .inner
+            .read()
+            .as_ref()
+            .map(|i| i.root.clone())
+            .ok_or_else(|| HttpResponse::internal_error("not running"))?;
+        let store = self.share_store.read().clone();
+        let auth = Self::auth_from_req(req);
+        if store.shares().is_empty() {
+            return Ok(RequestScope {
+                root: inner_root,
+                legacy: true,
+                share_id: None,
+                auth,
+            });
+        }
+        let auth = auth.ok_or_else(HttpResponse::unauthorized)?;
+        let explicit = query_param(&req.query, "share")
+            .or_else(|| req.headers.get("x-bytehive-share").cloned())
+            .or_else(|| req.headers.get("share").cloned())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let chosen = if let Some(sel) = explicit {
+            store
+                .get_share(&sel)
+                .or_else(|| store.share_by_name(&sel))
+                .ok_or_else(|| HttpResponse::not_found("share not found"))?
+        } else if let Some(by_root) = store
+            .shares()
+            .into_iter()
+            .find(|s| PathBuf::from(&s.path) == inner_root)
+        {
+            by_root
+        } else {
+            let mut accessible: Vec<_> = store
+                .shares()
+                .into_iter()
+                .filter(|s| {
+                    auth.is_admin()
+                        || s.owner == auth.username
+                        || store
+                            .regions_for(&auth, &s.id)
+                            .iter()
+                            .any(|(_, r)| r.can_read())
+                })
+                .collect();
+            if accessible.len() == 1 {
+                accessible.pop().unwrap()
+            } else if store.shares().len() == 1 {
+                store.shares().into_iter().next().unwrap()
+            } else {
+                return Err(HttpResponse::not_found("share parameter required"));
+            }
+        };
+        Ok(RequestScope {
+            root: PathBuf::from(&chosen.path),
+            legacy: false,
+            share_id: Some(chosen.id),
+            auth: Some(auth),
+        })
+    }
+
+    pub(crate) fn scope_is_owner_or_admin(&self, scope: &RequestScope) -> bool {
+        if scope.legacy {
+            return true;
+        }
+        let Some(auth) = &scope.auth else {
+            return false;
+        };
+        if auth.is_admin() {
+            return true;
+        }
+        let Some(id) = &scope.share_id else {
+            return false;
+        };
+        self.share_store
+            .read()
+            .get_share(id)
+            .map(|s| s.owner == auth.username)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn scope_can_access_share(&self, scope: &RequestScope) -> bool {
+        if scope.legacy {
+            return true;
+        }
+        if self.scope_is_owner_or_admin(scope) {
+            return true;
+        }
+        let (Some(auth), Some(id)) = (&scope.auth, &scope.share_id) else {
+            return false;
+        };
+        self.share_store
+            .read()
+            .regions_for(auth, id)
+            .iter()
+            .any(|(_, r)| r.can_read())
+    }
+
+    pub(crate) fn scope_role(&self, scope: &RequestScope, rp: Option<&RelPath>) -> Role {
+        if scope.legacy {
+            return Role::Editor;
+        }
+        let (Some(auth), Some(id)) = (&scope.auth, &scope.share_id) else {
+            return Role::None;
+        };
+        let store = self.share_store.read();
+        match rp {
+            Some(p) => store.role_at(auth, id, p),
+            None => store.root_role(auth, id),
+        }
+    }
+
+    pub(crate) fn check_read(
+        &self,
+        scope: &RequestScope,
+        rp: Option<&RelPath>,
+    ) -> Result<(), HttpResponse> {
+        if scope.legacy {
+            return Ok(());
+        }
+        if self.scope_role(scope, rp).can_read() {
+            Ok(())
+        } else {
+            Err(HttpResponse::forbidden())
+        }
+    }
+
+    pub(crate) fn check_write(
+        &self,
+        scope: &RequestScope,
+        rp: Option<&RelPath>,
+        is_dir: bool,
+    ) -> Result<(), HttpResponse> {
+        if scope.legacy {
+            return Ok(());
+        }
+        if !self.scope_role(scope, rp).can_write() {
+            return Err(HttpResponse::forbidden());
+        }
+        if is_dir {
+            if let (Some(auth), Some(id), Some(path)) = (&scope.auth, &scope.share_id, rp) {
+                if self
+                    .share_store
+                    .read()
+                    .has_descendant_below_editor(auth, id, path)
+                {
+                    return Err(HttpResponse::conflict(
+                        "directory contains a path you cannot modify (needs editor)",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Password attempt rate-limit check (per link token).
+    pub fn password_attempt_allowed(&self, token: &str) -> bool {
+        let now = now_ms();
+        let mut map = self.password_attempts.write();
+        match map.get(token) {
+            None => true,
+            Some(a) if now.saturating_sub(a.window_start_ms) >= SHARE_PASSWORD_WINDOW_MS => {
+                map.remove(token);
+                true
+            }
+            Some(a) => a.count < SHARE_PASSWORD_MAX_ATTEMPTS,
+        }
+    }
+
+    pub fn record_password_failure(&self, token: &str) {
+        let now = now_ms();
+        let mut map = self.password_attempts.write();
+        match map.get_mut(token) {
+            Some(a) if now.saturating_sub(a.window_start_ms) < SHARE_PASSWORD_WINDOW_MS => {
+                a.count = a.count.saturating_add(1);
+            }
+            _ => {
+                map.insert(
+                    token.to_string(),
+                    PasswordAttempt {
+                        count: 1,
+                        window_start_ms: now,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn clear_password_failures(&self, token: &str) {
+        self.password_attempts.write().remove(token);
     }
 }
 
@@ -77,15 +347,20 @@ impl App for FileBrowserApp {
 
     fn start(&self, ctx: AppContext) -> Result<(), CoreError> {
         let cfg: FileBrowserConfig = ctx.config.get().unwrap_or_default();
+        *self.share_store.write() = Arc::clone(&ctx.shares);
+        *self.auth_service.write() = Some(Arc::clone(&ctx.auth_service));
 
         let root = if let Some(r) = cfg.root {
             PathBuf::from(r)
         } else if let Some(r) = &self.filesync_root {
             r.clone()
+        } else if let Some(s) = ctx.shares.shares().first() {
+            PathBuf::from(&s.path)
         } else {
             return Err(CoreError::Config(
                 "filebrowser: no root configured. \
-                 Set root in [apps.filebrowser] or configure [apps.filesync]."
+                 Set root in [apps.filebrowser], configure [apps.filesync], \
+                 or define a [[shares]] entry."
                     .into(),
             ));
         };
@@ -109,9 +384,6 @@ impl App for FileBrowserApp {
 
         // Active background BFS: single full-tree scan at startup so `ls`
         // stays non-blocking (cache hits via `cached_dir_size_fast`).
-        // One-shot thread — exits after the scan; mutations invalidate
-        // explicitly and on-demand fill threads cover later misses.
-        // Never blocks start(): only the spawn runs here.
         let scan_cache = Arc::clone(&self.dir_size_cache);
         let shutdown3 = ctx.shutdown.clone();
         std::thread::Builder::new()
@@ -194,25 +466,46 @@ impl App for FileBrowserApp {
             return Some(self.handle_share_access(req, token));
         }
 
-        let user = req
-            .headers
-            .get("x-bytehive-user")
-            .cloned()
+        let auth = Self::auth_from_req(req);
+        let user = auth
+            .as_ref()
+            .map(|a| a.username.clone())
             .unwrap_or_default();
-        let role = req
-            .headers
-            .get("x-bytehive-role")
-            .cloned()
-            .unwrap_or_default();
+        let role = if let Some(a) = &auth {
+            if a.is_admin() {
+                "admin".to_string()
+            } else if a.can_write() {
+                "user".to_string()
+            } else {
+                "readonly".to_string()
+            }
+        } else {
+            req.headers
+                .get("x-bytehive-role")
+                .cloned()
+                .unwrap_or_default()
+        };
 
         if user.is_empty() {
             return Some(HttpResponse::unauthorized());
         }
 
-        let is_readonly = role == "readonly";
+        let has_shares = !self.share_store.read().shares().is_empty();
+        let is_readonly = role == "readonly" && !has_shares;
 
         match (req.method.as_str(), sub) {
             ("GET", "/status") => Some(self.handle_status()),
+            ("GET", "/spaces-defs") => Some(self.handle_spaces_defs(req)),
+            ("POST", "/spaces") => Some(self.handle_create_space(req)),
+            ("POST", sub) if sub.starts_with("/spaces/") && sub.ends_with("/adopt") => {
+                let id = sub
+                    .trim_start_matches("/spaces/")
+                    .trim_end_matches("/adopt");
+                Some(self.handle_adopt_space(req, id))
+            }
+            ("GET", "/space-grants") => Some(self.handle_list_space_grants(req)),
+            ("POST", "/space-grants") => Some(self.handle_add_space_grant(req)),
+            ("DELETE", "/space-grants") => Some(self.handle_remove_space_grant(req)),
             ("GET", "/ls") => Some(self.handle_ls(req)),
             ("GET", "/download") => Some(self.handle_download(req)),
             ("POST", "/download-zip") => {
@@ -293,7 +586,7 @@ impl App for FileBrowserApp {
             ("GET", "/search") => Some(self.handle_search(req)),
             ("GET", "/thumb") => Some(self.handle_thumb(req)),
             ("GET", "/detect") => Some(self.handle_detect(req)),
-            ("GET", "/trash") => Some(self.handle_trash_list()),
+            ("GET", "/trash") => Some(self.handle_trash_list(req)),
             ("POST", sub) if sub.starts_with("/trash/") && sub.ends_with("/restore") => {
                 if is_readonly {
                     return Some(HttpResponse::unauthorized());
@@ -308,19 +601,19 @@ impl App for FileBrowserApp {
                     return Some(HttpResponse::unauthorized());
                 }
                 let id = sub.trim_start_matches("/trash/");
-                Some(self.handle_trash_purge_entry(id))
+                Some(self.handle_trash_purge_entry(id, req))
             }
             ("DELETE", "/trash") => {
                 if is_readonly {
                     return Some(HttpResponse::unauthorized());
                 }
-                Some(self.handle_trash_empty())
+                Some(self.handle_trash_empty(req))
             }
             ("POST", "/trash/purge-expired") => {
                 if is_readonly {
                     return Some(HttpResponse::unauthorized());
                 }
-                Some(self.handle_trash_purge_expired())
+                Some(self.handle_trash_purge_expired(req))
             }
             _ => None,
         }

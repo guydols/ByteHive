@@ -6,7 +6,8 @@ use std::thread;
 use std::time::Duration;
 
 use bytehive_core::{
-    config::FrameworkSection, ApiServer, AppRegistry, Auth, FrameworkConfig, MessageBus, UserEntry,
+    config::{FrameworkSection, GrantDef, ShareDef, SpacesConfig},
+    ApiServer, AppRegistry, Auth, FrameworkConfig, Group, MessageBus, ShareStore, UserEntry,
     UserStore, GROUP_ADMIN,
 };
 use serde_json::json;
@@ -24,6 +25,7 @@ impl TestHttpServer {
         bus: Arc<MessageBus>,
         auth: Arc<Auth>,
         users: Arc<UserStore>,
+        shares: Arc<ShareStore>,
     ) -> Self {
         // Find a free port
         let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port");
@@ -40,6 +42,7 @@ impl TestHttpServer {
             bus,
             auth,
             users,
+            shares,
             "/tmp/web_root",
         );
 
@@ -86,10 +89,17 @@ fn create_test_server() -> (TestHttpServer, Arc<UserStore>) {
         grants: vec![],
     });
     let users = UserStore::empty();
-    let registry = AppRegistry::new(bus.clone(), config, users.clone(), std::env::temp_dir());
+    let shares = ShareStore::from_config(&config, None);
+    let registry = AppRegistry::new(
+        bus.clone(),
+        config,
+        users.clone(),
+        std::env::temp_dir(),
+        shares.clone(),
+    );
     let auth = Arc::new(Auth::new("test-secret-key"));
 
-    let server = TestHttpServer::new(registry, bus.clone(), auth, users.clone());
+    let server = TestHttpServer::new(registry, bus.clone(), auth, users.clone(), shares);
     (server, users)
 }
 
@@ -749,4 +759,114 @@ async fn test_admin_user_in_admin_group() {
         groups.iter().any(|g| g.as_str() == Some(GROUP_ADMIN)),
         "admin user should be in admin group"
     );
+}
+
+#[tokio::test]
+async fn test_delete_user_and_group_cascade_shares_and_publish_event() {
+    let bus = MessageBus::new();
+    let config = Arc::new(FrameworkConfig {
+        framework: FrameworkSection::default(),
+        users: vec![],
+        groups: vec![],
+        api_keys: vec![],
+        apps: HashMap::new(),
+        logging: Default::default(),
+        spaces: SpacesConfig::default(),
+        shares: vec![ShareDef {
+            id: "s1".into(),
+            name: "Docs".into(),
+            path: "/tmp/docs".into(),
+            owner: "alice".into(),
+        }],
+        grants: vec![
+            GrantDef {
+                share_id: "s1".into(),
+                principal_type: "user".into(),
+                principal: "alice".into(),
+                role: "editor".into(),
+                prefix: String::new(),
+            },
+            GrantDef {
+                share_id: "s1".into(),
+                principal_type: "group".into(),
+                principal: "team".into(),
+                role: "viewer".into(),
+                prefix: String::new(),
+            },
+        ],
+    });
+    let users = UserStore::empty();
+    users.complete_setup("adminpass123").unwrap();
+    users
+        .add_user(UserEntry {
+            username: "alice".into(),
+            password_hash: UserStore::hash_password("pw12345678"),
+            display_name: "Alice".into(),
+        })
+        .unwrap();
+    users
+        .add_group(Group {
+            name: "team".into(),
+            description: String::new(),
+            members: vec!["alice".into()],
+        })
+        .unwrap();
+    let shares = ShareStore::from_config(&config, None);
+    let user_deleted_rx = bus.sub("core.user_deleted");
+    let registry = AppRegistry::new(
+        bus.clone(),
+        config,
+        users.clone(),
+        std::env::temp_dir(),
+        shares.clone(),
+    );
+    let auth = Arc::new(Auth::new(""));
+    let server = TestHttpServer::new(registry, bus.clone(), auth, users.clone(), shares.clone());
+    let client = create_test_client();
+
+    let login = client
+        .post(server.get_url("/api/auth/login"))
+        .json(&json!({"username": "admin", "password": "adminpass123"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let resp = client
+        .delete(server.get_url("/api/core/users/alice"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let share = shares.get_share("s1").unwrap();
+    assert_eq!(share.owner, "admin");
+    assert!(shares
+        .grants_for_share("s1")
+        .iter()
+        .all(|g| g.principal_type != "user"));
+    let msg = user_deleted_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("core.user_deleted event");
+    assert_eq!(msg.topic, "core.user_deleted");
+    assert_eq!(msg.payload["username"], "alice");
+
+    let resp = client
+        .delete(server.get_url("/api/core/groups/team"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(shares.grants_for_share("s1").is_empty());
 }

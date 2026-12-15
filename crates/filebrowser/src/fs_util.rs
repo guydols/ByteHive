@@ -834,7 +834,19 @@ pub fn search_dir(base: &Path, cur: &Path, query: &str, max: usize, results: &mu
     search_dir_rel(&safe, &cur_rel, query, max, results);
 }
 
-pub fn zip_directory(abs: &Path, _rel: &str) -> HttpResponse {
+pub fn zip_directory(abs: &Path, rel: &str) -> HttpResponse {
+    zip_directory_filtered(abs, rel, abs, &|_| true)
+}
+
+/// Like [`zip_directory`] but omits entries for which `allow` (receiving the
+/// path relative to `filter_root`) returns false. Used to enforce ACL `none`
+/// paths in archives.
+pub fn zip_directory_filtered(
+    abs: &Path,
+    _rel: &str,
+    filter_root: &Path,
+    allow: &dyn Fn(&Path) -> bool,
+) -> HttpResponse {
     use std::io::Cursor;
 
     let start = Instant::now();
@@ -846,6 +858,10 @@ pub fn zip_directory(abs: &Path, _rel: &str) -> HttpResponse {
             return HttpResponse::bad_request(format!("not a directory: {e}"));
         }
     };
+    let base_rel = abs
+        .strip_prefix(filter_root)
+        .unwrap_or(Path::new(""))
+        .to_path_buf();
 
     // Pre-scan so we can reject absurd selections with a clear 400 instead of
     // buffering gigabytes and tripping a reverse-proxy timeout (504).
@@ -891,6 +907,8 @@ pub fn zip_directory(abs: &Path, _rel: &str) -> HttpResponse {
             safe: &SafeRoot,
             cur_rel: &Path,
             prefix: &Path,
+            base_rel: &Path,
+            allow: &dyn Fn(&Path) -> bool,
             files_zipped: &mut u64,
             bytes_in: &mut u64,
         ) -> Result<(), String> {
@@ -920,6 +938,10 @@ pub fn zip_directory(abs: &Path, _rel: &str) -> HttpResponse {
                     None => continue,
                 };
                 let child_rel = join_rel_buf(cur_rel, &entry.name);
+                let full_rel = base_rel.join(&child_rel);
+                if !allow(&full_rel) {
+                    continue;
+                }
                 let arc = join_rel_buf(prefix, &entry.name);
                 let rel_str = arc.to_string_lossy().to_string();
                 if entry.kind == EntryKind::Dir {
@@ -930,7 +952,16 @@ pub fn zip_directory(abs: &Path, _rel: &str) -> HttpResponse {
                             log::error!("zip_directory {msg}");
                             msg
                         })?;
-                    add_dir(zip, safe, &child_rel, &arc, files_zipped, bytes_in)?;
+                    add_dir(
+                        zip,
+                        safe,
+                        &child_rel,
+                        &arc,
+                        base_rel,
+                        allow,
+                        files_zipped,
+                        bytes_in,
+                    )?;
                 } else if entry.kind == EntryKind::File {
                     // Stream from disk via SafeRoot (never follows symlinks).
                     let mut f = safe.open_read(&child_rp).map_err(|e| {
@@ -962,6 +993,8 @@ pub fn zip_directory(abs: &Path, _rel: &str) -> HttpResponse {
             &safe,
             Path::new(""),
             Path::new(""),
+            &base_rel,
+            allow,
             &mut files_zipped,
             &mut bytes_in,
         )?;
@@ -1026,6 +1059,16 @@ pub fn zip_directory(abs: &Path, _rel: &str) -> HttpResponse {
 /// streaming the zip itself are returned as `Ok(500)` so they are not
 /// mistaken for a bad selection.
 pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
+    zip_paths_filtered(root, rels, &|_| true)
+}
+
+/// Like [`zip_paths`] but omits entries for which `allow` (receiving the
+/// root-relative path) returns false.
+pub fn zip_paths_filtered(
+    root: &Path,
+    rels: &[String],
+    allow: &dyn Fn(&Path) -> bool,
+) -> Result<HttpResponse, String> {
     use std::io::Cursor;
 
     if rels.is_empty() {
@@ -1159,6 +1202,7 @@ pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
             safe: &SafeRoot,
             dir_rp: &RelPath,
             prefix: &str,
+            allow: &dyn Fn(&Path) -> bool,
             files_zipped: &mut u64,
             bytes_in: &mut u64,
         ) -> Result<(), String> {
@@ -1175,6 +1219,9 @@ pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
                 let Some(child_rp) = join_rel_path(Some(dir_rp), &entry.name) else {
                     continue;
                 };
+                if !allow(child_rp.as_path()) {
+                    continue;
+                }
                 let arcname = format!("{prefix}/{name}");
                 if entry.kind == EntryKind::Dir {
                     let opts = zip_options_for(&arcname);
@@ -1184,7 +1231,15 @@ pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
                             log::error!("zip_paths {msg}");
                             msg
                         })?;
-                    add_dir_recursive(&mut *zip, safe, &child_rp, &arcname, files_zipped, bytes_in)?;
+                    add_dir_recursive(
+                        &mut *zip,
+                        safe,
+                        &child_rp,
+                        &arcname,
+                        allow,
+                        files_zipped,
+                        bytes_in,
+                    )?;
                 } else if entry.kind == EntryKind::File {
                     add_file(&mut *zip, safe, &child_rp, &arcname, files_zipped, bytes_in)?;
                 }
@@ -1193,6 +1248,9 @@ pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
         }
 
         for (rp, rel) in &resolved {
+            if !allow(rp.as_path()) {
+                continue;
+            }
             let arcname = rel.trim_start_matches('/').to_string();
             let meta = safe.metadata(rp).map_err(|e| e.to_string())?;
             if meta.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
@@ -1203,7 +1261,15 @@ pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
                         log::error!("zip_paths {msg}");
                         msg
                     })?;
-                add_dir_recursive(&mut zip, &safe, rp, &arcname, &mut files_zipped, &mut bytes_in)?;
+                add_dir_recursive(
+                    &mut zip,
+                    &safe,
+                    rp,
+                    &arcname,
+                    allow,
+                    &mut files_zipped,
+                    &mut bytes_in,
+                )?;
             } else {
                 add_file(&mut zip, &safe, rp, &arcname, &mut files_zipped, &mut bytes_in)?;
             }

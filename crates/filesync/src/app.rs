@@ -93,7 +93,7 @@ impl App for FileSyncApp {
             nav_label: "Filesync",
             nav_icon: "\u{1F5C2}",
             show_in_nav: false,
-            subscriptions: &[],
+            subscriptions: &["core.user_deleted"],
             publishes: &[
                 "filesync.file_changed",
                 "filesync.file_deleted",
@@ -380,6 +380,7 @@ impl App for FileSyncApp {
                             "addr":          c.addr,
                             "first_seen_ms": c.first_seen_ms,
                             "last_seen_ms":  c.last_seen_ms,
+                            "bound_user":    c.bound_user,
                         })
                     })
                     .collect();
@@ -395,26 +396,49 @@ impl App for FileSyncApp {
                         "known-clients management is only available in server mode".to_string(),
                     ));
                 };
-                let (node_id, label) = {
+                // Optional body: {"bound_user": "alice"} (empty/null clears,
+                // omitted leaves the current value untouched).
+                let bound_update = match parse_approve_body(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => return Some(HttpResponse::bad_request(e)),
+                };
+                let (node_id, label, bound_user) = {
                     let mut kc = kc_arc.lock();
+                    if kc.get(fp).is_none() {
+                        return Some(HttpResponse::not_found(format!(
+                            "no client with fingerprint {fp}"
+                        )));
+                    }
+                    if let Some(bound) = bound_update {
+                        kc.set_bound_user(fp, bound);
+                    }
                     if !kc.set_status(fp, ClientStatus::Allowed) {
                         return Some(HttpResponse::not_found(format!(
                             "no client with fingerprint {fp}"
                         )));
                     }
-                    client_identity(&kc, fp)
+                    let (node_id, label) = client_identity(&kc, fp);
+                    let bound_user = kc.get(fp).and_then(|c| c.bound_user.clone());
+                    (node_id, label, bound_user)
                 };
                 state.bus.publish(
                     "filesync",
                     "filesync.client_approved",
-                    json!({ "fingerprint": fp, "node_id": node_id }),
+                    json!({
+                        "fingerprint": fp,
+                        "node_id": node_id,
+                        "bound_user": bound_user,
+                    }),
                 );
                 log::info!(
                     "filesync: client approved — {} fp={}…",
                     crate::known_hosts::client_ref(&node_id, &label),
                     &fp[..16.min(fp.len())]
                 );
-                Some(HttpResponse::ok_json(json!({ "ok": true })))
+                Some(HttpResponse::ok_json(json!({
+                    "ok": true,
+                    "bound_user": bound_user,
+                })))
             }
 
             ("POST", sub) if sub.starts_with("/known-clients/") && sub.ends_with("/reject") => {
@@ -584,7 +608,56 @@ impl App for FileSyncApp {
         }
     }
 
-    fn on_message(&self, _msg: &Arc<BusMessage>) {}
+    fn on_message(&self, msg: &Arc<BusMessage>) {
+        if msg.topic != "core.user_deleted" {
+            return;
+        }
+        let Some(username) = msg.payload.get("username").and_then(|v| v.as_str()) else {
+            return;
+        };
+        if username.trim().is_empty() {
+            return;
+        }
+        let state = self.state.read();
+        let Some(state) = state.as_ref() else {
+            return;
+        };
+        let Some(ref kc_arc) = state.known_clients else {
+            return;
+        };
+        let cleared = kc_arc.lock().clear_bound_user(username);
+        if cleared > 0 {
+            log::info!(
+                "filesync: cleared bound_user for deleted user '{username}' on {cleared} client(s)"
+            );
+        }
+    }
+}
+
+/// Parse the optional approval body.
+/// Returns `Ok(None)` when the body is absent/empty or has no `bound_user`
+/// field, `Ok(Some(None))` for explicit null/empty clear, and
+/// `Ok(Some(Some(user)))` for a validated binding.
+fn parse_approve_body(body: &[u8]) -> Result<Option<Option<String>>, String> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| "body must be JSON (optional {\"bound_user\": ...})".to_string())?;
+    let Some(obj) = value.as_object() else {
+        return Err("body must be a JSON object".to_string());
+    };
+    let Some(raw) = obj.get("bound_user") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(Some(None));
+    }
+    let Some(s) = raw.as_str() else {
+        return Err("bound_user must be a string or null".to_string());
+    };
+    let bound = crate::known_hosts::validate_bound_user(s)?;
+    Ok(Some(bound))
 }
 
 /// True for `/known-clients` and anything beneath it.

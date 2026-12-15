@@ -2094,6 +2094,13 @@
                     }
                     const { clients } = await r.json();
                     kcClients = clients || [];
+                    try {
+                        const ur = await api("GET", "/api/core/users");
+                        if (ur.ok) {
+                            const d = await ur.json();
+                            kcUsers = (d.users || []).map((u) => u.username).filter(Boolean);
+                        }
+                    } catch (_) {}
                     renderKnownClientsPanel(kcClients);
                 } catch (e) {
                     p.innerHTML = `<div class="err-box">✗ ${esc(e.message)}</div>`;
@@ -2131,6 +2138,11 @@
                     return fp ? fp.slice(0, 16) + "…" : "—";
                 }
 
+                function kcBindOptions(selected) {
+                    const opts = [...kcUsers];
+                    if (selected && !opts.includes(selected)) opts.unshift(selected);
+                    return `<option value="">— none —</option>` + opts.map((u) => `<option value="${escAttr(u)}"${u === selected ? " selected" : ""}>${esc(u)}</option>`).join("");
+                }
                 function clientRow(c, showApprove, showReject, showRemove) {
                     const statusColor =
                         c.status === "allowed"
@@ -2138,12 +2150,16 @@
                             : c.status === "pending"
                               ? "var(--warn)"
                               : "var(--danger-lo)";
+                    const bindCell = showApprove
+                        ? `<select class="kc-bind-user" name="bound_user" data-kc-bind-user="${escAttr(c.fingerprint)}" aria-label="Bind user">${kcBindOptions(c.bound_user || "")}</select>`
+                        : esc(c.bound_user || "—");
                     return `<tr>
             <td data-kc-name="${escAttr(c.fingerprint)}">${kcNameInner(c)}</td>
             <td class="mono" style="font-size:var(--fs-xs);color:var(--lo)" title="${esc(c.fingerprint)}">${esc(fpShort(c.fingerprint))}</td>
             <td style="color:var(--lo)">${esc(c.addr || "—")}</td>
             <td style="color:var(--lo)">${fmtTs(c.first_seen_ms)}</td>
             <td style="color:var(--lo)">${fmtTs(c.last_seen_ms)}</td>
+            <td style="color:var(--lo)">${bindCell}</td>
             <td><span style="color:${statusColor};font-size:var(--fs-xs);font-weight:500;text-transform:uppercase;font-family:var(--mono)">${esc(c.status)}</span></td>
             <td style="text-align:right;white-space:nowrap">
                 ${showApprove ? `<button class="btn btn-ok" style="font-size:.68rem" onclick="approveClient('${esc(c.fingerprint)}')">Approve</button>` : ""}
@@ -2178,11 +2194,11 @@ ${
 <div class="sec-title">Pending Approval</div>
 <div style="overflow-x:auto">
 <table class="tbl">
-    <thead><tr><th>Client</th><th>Fingerprint</th><th>Address</th><th>First Seen</th><th>Last Seen</th><th>Status</th><th></th></tr></thead>
+    <thead><tr><th>Client</th><th>Fingerprint</th><th>Address</th><th>First Seen</th><th>Last Seen</th><th>Bound User</th><th>Status</th><th></th></tr></thead>
     <tbody>${
         pending.length
             ? pending.map((c) => clientRow(c, true, true, true)).join("")
-            : `<tr><td colspan="7" class="empty-row">No clients awaiting approval</td></tr>`
+            : `<tr><td colspan="8" class="empty-row">No clients awaiting approval</td></tr>`
     }</tbody>
 </table>
 </div>
@@ -2190,11 +2206,11 @@ ${
 <div class="sec-title" style="margin-top:1.5rem">Allowed</div>
 <div style="overflow-x:auto">
 <table class="tbl">
-    <thead><tr><th>Client</th><th>Fingerprint</th><th>Address</th><th>First Seen</th><th>Last Seen</th><th>Status</th><th></th></tr></thead>
+    <thead><tr><th>Client</th><th>Fingerprint</th><th>Address</th><th>First Seen</th><th>Last Seen</th><th>Bound User</th><th>Status</th><th></th></tr></thead>
     <tbody>${
         allowed.length
             ? allowed.map((c) => clientRow(c, false, true, true)).join("")
-            : `<tr><td colspan="7" class="empty-row">No allowed clients yet</td></tr>`
+            : `<tr><td colspan="8" class="empty-row">No allowed clients yet</td></tr>`
     }</tbody>
 </table>
 </div>
@@ -2205,7 +2221,7 @@ ${
 <div class="sec-title" style="margin-top:1.5rem">Rejected</div>
 <div style="overflow-x:auto">
 <table class="tbl">
-    <thead><tr><th>Client</th><th>Fingerprint</th><th>Address</th><th>First Seen</th><th>Last Seen</th><th>Status</th><th></th></tr></thead>
+    <thead><tr><th>Client</th><th>Fingerprint</th><th>Address</th><th>First Seen</th><th>Last Seen</th><th>Bound User</th><th>Status</th><th></th></tr></thead>
     <tbody>${rejected.map((c) => clientRow(c, true, false, true)).join("")}</tbody>
 </table>
 </div>`
@@ -2218,6 +2234,7 @@ ${
             /* ── Known clients: display names ── */
             const KC_NAME_MAX = 64;
             let kcClients = [];
+            let kcUsers = [];
             // fingerprint -> { mode: "view" | "edit" | "saving", draft, error, note, noteKind, token }
             const kcNameUi = new Map();
             let kcRendering = false;
@@ -2512,10 +2529,19 @@ ${
                 kcSaveName(fp, "blur");
             });
 
+            function kcBoundUserValue(fp) {
+                const selects = document.querySelectorAll("select[data-kc-bind-user]");
+                for (const s of selects) {
+                    if (s.dataset.kcBindUser === fp) return s.value || "";
+                }
+                return "";
+            }
             async function approveClient(fp) {
+                const boundUser = kcBoundUserValue(fp);
                 const r = await api(
                     "POST",
                     `/api/filesync/known-clients/${encodeURIComponent(fp)}/approve`,
+                    { bound_user: boundUser },
                 );
                 const d = await r.json().catch(() => ({}));
                 const msg = $("kc-panel-msg");

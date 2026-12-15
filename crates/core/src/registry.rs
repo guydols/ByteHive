@@ -3,6 +3,7 @@ use crate::bus::MessageBus;
 use crate::config::{AppConfig, FrameworkConfig};
 use crate::error::CoreError;
 use crate::http::{HttpRequest, HttpResponse};
+use crate::shares::ShareStore;
 use crate::users::UserStore;
 use crossbeam_channel::bounded;
 use parking_lot::RwLock;
@@ -88,6 +89,7 @@ pub struct AppRegistry {
     config: Arc<FrameworkConfig>,
     user_store: Arc<UserStore>,
     config_path: std::path::PathBuf,
+    shares: Arc<ShareStore>,
 }
 
 impl AppRegistry {
@@ -96,6 +98,7 @@ impl AppRegistry {
         config: Arc<FrameworkConfig>,
         user_store: Arc<UserStore>,
         config_path: std::path::PathBuf,
+        shares: Arc<ShareStore>,
     ) -> Arc<Self> {
         Arc::new(Self {
             slots: RwLock::new(Vec::new()),
@@ -103,6 +106,7 @@ impl AppRegistry {
             config,
             user_store,
             config_path,
+            shares,
         })
     }
 
@@ -125,6 +129,7 @@ impl AppRegistry {
             shutdown: stop_rx,
             auth_service: Arc::clone(&self.user_store),
             config_path: self.config_path.clone(),
+            shares: Arc::clone(&self.shares),
         };
 
         log::info!("starting app '{}' v{}", name, manifest.version);
@@ -224,6 +229,7 @@ impl AppRegistry {
             shutdown: stop_rx,
             auth_service: Arc::clone(&self.user_store),
             config_path: self.config_path.clone(),
+            shares: Arc::clone(&self.shares),
         };
 
         log::info!("starting app '{name}'");

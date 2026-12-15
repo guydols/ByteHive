@@ -1,23 +1,17 @@
-use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Hash a public-link password with argon2id via the shared core helper.
 pub fn hash_password(pw: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(b"filebrowser-share:");
-    h.update(pw.as_bytes());
-    format!("{:x}", h.finalize())
+    bytehive_core::crypto::hash_password(pw)
+}
+
+/// Verify a public-link password against a stored argon2 PHC hash.
+pub fn verify_password(hash: &str, pw: &str) -> bool {
+    bytehive_core::crypto::verify_password(hash, pw).unwrap_or(false)
 }
 
 pub fn constant_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    bytehive_core::crypto::constant_eq(a, b)
 }
 
 pub fn now_ms() -> u64 {
