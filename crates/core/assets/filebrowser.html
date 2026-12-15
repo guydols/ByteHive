@@ -1590,6 +1590,12 @@
             <span class="hdr-sep">/</span>
             <span class="hdr-title">Files</span>
             <span class="spacer"></span>
+            <select
+                id="share-picker"
+                onchange="onShareChange(this.value)"
+                title="Select share"
+                style="margin-right:.5rem;background:var(--bg2);color:var(--text);border:1px solid var(--bd);border-radius:4px;padding:.2rem .4rem;max-width:180px"
+            ></select>
             <span id="search-spinner" class="material-icons" aria-hidden="true"
                 >autorenew</span
             >
@@ -2228,6 +2234,52 @@
         </div>
 
         <script>
+            let currentShare = "";
+            function apiUrl(url) {
+                if (
+                    typeof url !== "string" ||
+                    !url.startsWith("/api/filebrowser/") ||
+                    url.startsWith("/api/filebrowser/spaces-defs")
+                ) {
+                    return url;
+                }
+                if (/[?&]share=/.test(url)) return url;
+                const sep = url.includes("?") ? "&" : "?";
+                return url + sep + "share=" + encodeURIComponent(currentShare || "");
+            }
+            function apiFetch(url, opts) {
+                return window.fetch(apiUrl(url), opts);
+            }
+            async function initShares() {
+                try {
+                    const r = await window.fetch(
+                        "/api/filebrowser/spaces-defs",
+                    );
+                    if (!r.ok) return;
+                    const d = await r.json();
+                    const shares = d.shares || [];
+                    const picker = document.getElementById("share-picker");
+                    picker.innerHTML = "";
+                    for (const sh of shares) {
+                        const opt = document.createElement("option");
+                        opt.value = sh.share_id || sh.id;
+                        opt.textContent = sh.name || opt.value;
+                        picker.appendChild(opt);
+                    }
+                    if (shares.length) {
+                        currentShare = shares[0].share_id || shares[0].id;
+                        picker.value = currentShare;
+                    }
+                } catch (_) {}
+            }
+            function onShareChange(value) {
+                currentShare = value || "";
+                treeCache = {};
+                treeExpanded.clear();
+                currentPath = "";
+                selected.clear();
+                navTo("");
+            }
             let currentPath = "",
                 allEntries = [],
                 allSearchResults = [],
@@ -2377,6 +2429,7 @@
 
             async function init() {
                 updateHiddenToggleUI();
+                await initShares();
                 await navTo("");
                 setupDrop();
                 setupKeyboard();
@@ -2421,7 +2474,7 @@
             async function loadDir(path) {
                 setStatus("Loading…");
                 try {
-                    const r = await fetch(
+                    const r = await apiFetch(
                         "/api/filebrowser/ls?path=" + encodeURIComponent(path),
                     );
                     if (!r.ok) {
@@ -2609,7 +2662,7 @@
                         const thumbOrIcon = IMAGE_EXTS.has(
                             (e.ext || "").toLowerCase(),
                         )
-                            ? `<img class="grid-thumb" src="/api/filebrowser/thumb?path=${encodeURIComponent(e.path)}" loading="lazy" onerror="this.replaceWith(makeGridIcon('${esc(fileIcon(e))}'))">`
+                            ? `<img class="grid-thumb" src="${apiUrl(`/api/filebrowser/thumb?path=${encodeURIComponent(e.path)}`)}" loading="lazy" onerror="this.replaceWith(makeGridIcon('${esc(fileIcon(e))}'))">`
                             : `<div class="grid-icon">${fileIcon(e)}</div>`;
                         return `<div class="grid-cell ${sel}" data-path="${esc(e.path)}" onclick="rowClick(event,'${esc(e.path)}')" ondblclick="openEntry('${esc(e.path)}',${e.is_dir})" oncontextmenu="event.preventDefault();showCtxMenu(event,'${esc(e.path)}',${e.is_dir})"><input type="checkbox" class="grid-check" ${checked} onclick="checkboxClick(event,'${esc(e.path)}')" aria-label="Select ${esc(e.name)}">${thumbOrIcon}<div class="grid-name ${e.is_dir ? "dir-name" : ""}">${esc(e.name)}</div><div class="grid-meta">${e.is_dir ? "folder • " + (e.size_pending ? "…" : fmtSize(e.total_size ?? e.size)) + (!e.size_pending && e.file_count != null ? " • " + e.file_count + " files" : "") : fmtSize(e.size)}</div></div>`;
                     })
@@ -2862,8 +2915,9 @@
                     .map((e) => e.path);
                 lightboxIdx = lightboxList.indexOf(path);
                 const ext = (path.split(".").pop() || "").toLowerCase();
-                const url =
-                    "/api/filebrowser/preview?path=" + encodeURIComponent(path);
+                const url = apiUrl(
+                    "/api/filebrowser/preview?path=" + encodeURIComponent(path),
+                );
                 const name = path.split("/").pop();
                 document.getElementById("lightbox-name").textContent = name;
                 document.getElementById("lightbox-img").style.display = "none";
@@ -2935,12 +2989,13 @@
             async function openEditor(path, force = false) {
                 setStatus("Loading file…");
                 try {
-                    const url =
+                    const url = apiUrl(
                         "/api/filebrowser/read?path=" +
-                        encodeURIComponent(path) +
-                        (force ? "&force=1" : "");
+                            encodeURIComponent(path) +
+                            (force ? "&force=1" : ""),
+                    );
                     editorForced = force;
-                    const r = await fetch(url);
+                    const r = await apiFetch(url);
                     const d = await r.json();
                     if (!r.ok) {
                         setStatus("Cannot open: " + (d.error || r.status));
@@ -3022,7 +3077,7 @@
                 document.getElementById("editor-status").textContent =
                     "Saving…";
                 try {
-                    const r = await fetch("/api/filebrowser/write", {
+                    const r = await apiFetch("/api/filebrowser/write", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({
@@ -3099,7 +3154,7 @@
                     .classList.add("search-mode");
                 setStatus('Searching "' + q + '"…');
                 try {
-                    const r = await fetch(
+                    const r = await apiFetch(
                         `/api/filebrowser/search?path=${encodeURIComponent(currentPath)}&q=${encodeURIComponent(q)}&max_results=300`,
                     );
                     const d = await r.json();
@@ -3162,7 +3217,7 @@
             async function ensureTreeLoaded(path) {
                 if (treeCache[path] !== undefined) return treeCache[path];
                 try {
-                    const r = await fetch(
+                    const r = await apiFetch(
                         "/api/filebrowser/ls?path=" + encodeURIComponent(path),
                     );
                     if (!r.ok) {
@@ -3255,7 +3310,7 @@
                 }
                 const ext = (e.ext || "").toLowerCase();
                 const isImg = IMAGE_EXTS.has(ext);
-                p.innerHTML = `<div class="prop-title">Properties</div>${isImg ? `<img src="/api/filebrowser/thumb?path=${encodeURIComponent(e.path)}" style="width:100%;border-radius:4px;border:1px solid var(--bd);margin:.25rem 0" onerror="this.remove()">` : `<div class="prop-icon">${fileIcon(e)}</div>`}<div class="prop-name">${esc(e.name)}</div><div class="prop-row"><div class="prop-lbl">Type</div><div class="prop-val">${e.is_dir ? "Folder" : (e.ext || "—").toUpperCase()}</div></div><div class="prop-row"><div class="prop-lbl">Size</div><div class="prop-val">${e.is_dir ? (e.size_pending ? "… (calculating)" : fmtSize(e.total_size ?? e.size)) : fmtSize(e.size)}</div></div>${e.is_dir && e.file_count != null ? `<div class="prop-row"><div class="prop-lbl">Files</div><div class="prop-val">${e.file_count}</div></div>` : ""}<div class="prop-row"><div class="prop-lbl">Modified</div><div class="prop-val">${fmtDate(e.mtime)}</div></div><div class="prop-row"><div class="prop-lbl">Path</div><div class="prop-val">${esc(e.path)}</div></div><div class="prop-actions">${canPreview(e) ? `<button class="prop-btn accent" onclick="openEntry('${esc(e.path)}',${e.is_dir})">⊙ Open / Preview</button>` : ""}<button class="prop-btn" onclick="downloadFile('${esc(e.path)}')">⬇ Download</button><button class="prop-btn" onclick="quickShare('${esc(e.path)}')">⬡ Share</button><button class="prop-btn" onclick="startRename('${esc(e.path)}','${esc(e.name)}')">✎ Rename</button><button class="prop-btn danger" onclick="deleteSingle('${esc(e.path)}')">✕ Delete</button></div>`;
+                p.innerHTML = `<div class="prop-title">Properties</div>${isImg ? `<img src="${apiUrl(`/api/filebrowser/thumb?path=${encodeURIComponent(e.path)}`)}" style="width:100%;border-radius:4px;border:1px solid var(--bd);margin:.25rem 0" onerror="this.remove()">` : `<div class="prop-icon">${fileIcon(e)}</div>`}<div class="prop-name">${esc(e.name)}</div><div class="prop-row"><div class="prop-lbl">Type</div><div class="prop-val">${e.is_dir ? "Folder" : (e.ext || "—").toUpperCase()}</div></div><div class="prop-row"><div class="prop-lbl">Size</div><div class="prop-val">${e.is_dir ? (e.size_pending ? "… (calculating)" : fmtSize(e.total_size ?? e.size)) : fmtSize(e.size)}</div></div>${e.is_dir && e.file_count != null ? `<div class="prop-row"><div class="prop-lbl">Files</div><div class="prop-val">${e.file_count}</div></div>` : ""}<div class="prop-row"><div class="prop-lbl">Modified</div><div class="prop-val">${fmtDate(e.mtime)}</div></div><div class="prop-row"><div class="prop-lbl">Path</div><div class="prop-val">${esc(e.path)}</div></div><div class="prop-actions">${canPreview(e) ? `<button class="prop-btn accent" onclick="openEntry('${esc(e.path)}',${e.is_dir})">⊙ Open / Preview</button>` : ""}<button class="prop-btn" onclick="downloadFile('${esc(e.path)}')">⬇ Download</button><button class="prop-btn" onclick="quickShare('${esc(e.path)}')">⬡ Share</button><button class="prop-btn" onclick="startRename('${esc(e.path)}','${esc(e.name)}')">✎ Rename</button><button class="prop-btn danger" onclick="deleteSingle('${esc(e.path)}')">✕ Delete</button></div>`;
             }
             function openUpload() {
                 document.getElementById("file-input").click();
@@ -3340,7 +3395,7 @@
                 const path = currentPath ? currentPath + "/" + name : name;
                 closeModal("modal-mkdir");
                 try {
-                    const r = await fetch("/api/filebrowser/mkdir", {
+                    const r = await apiFetch("/api/filebrowser/mkdir", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ path }),
@@ -3356,14 +3411,14 @@
                 }
             }
             function downloadFile(path) {
-                window.location =
-                    "/api/filebrowser/download?path=" +
-                    encodeURIComponent(path);
+                window.location = apiUrl(
+                    "/api/filebrowser/download?path=" + encodeURIComponent(path),
+                );
             }
             async function downloadZip(paths) {
                 setStatus("Preparing zip (" + paths.length + " items)…");
                 try {
-                    const r = await fetch("/api/filebrowser/download-zip", {
+                    const r = await apiFetch("/api/filebrowser/download-zip", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ paths }),
@@ -3427,7 +3482,7 @@
             async function doDelete(paths) {
                 if (!paths.length) return;
                 try {
-                    const r = await fetch("/api/filebrowser/batch-delete", {
+                    const r = await apiFetch("/api/filebrowser/batch-delete", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ paths }),
@@ -3438,7 +3493,7 @@
                         let failed = 0;
                         for (const p of paths) {
                             try {
-                                const r2 = await fetch(
+                                const r2 = await apiFetch(
                                     "/api/filebrowser/delete?path=" +
                                         encodeURIComponent(p),
                                     { method: "DELETE" },
@@ -3497,7 +3552,7 @@
                 const to = dir ? dir + "/" + newName : newName;
                 closeModal("modal-rename");
                 try {
-                    const r = await fetch("/api/filebrowser/rename", {
+                    const r = await apiFetch("/api/filebrowser/rename", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ from: renameFrom, to }),
@@ -3567,7 +3622,7 @@
                 closeModal("modal-copy");
                 try {
                     if (copyPaths.length > 1) {
-                        const r = await fetch("/api/filebrowser/batch-copy", {
+                        const r = await apiFetch("/api/filebrowser/batch-copy", {
                             method: "POST",
                             headers: { "Content-Type": "application/json" },
                             body: JSON.stringify({
@@ -3592,7 +3647,7 @@
                         );
                     } else {
                         if (!to || !copyFrom) return;
-                        const r = await fetch("/api/filebrowser/copy", {
+                        const r = await apiFetch("/api/filebrowser/copy", {
                             method: "POST",
                             headers: { "Content-Type": "application/json" },
                             body: JSON.stringify({ from: copyFrom, to }),
@@ -3662,7 +3717,7 @@
                         if (password) body.password = password;
                         if (expires_hours)
                             body.expires_hours = parseInt(expires_hours);
-                        const r = await fetch("/api/filebrowser/share", {
+                        const r = await apiFetch("/api/filebrowser/share", {
                             method: "POST",
                             headers: { "Content-Type": "application/json" },
                             body: JSON.stringify(body),
@@ -3688,7 +3743,7 @@
                         if (password) body.password = password;
                         if (expires_hours)
                             body.expires_hours = parseInt(expires_hours);
-                        const r = await fetch(
+                        const r = await apiFetch(
                             "/api/filebrowser/batch-share",
                             {
                                 method: "POST",
@@ -3744,7 +3799,7 @@
             async function loadShares() {
                 const list = document.getElementById("shares-list");
                 try {
-                    const r = await fetch("/api/filebrowser/shares");
+                    const r = await apiFetch("/api/filebrowser/shares");
                     if (!r.ok) {
                         list.innerHTML =
                             '<div class="empty">Could not load.</div>';
@@ -3769,7 +3824,7 @@
             }
             async function revokeShare(token) {
                 try {
-                    await fetch("/api/filebrowser/share?token=" + token, {
+                    await apiFetch("/api/filebrowser/share?token=" + token, {
                         method: "DELETE",
                     });
                     await loadShares();
@@ -3961,7 +4016,7 @@
             async function loadTrash() {
                 setStatus("Loading trash…");
                 try {
-                    const r = await fetch("/api/filebrowser/trash");
+                    const r = await apiFetch("/api/filebrowser/trash");
                     if (!r.ok) {
                         const d = await r.json().catch(() => ({}));
                         setStatus(
@@ -4067,7 +4122,7 @@
             }
             async function doRestoreTrash(id, dest) {
                 try {
-                    const r = await fetch(
+                    const r = await apiFetch(
                         "/api/filebrowser/trash/" +
                             encodeURIComponent(id) +
                             "/restore",
@@ -4116,7 +4171,7 @@
                 )
                     return;
                 try {
-                    const r = await fetch(
+                    const r = await apiFetch(
                         "/api/filebrowser/trash/" +
                             encodeURIComponent(id),
                         { method: "DELETE" },
@@ -4148,7 +4203,7 @@
                 let failed = 0;
                 for (const id of ids) {
                     try {
-                        const r = await fetch(
+                        const r = await apiFetch(
                             "/api/filebrowser/trash/" +
                                 encodeURIComponent(id),
                             { method: "DELETE" },
@@ -4177,7 +4232,7 @@
                 )
                     return;
                 try {
-                    const r = await fetch("/api/filebrowser/trash", {
+                    const r = await apiFetch("/api/filebrowser/trash", {
                         method: "DELETE",
                     });
                     const d = await r.json().catch(() => ({}));
@@ -4198,7 +4253,7 @@
             }
             async function purgeExpiredTrash() {
                 try {
-                    const r = await fetch(
+                    const r = await apiFetch(
                         "/api/filebrowser/trash/purge-expired",
                         { method: "POST" },
                     );

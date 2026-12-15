@@ -195,6 +195,13 @@ impl KnownClients {
             } else {
                 ClientStatus::Pending
             };
+            // Permissive mode is a test/benchmark helper: auto-approved clients
+            // are bound to `admin` so ShareBind has a usable identity.
+            let bound_user = if self.auto_approve {
+                Some("admin".to_string())
+            } else {
+                None
+            };
             self.clients.push(KnownClient {
                 node_id: node_id.to_string(),
                 fingerprint: fingerprint.to_string(),
@@ -203,7 +210,7 @@ impl KnownClients {
                 addr: addr.to_string(),
                 first_seen_ms: now,
                 last_seen_ms: now,
-                bound_user: None,
+                bound_user,
             });
             self.save();
             true

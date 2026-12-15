@@ -229,12 +229,18 @@ created_at = 1773176839540
 # -----------------------------------------------------------------------------
 
 [apps.filesync]
-root      = "/home/guy/cloud/"
 mode      = "server"
 bind_addr = "0.0.0.0:7878"
 
-# Authentication: server validates clients via the framework UserStore.
-# No extra config needed for the server.  Clients set auth_token below.
+# Server roots come from ShareStore (`[[shares]]` / the /spaces API), not
+# from `[apps.filesync].root`. Clients authenticate via known-clients
+# fingerprint approval and bind approved fingerprints to users.
+#
+# [[shares]]
+# id    = "00000000-0000-0000-0000-000000000000"
+# name  = "Docs"
+# path  = "/srv/bytehive/docs"
+# owner = "admin"
 
 # Trash settings
 # ──────────────
@@ -315,10 +321,9 @@ exclude_regex = [
 # Client example (separate machine or second instance):
 #
 # [apps.filesync]
-# root        = "/home/alice/cloud"
+# root        = "/home/alice/cloud"   # legacy single-root client (phase 4b replaces this)
 # mode        = "client"
 # server_addr = "192.168.1.10:7878"
-# auth_token  = "00000000-0000-0000-0000-000000000001"  # API key or session token
 #
 # exclude_patterns = ["*.log", "build/**"]
 # exclude_regex    = ['.*\.(tmp|bak)$']

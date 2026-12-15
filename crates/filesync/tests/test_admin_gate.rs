@@ -13,6 +13,7 @@ use bytehive_core::bus::MessageBus;
 use bytehive_core::config::FrameworkConfig;
 use bytehive_core::http::{HttpRequest, HttpResponse};
 use bytehive_core::users::{AuthContext, AuthMethod, UserStore, GROUP_ADMIN};
+use bytehive_core::safefs::{write_marker, MarkerState, ShareMarker};
 use bytehive_core::ShareStore;
 use bytehive_core::TrashManager;
 use bytehive_filesync::{ClientStatus, FileSyncApp, KnownClients};
@@ -71,12 +72,22 @@ fn server_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     let dir = tmp_dir(name);
     let root = dir.join("root");
     std::fs::create_dir_all(&root).unwrap();
+    write_marker(
+        &root,
+        &ShareMarker {
+            share_id: "s1".into(),
+            state: MarkerState::Bound,
+        },
+    )
+    .unwrap();
     let cfg_path = dir.join("config.toml");
     std::fs::write(
         &cfg_path,
         format!(
             "[framework]\nhttp_addr = \"127.0.0.1:0\"\n\n\
-             [apps.filesync]\nroot = {:?}\nmode = \"server\"\nbind_addr = \"127.0.0.1:0\"\n",
+             [apps.filesync]\nmode = \"server\"\nbind_addr = \"127.0.0.1:0\"\n\n\
+             [[shares]]\nid = \"s1\"\nname = \"root\"\npath = {:?}\nowner = \"admin\"\n\n\
+             [[grants]]\nshare_id = \"s1\"\nprincipal_type = \"user\"\nprincipal = \"tester\"\nrole = \"viewer\"\nprefix = \"\"\n",
             root.display().to_string()
         ),
     )
@@ -135,7 +146,7 @@ fn seed_trash(root: &Path, rel: &str) -> String {
 
 fn trash_ids(app: &FileSyncApp) -> Vec<String> {
     let resp = app
-        .handle_http(&req("GET", &format!("{BASE}/trash"), "", plain_user()))
+        .handle_http(&req("GET", &format!("{BASE}/trash"), "", admin()))
         .unwrap();
     body_json(&resp)["entries"]
         .as_array()
@@ -409,6 +420,14 @@ fn read_only_routes_stay_open_to_plain_user() {
     let trash = app
         .handle_http(&req("GET", &format!("{BASE}/trash"), "", plain_user()))
         .unwrap();
-    assert_eq!(body_json(&trash)["entries"][0]["id"], id.as_str());
+    // Viewer sees nothing in trash (editor-only visibility per §3.2).
+    assert!(body_json(&trash)["entries"].as_array().unwrap().is_empty());
+    let trash_admin = app
+        .handle_http(&req("GET", &format!("{BASE}/trash"), "", admin()))
+        .unwrap();
+    assert_eq!(
+        body_json(&trash_admin)["entries"][0]["id"],
+        id.as_str()
+    );
     app.stop();
 }

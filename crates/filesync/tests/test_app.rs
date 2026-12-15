@@ -84,11 +84,10 @@ fn hex_mixed_bytes() {
 #[test]
 fn filesync_config_exclusions_compiles_glob_rules() {
     let cfg = FileSyncConfig {
-        root: std::path::PathBuf::from("/tmp"),
+        root: Some(std::path::PathBuf::from("/tmp")),
         mode: "server".to_string(),
         bind_addr: Some("127.0.0.1:9100".to_string()),
         server_addr: None,
-        auth_token: None,
         exclude_patterns: vec!["*.log".to_string(), "build/**".to_string()],
         exclude_regex: vec![],
         trash_expiry_days: None,
@@ -104,11 +103,10 @@ fn filesync_config_exclusions_compiles_glob_rules() {
 #[test]
 fn filesync_config_exclusions_compiles_regex_rules() {
     let cfg = FileSyncConfig {
-        root: std::path::PathBuf::from("/tmp"),
+        root: Some(std::path::PathBuf::from("/tmp")),
         mode: "client".to_string(),
         bind_addr: None,
         server_addr: Some("127.0.0.1:9100".to_string()),
-        auth_token: None,
         exclude_patterns: vec![],
         exclude_regex: vec![r".*\.(tmp|bak)$".to_string()],
         trash_expiry_days: None,
@@ -124,11 +122,10 @@ fn filesync_config_exclusions_compiles_regex_rules() {
 #[test]
 fn filesync_config_empty_exclusions() {
     let cfg = FileSyncConfig {
-        root: std::path::PathBuf::from("/tmp"),
+        root: Some(std::path::PathBuf::from("/tmp")),
         mode: "server".to_string(),
         bind_addr: Some("0.0.0.0:9000".to_string()),
         server_addr: None,
-        auth_token: None,
         exclude_patterns: vec![],
         exclude_regex: vec![],
         trash_expiry_days: None,

@@ -4,6 +4,8 @@ use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
 use log::{debug, info, warn};
 use std::collections::HashMap;
 use std::path::{Component, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -119,6 +121,16 @@ pub fn start_watcher(
     root: PathBuf,
     tx: Sender<FsEvent>,
 ) -> std::io::Result<thread::JoinHandle<()>> {
+    start_watcher_with_stop(root, tx, Arc::new(AtomicBool::new(false)))
+}
+
+/// Same as [`start_watcher`] but stops polling when `stop` becomes true.
+/// Used by the server to tear down the per-share watcher on share deletion.
+pub fn start_watcher_with_stop(
+    root: PathBuf,
+    tx: Sender<FsEvent>,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<thread::JoinHandle<()>> {
     // Never canonicalize: the watcher works on the configured root and skips
     // symlinks (WalkDir follow_links(false) + inotify DONT_FOLLOW mask).
     let watch_mask = WatchMask::CREATE
@@ -168,6 +180,10 @@ pub fn start_watcher(
             const ORPHAN_TIMEOUT: Duration = Duration::from_millis(2000);
 
             loop {
+                if stop.load(Ordering::SeqCst) {
+                    debug!("inotify watcher stopping for {:?}", root);
+                    break;
+                }
                 let events: Vec<_> = match inotify.read_events(&mut buffer) {
                     Ok(evs) => evs
                         .map(|e| {

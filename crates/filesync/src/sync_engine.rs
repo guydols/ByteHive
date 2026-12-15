@@ -12,7 +12,7 @@ use bytehive_core::safefs::{read_marker, EntryKind, MarkerState, RelPath, SafeRo
 use bytehive_core::TrashManager;
 use crossbeam_channel::bounded;
 use log::warn;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -22,6 +22,30 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 const PIPELINE_DEPTH: usize = 128;
+
+/// Global cap on concurrent full scans across all share engines (§3.4/§3.7).
+const MAX_CONCURRENT_SCANS: usize = 2;
+static SCAN_ACTIVE: Mutex<usize> = Mutex::new(0);
+static SCAN_COND: Condvar = Condvar::new();
+
+struct ScanPermit;
+
+fn acquire_scan_permit() -> ScanPermit {
+    let mut active = SCAN_ACTIVE.lock();
+    while *active >= MAX_CONCURRENT_SCANS {
+        SCAN_COND.wait(&mut active);
+    }
+    *active += 1;
+    ScanPermit
+}
+
+impl Drop for ScanPermit {
+    fn drop(&mut self) {
+        let mut active = SCAN_ACTIVE.lock();
+        *active = active.saturating_sub(1);
+        SCAN_COND.notify_one();
+    }
+}
 
 #[derive(Debug, Clone)]
 struct FileChangeHistory {
@@ -631,6 +655,7 @@ impl SyncEngine {
     /// (e.g. watcher-pending paths). Drains nothing; defaults to empty via
     /// [`SyncEngine::scan`].
     pub fn scan_with_dirty(&self, dirty: &HashSet<PathBuf>) -> std::io::Result<Manifest> {
+        let _scan_permit = acquire_scan_permit();
         let total = std::time::Instant::now();
         // Offline guard: marker must be valid (binding/mismatch/corrupt, and
         // missing when a share id is expected => Offline, keep manifest).
@@ -1529,6 +1554,23 @@ impl SyncEngine {
             Ok(FinishResult::CommittedWithConflict(ci))
         } else {
             Ok(FinishResult::Committed)
+        }
+    }
+
+    /// Abort one in-progress large-file transfer, removing its staging file
+    /// and lifting suppression (§3.5 `LargeFile` abort cleans `transfers/`).
+    pub fn abort_large_file(&self, path: &PathBuf) {
+        let asm = self.in_progress.write().remove(path);
+        if let Some(asm) = asm {
+            if let Ok(safe) = SafeRoot::open(&self.root) {
+                if let Err(e) = safe.remove_file(&asm.tmp_path) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        warn!("abort_large_file: removing tmp for {path:?}: {e}");
+                    }
+                }
+            }
+            let tmp_rel = asm.tmp_path.as_path().to_path_buf();
+            self.schedule_unsuppress(vec![path.clone(), tmp_rel]);
         }
     }
 

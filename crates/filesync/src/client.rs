@@ -38,6 +38,8 @@ pub struct Client {
     gui_state: Option<SharedState>,
     awaiting_approval: Arc<AtomicBool>,
     active_conn: Arc<Mutex<Option<Arc<Connection>>>>,
+    /// Explicit ShareBind target; `None` falls back to the local marker id.
+    bind_share: Mutex<Option<(String, Option<String>)>>,
 }
 
 struct ActiveConnGuard<'a> {
@@ -73,6 +75,7 @@ impl Client {
             gui_state: None,
             awaiting_approval: Arc::new(AtomicBool::new(false)),
             active_conn: Arc::new(Mutex::new(None)),
+            bind_share: Mutex::new(None),
         }
     }
 
@@ -99,6 +102,7 @@ impl Client {
             gui_state: None,
             awaiting_approval: Arc::new(AtomicBool::new(false)),
             active_conn: Arc::new(Mutex::new(None)),
+            bind_share: Mutex::new(None),
         }
     }
 
@@ -129,11 +133,18 @@ impl Client {
             gui_state,
             awaiting_approval: Arc::new(AtomicBool::new(false)),
             active_conn: Arc::new(Mutex::new(None)),
+            bind_share: Mutex::new(None),
         }
     }
 
     pub fn engine(&self) -> &Arc<SyncEngine> {
         &self.engine
+    }
+
+    /// Set the explicit `ShareBind` target for this client. When unset the
+    /// client falls back to `<local>/.bh_filesync/share-id` (if present).
+    pub fn set_share_binding(&self, share_name: impl Into<String>, share_id: Option<String>) {
+        *self.bind_share.lock() = Some((share_name.into(), share_id));
     }
 
     pub fn shutdown(&self) {
@@ -349,16 +360,15 @@ impl Client {
                 ..
             } => {
                 if protocol_version != PROTOCOL_VERSION {
-                    error!(
-                        "filesync session: protocol version mismatch — client={PROTOCOL_VERSION} server={protocol_version}"
+                    let reason = format!(
+                        "protocol version mismatch — client={PROTOCOL_VERSION}, server={protocol_version}"
                     );
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "filesync: protocol version mismatch — \
-                             client={PROTOCOL_VERSION}, server={protocol_version}"
-                        ),
-                    ));
+                    error!("filesync session: {reason}");
+                    let _ = conn.send(&Message::Rejected {
+                        code: RejectCode::VersionMismatch,
+                        reason: reason.clone(),
+                    });
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
                 }
                 // Approved — clear the awaiting flag.
                 self.awaiting_approval.store(false, Ordering::SeqCst);
@@ -391,13 +401,14 @@ impl Client {
                     "awaiting_approval",
                 ));
             }
-            Message::Rejected { reason } => {
+            Message::Rejected { code, reason } => {
                 self.awaiting_approval.store(false, Ordering::SeqCst);
                 if let Some(ref gs) = self.gui_state {
-                    gs.write().status =
-                        ConnectionStatus::Error(format!("Rejected by server: {reason}"));
+                    gs.write().status = ConnectionStatus::Error(format!(
+                        "Rejected by server ({code}): {reason}"
+                    ));
                 }
-                error!("filesync: connection rejected by server: {reason}");
+                error!("filesync: connection rejected by server ({code}): {reason}");
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("client_rejected: {reason}"),
@@ -409,6 +420,42 @@ impl Client {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "filesync: expected Hello from server",
+                ));
+            }
+        }
+
+        // ---- ShareBind (after Hello, before any LedgerExchange) ----
+        let (share_name, share_id) = match self.bind_share.lock().clone() {
+            Some(b) => b,
+            None => match bytehive_core::safefs::read_marker(self.engine.root()) {
+                Ok(Some(marker)) => (String::new(), Some(marker.share_id)),
+                _ => (String::new(), None),
+            },
+        };
+        debug!(
+            "filesync session: sending ShareBind name={share_name:?} id={share_id:?}"
+        );
+        conn.send(&Message::ShareBind { share_name, share_id })?;
+        match recv_with_heartbeat(&conn)? {
+            Message::ShareBound { share_id, regions } => {
+                info!(
+                    "filesync: bound to share {share_id} ({} region(s))",
+                    regions.len()
+                );
+            }
+            Message::Rejected { code, reason } => {
+                error!("filesync: ShareBind rejected ({code}): {reason}");
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("client_rejected: {reason}"),
+                ));
+            }
+            other => {
+                error!("filesync session: expected ShareBound from server");
+                debug!("filesync session: unexpected message instead of ShareBound: {other:?}");
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "filesync: expected ShareBound",
                 ));
             }
         }
@@ -472,17 +519,36 @@ impl Client {
         conn.send(&Message::ManifestExchange(local.clone()))?;
 
         debug!("filesync session: waiting for server ManifestExchange");
-        let remote = match recv_with_heartbeat(&conn)? {
-            Message::ManifestExchange(m) => m,
-            other => {
-                error!("filesync session: expected ManifestExchange from server");
-                debug!(
-                    "filesync session: unexpected message instead of ManifestExchange: {other:?}"
-                );
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "filesync: expected ManifestExchange",
-                ));
+        let remote = loop {
+            match recv_with_heartbeat(&conn)? {
+                Message::ManifestExchange(m) => break m,
+                Message::PermissionDenied { reason, paths } => {
+                    warn!(
+                        "filesync: server denied {} path(s): {reason}",
+                        paths.len()
+                    );
+                    continue;
+                }
+                Message::AccessChanged { regions } => {
+                    debug!("filesync: AccessChanged ({} regions) during handshake", regions.len());
+                    continue;
+                }
+                Message::AccessRevoked { reason } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("access revoked: {reason}"),
+                    ));
+                }
+                other => {
+                    error!("filesync session: expected ManifestExchange from server");
+                    debug!(
+                        "filesync session: unexpected message instead of ManifestExchange: {other:?}"
+                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "filesync: expected ManifestExchange",
+                    ));
+                }
             }
         };
         {
@@ -742,6 +808,21 @@ impl Client {
                              {} B available, {} B required",
                             available_bytes, required_bytes
                         ),
+                    ));
+                }
+                Message::PermissionDenied { reason, paths } => {
+                    warn!(
+                        "filesync: server denied {} path(s) during initial sync: {reason}",
+                        paths.len()
+                    );
+                }
+                Message::AccessChanged { regions } => {
+                    debug!("filesync: AccessChanged during initial sync ({} regions)", regions.len());
+                }
+                Message::AccessRevoked { reason } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("access revoked: {reason}"),
                     ));
                 }
                 other => {
@@ -1140,6 +1221,19 @@ fn recv_loop(
                 if acks.send(upto_seq).is_err() {
                     debug!("{prefix}: ActionBatchAck {upto_seq} dropped (session closing)");
                 }
+            }
+            Ok(Message::PermissionDenied { reason, paths }) => {
+                warn!(
+                    "{prefix}: server denied {} path(s): {reason}",
+                    paths.len()
+                );
+            }
+            Ok(Message::AccessChanged { regions }) => {
+                debug!("{prefix}: AccessChanged ({} regions)", regions.len());
+            }
+            Ok(Message::AccessRevoked { reason }) => {
+                warn!("{prefix}: access revoked by server: {reason}");
+                return;
             }
             Ok(other) => {
                 warn!("{prefix}: unexpected message in live sync phase — possible protocol issue");
@@ -1551,6 +1645,24 @@ fn await_action_ack(conn: &Connection, upto: u64) -> io::Result<u64> {
                     debug!("filesync: partial ActionBatchAck {upto_seq} while awaiting {upto}");
                 }
                 return Ok(upto_seq);
+            }
+            Message::PermissionDenied { reason, paths } => {
+                warn!(
+                    "filesync: server denied {} path(s) while awaiting ack: {reason}",
+                    paths.len()
+                );
+            }
+            Message::AccessChanged { regions } => {
+                debug!(
+                    "filesync: AccessChanged ({} regions) while awaiting ack",
+                    regions.len()
+                );
+            }
+            Message::AccessRevoked { reason } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("access revoked: {reason}"),
+                ));
             }
             other => {
                 return Err(io::Error::new(

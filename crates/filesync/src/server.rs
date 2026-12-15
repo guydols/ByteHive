@@ -1,3 +1,4 @@
+use crate::acl::*;
 use crate::bundler;
 use crate::cert_fingerprint;
 use crate::common::{self, LargeFileEndOutcome, PendingChanges};
@@ -9,6 +10,9 @@ use crate::sync_engine::SyncEngine;
 use crate::transport::{Connection, Frame, HEARTBEAT_POLL_SECS};
 use crate::watcher::{self, FsEvent};
 
+use bytehive_core::config::{FrameworkConfig, ShareDef};
+use bytehive_core::shares::{Role, ShareId, ShareStore};
+use bytehive_core::users::{AuthContext, AuthMethod, UserStore};
 use bytehive_core::MessageBus;
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use log::{debug, error, info, warn};
@@ -22,21 +26,49 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub use crate::protocol::PRE_BIND_TIMEOUT_SECS;
+
+/// Per-share server engines, keyed by share id.
+pub type ShareRegistry = HashMap<ShareId, Arc<SyncEngine>>;
+
+/// Share id used by [`Server::new_single_share`] (test/convenience helper).
+pub const SINGLE_SHARE_ID: &str = "s1";
+
 struct Peer {
     broadcast_tx: Sender<Option<Frame>>,
     conn: Arc<Connection>,
+    #[allow(dead_code)]
+    fingerprint: String,
+    access: Arc<RwLock<AccessView>>,
+}
+
+struct ShareRuntime {
+    stop: Arc<AtomicBool>,
+    watcher: Option<thread::JoinHandle<()>>,
+    broadcaster: Option<thread::JoinHandle<()>>,
+    _fs_tx: Sender<FsEvent>,
+}
+
+#[derive(Clone)]
+struct Shared {
+    registry: Arc<RwLock<ShareRegistry>>,
+    shares: Arc<ShareStore>,
+    user_store: Arc<UserStore>,
+    node_id: String,
+    bus: Option<Arc<MessageBus>>,
+    known_clients: Arc<Mutex<KnownClients>>,
+    peers: Arc<RwLock<HashMap<ShareId, HashMap<String, Peer>>>>,
+    sent_bundles: Arc<RwLock<HashMap<u64, BundleTracking>>>,
 }
 
 pub struct Server {
-    engine: Arc<SyncEngine>,
+    shared: Shared,
     bind_addr: String,
-    bus: Option<Arc<MessageBus>>,
-    known_clients: Arc<Mutex<KnownClients>>,
     stopped: Arc<AtomicBool>,
-    peers: Arc<RwLock<HashMap<String, Peer>>>,
     active_conns: Arc<RwLock<Vec<Arc<Connection>>>>,
     tls_config: Arc<rustls::ServerConfig>,
-    sent_bundles: Arc<RwLock<HashMap<u64, BundleTracking>>>,
+    runtimes: Arc<Mutex<HashMap<ShareId, ShareRuntime>>>,
+    bind_timeout: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -75,35 +107,132 @@ impl Drop for ConnGuard {
     }
 }
 
+struct BoundState {
+    share_id: ShareId,
+    engine: Arc<SyncEngine>,
+    access: Arc<RwLock<AccessView>>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Applied {
+    ok: bool,
+    files: usize,
+    bytes: u64,
+}
+
+impl Applied {
+    fn ok() -> Self {
+        Self {
+            ok: true,
+            files: 0,
+            bytes: 0,
+        }
+    }
+    fn failed() -> Self {
+        Self {
+            ok: false,
+            files: 0,
+            bytes: 0,
+        }
+    }
+}
+
 impl Server {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        engine: Arc<SyncEngine>,
+        registry: Arc<RwLock<ShareRegistry>>,
+        shares: Arc<ShareStore>,
+        user_store: Arc<UserStore>,
+        node_id: String,
         bind_addr: String,
         bus: Arc<MessageBus>,
         known_clients: Arc<Mutex<KnownClients>>,
         tls_config: Arc<rustls::ServerConfig>,
     ) -> Self {
         Self {
-            engine,
+            shared: Shared {
+                registry,
+                shares,
+                user_store,
+                node_id,
+                bus: Some(bus),
+                known_clients,
+                peers: Arc::new(RwLock::new(HashMap::new())),
+                sent_bundles: Arc::new(RwLock::new(HashMap::new())),
+            },
             bind_addr,
-            bus: Some(bus),
-            known_clients,
             stopped: Arc::new(AtomicBool::new(false)),
-            peers: Arc::new(RwLock::new(HashMap::new())),
             active_conns: Arc::new(RwLock::new(Vec::new())),
             tls_config,
-            sent_bundles: Arc::new(RwLock::new(HashMap::new())),
+            runtimes: Arc::new(Mutex::new(HashMap::new())),
+            bind_timeout: Duration::from_secs(PRE_BIND_TIMEOUT_SECS),
         }
+    }
+
+    /// Convenience wrapper for tests/standalone single-share servers: builds
+    /// a one-share `ShareStore` (id [`SINGLE_SHARE_ID`], owner `admin`) around
+    /// `engine`, enforces the matching share marker id on the engine and
+    /// returns a regular multi-share `Server`.
+    pub fn new_single_share(
+        engine: Arc<SyncEngine>,
+        bind_addr: String,
+        bus: Arc<MessageBus>,
+        known_clients: Arc<Mutex<KnownClients>>,
+        tls_config: Arc<rustls::ServerConfig>,
+    ) -> Self {
+        let id = SINGLE_SHARE_ID.to_string();
+        engine.set_expected_share_id(&id);
+        let node_id = engine.node_id().to_string();
+        let shares = ShareStore::from_config(
+            &FrameworkConfig {
+                shares: vec![ShareDef {
+                    id: id.clone(),
+                    name: id.clone(),
+                    path: engine.root().to_string_lossy().into_owned(),
+                    owner: "admin".into(),
+                }],
+                ..Default::default()
+            },
+            None,
+        );
+        let mut map = HashMap::new();
+        map.insert(id, engine);
+        Self::new(
+            Arc::new(RwLock::new(map)),
+            shares,
+            UserStore::empty(),
+            node_id,
+            bind_addr,
+            bus,
+            known_clients,
+            tls_config,
+        )
+    }
+
+    /// Override the pre-ShareBind timeout (default 15 s). Mainly for tests.
+    pub fn with_bind_timeout(mut self, timeout: Duration) -> Self {
+        self.bind_timeout = timeout;
+        self
+    }
+
+    pub fn registry(&self) -> Arc<RwLock<ShareRegistry>> {
+        Arc::clone(&self.shared.registry)
     }
 
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::SeqCst);
 
+        for (_, rt) in self.runtimes.lock().drain() {
+            rt.stop.store(true, Ordering::SeqCst);
+        }
+
         {
-            let peers = self.peers.read();
-            for peer in peers.values() {
-                peer.conn.shutdown();
-                let _ = peer.broadcast_tx.try_send(None);
+            let peers = self.shared.peers.read();
+            for bucket in peers.values() {
+                for peer in bucket.values() {
+                    peer.conn.shutdown();
+                    let _ = peer.broadcast_tx.try_send(None);
+                }
             }
         }
 
@@ -115,6 +244,127 @@ impl Server {
         }
     }
 
+    /// Register a new share engine (e.g. on `share.created`) and start its
+    /// watcher/broadcaster runtime.
+    pub fn register_share(&self, share_id: impl Into<String>, engine: Arc<SyncEngine>) {
+        let share_id = share_id.into();
+        self.shared
+            .registry
+            .write()
+            .insert(share_id.clone(), engine);
+        self.start_share_runtime(&share_id);
+    }
+
+    /// Remove a share engine (e.g. on `share.deleted`), stop its runtime and
+    /// revoke/disconnect connected peers.
+    pub fn unregister_share(&self, share_id: &str) {
+        self.shared.registry.write().remove(share_id);
+        self.stop_share_runtime(share_id);
+        let removed = self.shared.peers.write().remove(share_id);
+        if let Some(bucket) = removed {
+            for (_, peer) in bucket {
+                let _ = peer.conn.send(&Message::AccessRevoked {
+                    reason: "share deleted".into(),
+                });
+                let _ = peer.broadcast_tx.try_send(None);
+                peer.conn.shutdown();
+            }
+        }
+    }
+
+    /// Recompute connected peers' access views on `grant_added`/`grant_revoked`
+    /// and push `AccessChanged` (or `AccessRevoked` + disconnect when no read
+    /// access remains).
+    pub fn recompute_access(&self, share_id: &str) {
+        let mut revoked: Vec<Arc<Connection>> = Vec::new();
+        {
+            let peers_guard = self.shared.peers.read();
+            let Some(bucket) = peers_guard.get(share_id) else {
+                return;
+            };
+            for peer in bucket.values() {
+                let old_regions = peer.access.read().regions().to_vec();
+                let new_regions = peer.access.write().refresh();
+                if !peer.access.read().has_any_read() {
+                    let _ = peer.conn.send(&Message::AccessRevoked {
+                        reason: "access revoked".into(),
+                    });
+                    revoked.push(Arc::clone(&peer.conn));
+                } else if new_regions != old_regions {
+                    let _ = peer.conn.send(&Message::AccessChanged {
+                        regions: new_regions,
+                    });
+                }
+            }
+        }
+        for conn in revoked {
+            conn.shutdown();
+        }
+    }
+
+    fn start_share_runtime(&self, share_id: &str) {
+        let engine = match self.shared.registry.read().get(share_id).cloned() {
+            Some(e) => e,
+            None => return,
+        };
+        {
+            let mut rts = self.runtimes.lock();
+            if rts.contains_key(share_id) {
+                return;
+            }
+            let (fs_tx, fs_rx) = bounded::<FsEvent>(4096);
+            let stop = Arc::new(AtomicBool::new(false));
+            let watcher = match watcher::start_watcher_with_stop(
+                engine.root().to_path_buf(),
+                fs_tx.clone(),
+                Arc::clone(&stop),
+            ) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    warn!(
+                        "filesync server: watcher failed for share {share_id} (offline?): {e}"
+                    );
+                    None
+                }
+            };
+
+            let eng = engine.clone();
+            let peers = Arc::clone(&self.shared.peers);
+            let sid = share_id.to_string();
+            let bus = self.shared.bus.clone();
+            let stop_b = Arc::clone(&stop);
+            let sent_bundles = Arc::clone(&self.shared.sent_bundles);
+            let broadcaster = thread::Builder::new()
+                .name(format!("srv-broadcast-{sid}"))
+                .spawn(move || {
+                    local_change_broadcaster(eng, peers, sid, fs_rx, bus, stop_b, sent_bundles)
+                })
+                .ok();
+
+            rts.insert(
+                share_id.to_string(),
+                ShareRuntime {
+                    stop,
+                    watcher,
+                    broadcaster,
+                    _fs_tx: fs_tx,
+                },
+            );
+        }
+    }
+
+    fn stop_share_runtime(&self, share_id: &str) {
+        if let Some(rt) = self.runtimes.lock().remove(share_id) {
+            rt.stop.store(true, Ordering::SeqCst);
+            // Threads poll the stop flag (50ms watcher / 200ms broadcaster)
+            // and exit on their own; drop detaches them without blocking the
+            // bus/HTTP caller. Keep handles in locals so they are dropped
+            // after the stop flag is visible.
+            drop(rt.watcher);
+            drop(rt.broadcaster);
+        }
+    }
+
     pub fn run(&self) -> io::Result<()> {
         let listener = TcpListener::bind(&self.bind_addr)?;
         listener.set_nonblocking(true)?;
@@ -122,22 +372,10 @@ impl Server {
     }
 
     pub fn run_with_listener(&self, listener: TcpListener) -> io::Result<()> {
-        let (fs_tx, fs_rx) = bounded::<FsEvent>(4096);
-        let _watcher = watcher::start_watcher(self.engine.root().into(), fs_tx).map_err(|e| {
-            error!("filesync server: watcher failed to start: {e}");
-            e
-        })?;
-
-        let eng = self.engine.clone();
-        let peers = self.peers.clone();
-        let bus = self.bus.clone();
-        let stopped = self.stopped.clone();
-        let sent_bundles = self.sent_bundles.clone();
-        thread::Builder::new()
-            .name("srv-watcher-broadcast".into())
-            .spawn(move || {
-                local_change_broadcaster(eng, peers, fs_rx, bus, stopped, sent_bundles)
-            })?;
+        let ids: Vec<String> = self.shared.registry.read().keys().cloned().collect();
+        for id in ids {
+            self.start_share_runtime(&id);
+        }
 
         info!("filesync server listening on {} (TLS 1.3)", self.bind_addr);
         debug!("filesync server: accept loop started");
@@ -152,26 +390,20 @@ impl Server {
                     debug!(
                         "filesync: accepted TCP connection from {addr}, spawning handler thread"
                     );
-                    let eng = self.engine.clone();
-                    let bus = self.bus.clone();
-                    let peers = self.peers.clone();
-                    let active_conns = self.active_conns.clone();
-                    let known_clients = self.known_clients.clone();
-                    let tls = self.tls_config.clone();
-                    let sent_bundles = self.sent_bundles.clone();
+                    let shared = self.shared.clone();
+                    let active_conns = Arc::clone(&self.active_conns);
+                    let tls = Arc::clone(&self.tls_config);
+                    let bind_timeout = self.bind_timeout;
                     thread::Builder::new()
                         .name(format!("srv-client-{addr}"))
                         .spawn(move || {
                             if let Err(e) = handle_client(
                                 stream,
                                 addr.to_string(),
-                                eng,
-                                peers,
+                                shared,
                                 active_conns,
-                                bus,
-                                known_clients,
                                 tls,
-                                sent_bundles,
+                                bind_timeout,
                             ) {
                                 error!("filesync: client {addr} session error: {e}");
                             }
@@ -204,8 +436,6 @@ fn recv_with_heartbeat(conn: &Connection) -> io::Result<Message> {
                 if e.kind() == io::ErrorKind::TimedOut
                     || e.kind() == io::ErrorKind::WouldBlock =>
             {
-                // Idle window: send Ping if due, trip timeout if peer is
-                // stale (suspend recovery lands here on next check).
                 conn.heartbeat_maintenance()?;
             }
             Err(e) => return Err(e),
@@ -213,16 +443,156 @@ fn recv_with_heartbeat(conn: &Connection) -> io::Result<Message> {
     }
 }
 
+/// Like [`recv_with_heartbeat`] but bounded by `deadline`.
+fn recv_until(conn: &Connection, deadline: Instant) -> io::Result<Message> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for ShareBind",
+            ));
+        }
+        let wait = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_secs(HEARTBEAT_POLL_SECS))
+            .max(Duration::from_millis(1));
+        match conn.recv_timeout(wait) {
+            Ok(msg) => return Ok(msg),
+            Err(e)
+                if e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::WouldBlock =>
+            {
+                conn.heartbeat_maintenance()?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn auth_for_bound_user(user: &str, user_store: &UserStore) -> AuthContext {
+    let mut groups = user_store.groups_for_user(user);
+    if user == "admin" && !groups.iter().any(|g| g == "admin") {
+        groups.push("admin".into());
+        if !groups.iter().any(|g| g == "user") {
+            groups.push("user".into());
+        }
+    }
+    AuthContext {
+        username: user.to_string(),
+        display_name: user.to_string(),
+        groups,
+        method: AuthMethod::DevMode,
+    }
+}
+
+fn visible_shares(shared: &Shared, bound_user: Option<&str>) -> Vec<ShareListItem> {
+    let Some(user) = bound_user else {
+        return Vec::new();
+    };
+    let auth = auth_for_bound_user(user, &shared.user_store);
+    let mut out = Vec::new();
+    for share in shared.shares.shares() {
+        let view = AccessView::new(Arc::clone(&shared.shares), auth.clone(), share.id.clone());
+        if !view.has_any_read() {
+            continue;
+        }
+        let role = view
+            .regions
+            .iter()
+            .map(|(_, r)| *r)
+            .max()
+            .unwrap_or(Role::None);
+        if !role.can_read() {
+            continue;
+        }
+        out.push(ShareListItem {
+            id: share.id,
+            name: share.name,
+            role,
+        });
+    }
+    out
+}
+
+fn resolve_bind(
+    shared: &Shared,
+    fingerprint: &str,
+    share_name: &str,
+    share_id: Option<&str>,
+) -> Result<BoundState, (RejectCode, String)> {
+    let bound_user = shared
+        .known_clients
+        .lock()
+        .get(fingerprint)
+        .and_then(|c| c.bound_user.clone());
+    let Some(bound_user) = bound_user else {
+        return Err((
+            RejectCode::Forbidden,
+            "client is not bound to a user".into(),
+        ));
+    };
+    let share = match share_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => shared.shares.get_share(id),
+        None => shared.shares.share_by_name(share_name),
+    };
+    let Some(share) = share else {
+        return Err((
+            RejectCode::Unknown,
+            format!(
+                "unknown share (name={:?}, id={:?})",
+                share_name,
+                share_id.unwrap_or("")
+            ),
+        ));
+    };
+    let auth = auth_for_bound_user(&bound_user, &shared.user_store);
+    let view = AccessView::new(Arc::clone(&shared.shares), auth, share.id.clone());
+    if !view.has_any_read() {
+        return Err((
+            RejectCode::Forbidden,
+            format!("user '{bound_user}' has no access to share '{}'", share.name),
+        ));
+    }
+    let engine = match shared.registry.read().get(&share.id).cloned() {
+        Some(e) => e,
+        None => {
+            return Err((
+                RejectCode::Offline,
+                format!("share '{}' is offline (no engine)", share.name),
+            ))
+        }
+    };
+    if let Err(e) = engine.check_marker() {
+        return Err((
+            RejectCode::Offline,
+            format!("share '{}' is offline: {e}", share.name),
+        ));
+    }
+    Ok(BoundState {
+        share_id: share.id,
+        engine,
+        access: Arc::new(RwLock::new(view)),
+    })
+}
+
+fn reject_already_bound(conn: &Connection, what: &str) -> io::Error {
+    let reason = format!("connection already bound to a share ({what} not allowed)");
+    let _ = conn.send(&Message::Rejected {
+        code: RejectCode::Other,
+        reason: reason.clone(),
+    });
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_client(
     stream: TcpStream,
     addr: String,
-    engine: Arc<SyncEngine>,
-    peers: Arc<RwLock<HashMap<String, Peer>>>,
+    shared: Shared,
     active_conns: Arc<RwLock<Vec<Arc<Connection>>>>,
-    bus: Option<Arc<MessageBus>>,
-    known_clients: Arc<Mutex<KnownClients>>,
     tls_config: Arc<rustls::ServerConfig>,
-    sent_bundles: Arc<RwLock<HashMap<u64, BundleTracking>>>, // Add this parameter
+    bind_timeout: Duration,
 ) -> io::Result<()> {
     let conn = Arc::new(Connection::new_server(stream, tls_config)?);
     debug!("filesync: TLS handshake complete with new client");
@@ -232,6 +602,7 @@ fn handle_client(
         None => {
             warn!("filesync: client at {addr} did not present a certificate — rejecting");
             let _ = conn.send(&Message::Rejected {
+                code: RejectCode::Forbidden,
                 reason: "no client certificate presented".into(),
             });
             return Err(io::Error::new(
@@ -248,25 +619,27 @@ fn handle_client(
         active_conns,
     };
 
-    let client_id = match recv_with_heartbeat(&conn)? {
+    // ---- Hello + version check ----
+    let node_id = match recv_with_heartbeat(&conn)? {
         Message::Hello {
             node_id,
             protocol_version,
             ..
         } => {
             if protocol_version != PROTOCOL_VERSION {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "filesync: protocol version mismatch — \
-                         server={PROTOCOL_VERSION}, client={protocol_version}"
-                    ),
-                ));
+                let reason = format!(
+                    "protocol version mismatch — server={PROTOCOL_VERSION}, client={protocol_version}"
+                );
+                let _ = conn.send(&Message::Rejected {
+                    code: RejectCode::VersionMismatch,
+                    reason: reason.clone(),
+                });
+                return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
             }
             debug!("filesync: received Hello from {node_id} proto={protocol_version}");
 
             let (status, is_new, label) = {
-                let mut kc = known_clients.lock();
+                let mut kc = shared.known_clients.lock();
                 let is_new = kc.upsert_pending(&node_id, &client_fp, &addr);
                 let status = kc.status(&client_fp).unwrap_or(ClientStatus::Pending);
                 let label = kc
@@ -290,7 +663,7 @@ fn handle_client(
                             "filesync: unknown client {who} (fp: {}…) — pending admin approval",
                             &client_fp[..16]
                         );
-                        if let Some(ref bus) = bus {
+                        if let Some(ref bus) = shared.bus {
                             bus.publish(
                                 "filesync",
                                 "filesync.client_approval_needed",
@@ -321,6 +694,7 @@ fn handle_client(
                         &client_fp[..16]
                     );
                     let _ = conn.send(&Message::Rejected {
+                        code: RejectCode::Forbidden,
                         reason: "client rejected by administrator".into(),
                     });
                     return Err(io::Error::new(
@@ -341,19 +715,98 @@ fn handle_client(
     };
 
     conn.send(&Message::Hello {
-        node_id: engine.node_id().to_string(),
+        node_id: shared.node_id.clone(),
         protocol_version: PROTOCOL_VERSION,
         credential: None,
     })?;
-    debug!("filesync: sent Hello response to {client_id}");
+    debug!("filesync: sent Hello response to {node_id}");
+
+    // ---- Pre-bind phase: Hello/ShareListRequest/ShareBind only, 15 s ----
+    let bind_deadline = Instant::now() + bind_timeout;
+    let bound = loop {
+        let msg = match recv_until(&conn, bind_deadline) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                let reason = "timed out waiting for ShareBind";
+                let _ = conn.send(&Message::Rejected {
+                    code: RejectCode::Other,
+                    reason: reason.into(),
+                });
+                return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
+            }
+            Err(e) => return Err(e),
+        };
+        match msg {
+            Message::ShareListRequest => {
+                let bound_user = shared
+                    .known_clients
+                    .lock()
+                    .get(&client_fp)
+                    .and_then(|c| c.bound_user.clone());
+                let shares = visible_shares(&shared, bound_user.as_deref());
+                conn.send(&Message::ShareList { shares })?;
+            }
+            Message::ShareBind {
+                share_name,
+                share_id,
+            } => match resolve_bind(&shared, &client_fp, &share_name, share_id.as_deref()) {
+                Ok(bound) => {
+                    let regions = bound.access.read().regions().to_vec();
+                    conn.send(&Message::ShareBound {
+                        share_id: bound.share_id.clone(),
+                        regions,
+                    })?;
+                    debug!(
+                        "filesync: {node_id} bound to share {}",
+                        bound.share_id
+                    );
+                    break bound;
+                }
+                Err((code, reason)) => {
+                    warn!(
+                        "filesync: ShareBind rejected for {node_id}: {code} — {reason}"
+                    );
+                    let _ = conn.send(&Message::Rejected {
+                        code,
+                        reason: reason.clone(),
+                    });
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, reason));
+                }
+            },
+            other => {
+                let reason = format!(
+                    "expected ShareBind or ShareListRequest before binding, got {other:?}"
+                );
+                let _ = conn.send(&Message::Rejected {
+                    code: RejectCode::Other,
+                    reason: reason.clone(),
+                });
+                return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+            }
+        }
+    };
+
+    let BoundState {
+        share_id,
+        engine,
+        access,
+    } = bound;
+    let conn_id = format!("conn-{:x}", crate::timestamp_id());
+    let client_id = conn_id.clone();
+    debug!(
+        "filesync: conn {conn_id} bound to share {share_id} (node_id={node_id})"
+    );
 
     // ---- Deletion-ledger exchange (server speaks first, client replies) ----
+    let outbound_entries = filter_ledger_outbound(&access.read(), engine.ledger_entries());
     conn.send(&Message::LedgerExchange {
-        entries: engine.ledger_entries(),
+        entries: outbound_entries,
     })?;
     debug!("filesync: sent LedgerExchange to {client_id}");
     let peer_ledger_entries = match recv_with_heartbeat(&conn)? {
         Message::LedgerExchange { entries } => entries,
+        Message::ShareBind { .. } => return Err(reject_already_bound(&conn, "ShareBind")),
+        Message::ShareListRequest => return Err(reject_already_bound(&conn, "ShareListRequest")),
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -361,14 +814,40 @@ fn handle_client(
             ))
         }
     };
-    let merged = engine.merge_ledger(peer_ledger_entries);
+    let dropped_paths: Vec<PathBuf> = {
+        let view = access.read();
+        peer_ledger_entries
+            .iter()
+            .filter(|e| !view.can_write_path(&e.path))
+            .map(|e| e.path.clone())
+            .collect()
+    };
+    let (kept_entries, dropped_count) =
+        filter_ledger_inbound(&access.read(), peer_ledger_entries);
+    if dropped_count > 0 {
+        warn!(
+            "filesync: dropped {dropped_count} non-editor ledger entr(ies) from {client_id} on share {share_id}"
+        );
+        let _ = conn.send(&Message::PermissionDenied {
+            reason: "ledger entries require editor role".into(),
+            paths: dropped_paths,
+        });
+    }
+    let merged = engine.merge_ledger(kept_entries);
     debug!("filesync: merged {merged} tombstone(s) from {client_id}");
     // NOTE: LedgerAck intentionally not sent — no side reads it.
 
-    // ---- Action-journal drain: the client's offline/live actions are applied
-    // before manifests are compared, so a copy this client deleted or renamed
-    // is not sent back to it. Ends at the client's ManifestExchange.
-    let remote = recv_action_drain(&client_id, &engine, &conn, &peers, &bus)?;
+    // ---- Action-journal drain before manifests are compared ----
+    let remote_raw = recv_action_drain(
+        &client_id,
+        &engine,
+        &conn,
+        &shared,
+        &share_id,
+        &access,
+        &shared.bus,
+    )?;
+    let remote = filter_manifest_outbound(&access.read(), &remote_raw);
     let r_files = remote.files.values().filter(|m| !m.is_dir).count();
     let r_dirs = remote.files.values().filter(|m| m.is_dir).count();
     debug!(
@@ -394,10 +873,18 @@ fn handle_client(
         "filesync: server manifest — {} file(s) {} dir(s) {} B",
         l_files, l_dirs, l_bytes
     );
-    conn.send(&Message::ManifestExchange(local.clone()))?;
+    let local_visible = filter_manifest_outbound(&access.read(), &local);
+    conn.send(&Message::ManifestExchange(local_visible))?;
     debug!("filesync: sent ManifestExchange to {client_id}");
 
-    let bytes_from_client: u64 = manifest::compute_send_list(&remote, &local, false)
+    let editable_from_client: Vec<PathBuf> = {
+        let view = access.read();
+        manifest::compute_send_list(&remote, &local, false)
+            .into_iter()
+            .filter(|p| view.can_write_path(p))
+            .collect()
+    };
+    let bytes_from_client: u64 = editable_from_client
         .iter()
         .filter_map(|p| remote.files.get(p))
         .filter(|m| !m.is_dir)
@@ -428,15 +915,32 @@ fn handle_client(
         );
     }
 
-    let raw_to_client = manifest::compute_send_list(&local, &remote, true);
+    let raw_to_client: Vec<PathBuf> = {
+        let view = access.read();
+        manifest::compute_send_list(&local, &remote, true)
+            .into_iter()
+            .filter(|p| {
+                local
+                    .files
+                    .get(p)
+                    .map(|m| view.is_visible(p, m.is_dir))
+                    .unwrap_or(false)
+            })
+            .collect()
+    };
     let snap = engine.ledger_snapshot();
     let (to_client, recreated) =
         manifest::filter_resurrected(raw_to_client.clone(), &local, Some(&snap));
     // Tombstone wins over our stale copy: converge by deleting locally while
-    // preserving the original tombstone stamp (never re-stamp here).
+    // preserving the original tombstone stamp (never re-stamp here). Only an
+    // editor peer can trigger this local convergence.
     {
+        let view = access.read();
         let send_set: HashSet<&PathBuf> = to_client.iter().collect();
         for path in raw_to_client.iter().filter(|p| !send_set.contains(p)) {
+            if !view.can_write_path(path) {
+                continue;
+            }
             if let Some(tomb) = snap.get(path) {
                 debug!("filesync: tombstone wins for {path:?} — deleting local stale copy");
                 engine.apply_deletes(&[path.clone()], tomb.deleted_at_ms, &tomb.deleter_node)?;
@@ -445,14 +949,20 @@ fn handle_client(
     }
     // Refresh: veto step changed disk + manifest.
     let local = engine.get_manifest();
-    // Tell the peer about deletes it missed while offline.
-    for (path, deleted_at_ms, deleter) in compute_deletes_to_push(&local, &remote, &snap) {
-        debug!("filesync: pushing missed delete {path:?} to {client_id}");
-        conn.send(&Message::Delete {
-            paths: vec![path],
-            deleted_at_ms,
-            deleter,
-        })?;
+    // Tell the peer about deletes it missed while offline, translated per peer.
+    {
+        let view = access.read();
+        for (path, deleted_at_ms, deleter) in compute_deletes_to_push(&local, &remote, &snap) {
+            debug!("filesync: pushing missed delete {path:?} to {client_id}");
+            let msg = Message::Delete {
+                paths: vec![path],
+                deleted_at_ms,
+                deleter,
+            };
+            for out in filter_message_for_peer(&engine, &view, &msg) {
+                conn.send(&out)?;
+            }
+        }
     }
     let files_sent_to_client = to_client
         .iter()
@@ -489,181 +999,22 @@ fn handle_client(
     let sync_start = Instant::now();
     loop {
         match recv_with_heartbeat(&conn)? {
-            Message::Bundle(b) => {
-                let n_files = b.files.iter().filter(|f| !f.metadata.is_dir).count();
-                let b_bytes: u64 = b.files.iter().map(|f| f.metadata.size).sum();
-                debug!(
-                    "filesync: initial recv Bundle from {client_id}: bundle_id={} files={} size={} B",
-                    b.bundle_id, n_files, b_bytes
-                );
-                let n = engine.apply_bundle(&b)?.written;
-                for fd in &b.files {
-                    if !fd.metadata.is_dir {
-                        files_received += 1;
-                        bytes_received += fd.metadata.size;
-                    }
-                }
-                info!("filesync: initial sync +{n} file(s) from {client_id}");
-                common::publish_changed(&bus, &b, &client_id);
-                broadcast_to_others(&peers, &client_id, &Message::Bundle(b));
-            }
-            Message::LargeFileStart {
-                ref metadata,
-                total_chunks,
-                action_ms,
-            } => {
-                debug!(
-                    "filesync: initial recv LargeFileStart from {client_id}: path={:?} size={} B chunks={}",
-                    metadata.rel_path, metadata.size, total_chunks
-                );
-                engine.begin_large_file_with_action(metadata.clone(), total_chunks, action_ms)?;
-                broadcast_to_others(
-                    &peers,
-                    &client_id,
-                    &Message::LargeFileStart {
-                        metadata: metadata.clone(),
-                        total_chunks,
-                        action_ms,
-                    },
-                );
-            }
-            Message::LargeFileChunk {
-                ref path,
-                chunk_index,
-                ref data,
-            } => {
-                debug!(
-                    "filesync: initial recv LargeFileChunk from {client_id}: path={path:?} chunk={chunk_index} size={} B",
-                    data.len()
-                );
-                bytes_received += data.len() as u64;
-                let msg = Message::LargeFileChunk {
-                    path: path.clone(),
-                    chunk_index,
-                    data: data.clone(),
-                };
-                match engine.receive_large_file_chunk(path, chunk_index, data) {
-                    Ok(crate::sync_engine::ChunkResult::ReadyToCommit(hash)) => {
-                        broadcast_to_others(&peers, &client_id, &msg);
-                        match engine.commit_large_file(path, hash) {
-                            Ok(_) => info!("filesync: initial sync large file committed {path:?} from {client_id} (after retransmit)"),
-                            Err(e) => error!("filesync: initial sync commit after retransmit: {e}"),
-                        }
-                    }
-                    Ok(crate::sync_engine::ChunkResult::Pending) => {
-                        broadcast_to_others(&peers, &client_id, &msg);
-                    }
-                    Err(e) => {
-                        error!("filesync: initial sync large_file_chunk from {client_id}: {e}")
-                    }
+            msg @ (Message::Bundle(_)
+            | Message::LargeFileStart { .. }
+            | Message::LargeFileChunk { .. }
+            | Message::LargeFileEnd { .. }
+            | Message::Delete { .. }
+            | Message::Rename { .. }) => {
+                let view = access.read().clone();
+                let applied =
+                    apply_client_action(&engine, &conn, &shared, &share_id, &view, &client_id, msg);
+                if applied.ok {
+                    files_received += applied.files;
+                    bytes_received += applied.bytes;
                 }
             }
-            Message::LargeFileEnd {
-                ref path,
-                final_hash,
-            } => {
-                debug!("filesync: initial recv LargeFileEnd from {client_id}: path={path:?}");
-                match engine.finish_large_file(path, final_hash) {
-                    Ok(crate::sync_engine::FinishResult::Committed) => {
-                        files_received += 1;
-                        info!(
-                            "filesync: initial sync large file committed {path:?} from {client_id}"
-                        );
-                        if let Some(ref bus) = bus {
-                            bus.publish(
-                                "filesync",
-                                "filesync.file_changed",
-                                serde_json::json!({ "path": path, "node": client_id }),
-                            );
-                        }
-                        broadcast_to_others(
-                            &peers,
-                            &client_id,
-                            &Message::LargeFileEnd {
-                                path: path.clone(),
-                                final_hash,
-                            },
-                        );
-                    }
-                    Ok(crate::sync_engine::FinishResult::CommittedWithConflict(ci)) => {
-                        files_received += 1;
-                        warn!(
-                            "filesync: initial sync large file committed {path:?} from {client_id} \
-                             (conflict copy: {:?})",
-                            ci.conflict_copy_path
-                        );
-                        if let Some(ref bus) = bus {
-                            bus.publish(
-                                "filesync",
-                                "filesync.conflict_copy",
-                                serde_json::json!({
-                                    "original":      ci.original_path,
-                                    "conflict_copy": ci.conflict_copy_path,
-                                    "peer":          client_id,
-                                }),
-                            );
-                            bus.publish(
-                                "filesync",
-                                "filesync.file_changed",
-                                serde_json::json!({ "path": path, "node": client_id }),
-                            );
-                        }
-                        broadcast_to_others(
-                            &peers,
-                            &client_id,
-                            &Message::LargeFileEnd {
-                                path: path.clone(),
-                                final_hash,
-                            },
-                        );
-                    }
-                    Ok(crate::sync_engine::FinishResult::MissingChunks(indices)) => {
-                        warn!(
-                            "filesync: initial sync {path:?} missing {} chunk(s), requesting retransmit",
-                            indices.len()
-                        );
-                        if let Err(e) = conn.send(&Message::RequestChunks {
-                            path: path.clone(),
-                            chunk_indices: indices,
-                        }) {
-                            error!("filesync: initial sync send RequestChunks: {e}");
-                        }
-                    }
-                    Err(e) => error!("filesync: initial sync large_file_end from {client_id}: {e}"),
-                }
-            }
-            Message::Delete {
-                paths,
-                deleted_at_ms,
-                deleter,
-            } => {
-                debug!(
-                    "filesync: initial recv Delete from {client_id}: {} path(s)",
-                    paths.len()
-                );
-                match common::handle_recv_delete_with_meta(
-                    &engine,
-                    &paths,
-                    deleted_at_ms,
-                    &deleter,
-                    &client_id,
-                    &bus,
-                    "filesync",
-                ) {
-                    Ok(_) => broadcast_to_others(
-                        &peers,
-                        &client_id,
-                        &Message::Delete {
-                            paths,
-                            deleted_at_ms,
-                            deleter,
-                        },
-                    ),
-                    Err(e) => {
-                        error!("filesync: initial sync apply_deletes from {client_id}: {e}")
-                    }
-                }
-            }
+            Message::ShareBind { .. } => return Err(reject_already_bound(&conn, "ShareBind")),
+            Message::ShareListRequest => return Err(reject_already_bound(&conn, "ShareListRequest")),
             Message::SyncComplete => {
                 debug!(
                     "filesync: received SyncComplete from {client_id} — initial sync complete in {}ms",
@@ -687,21 +1038,44 @@ fn handle_client(
                     ),
                 ));
             }
-            _ => {
-                warn!("filesync: unexpected message during initial sync from {client_id}");
+            msg @ Message::RequestChunks { .. } => {
+                if let Message::RequestChunks {
+                    path,
+                    chunk_indices,
+                } = msg
+                {
+                    handle_request_chunks(
+                        &engine,
+                        &access.read(),
+                        &conn,
+                        &path,
+                        &chunk_indices,
+                        &client_id,
+                    );
+                }
+            }
+            other => {
+                warn!(
+                    "filesync: unexpected message during initial sync from {client_id}: {other:?}"
+                );
             }
         }
     }
 
-    let peer_count = peers.read().len() + 1;
-    if let Some(ref bus) = bus {
+    let peer_count = {
+        let peers = shared.peers.read();
+        peers.get(&share_id).map(|b| b.len()).unwrap_or(0) + 1
+    };
+    if let Some(ref bus) = shared.bus {
         bus.publish(
             "filesync",
             "filesync.sync_stats",
             serde_json::json!({
                 "node":                    engine.node_id(),
                 "peer":                    client_id,
+                "node_id":                 node_id,
                 "role":                    "server",
+                "share_id":                share_id,
                 "files_sent":              files_sent_to_client,
                 "bytes_sent":              bytes_sent_to_client,
                 "files_received":          files_received,
@@ -715,6 +1089,7 @@ fn handle_client(
             "filesync.client_joined",
             serde_json::json!({
                 "client_id":       client_id,
+                "share_id":        share_id,
                 "connected_peers": peer_count,
                 "files_exchanged": files_sent_to_client + files_received,
                 "bytes_exchanged": bytes_sent_to_client + bytes_received,
@@ -724,13 +1099,20 @@ fn handle_client(
     debug!("filesync: bus events published for {client_id} (peer_count={peer_count})");
 
     let (bcast_tx, bcast_rx) = bounded::<Option<Frame>>(CLIENT_BROADCAST_DEPTH);
-    peers.write().insert(
-        client_id.clone(),
-        Peer {
-            broadcast_tx: bcast_tx,
-            conn: conn.clone(),
-        },
-    );
+    shared
+        .peers
+        .write()
+        .entry(share_id.clone())
+        .or_default()
+        .insert(
+            conn_id.clone(),
+            Peer {
+                broadcast_tx: bcast_tx,
+                conn: conn.clone(),
+                fingerprint: client_fp.clone(),
+                access: Arc::clone(&access),
+            },
+        );
 
     debug!("filesync: spawning broadcast-fwd and recv threads for {client_id}");
     let conn_fwd = conn.clone();
@@ -739,44 +1121,56 @@ fn handle_client(
         .spawn(move || loop {
             match bcast_rx.recv_timeout(Duration::from_secs(HEARTBEAT_POLL_SECS)) {
                 Ok(Some(frame)) => {
-                    // Heartbeat-aware forward: slow-link backpressure polls
-                    // liveness instead of stalling into a false timeout.
                     if conn_fwd.send_frame_with_heartbeat(frame).is_err() {
                         break;
                     }
                 }
                 Ok(None) => break,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    // Idle window: send Ping if due; break so the peer is
-                    // cleaned up when the heartbeat times out.
+                Err(RecvTimeoutError::Timeout) => {
                     if conn_fwd.heartbeat_maintenance().is_err() {
                         break;
                     }
                 }
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         })?;
 
     let (done_tx, done_rx) = bounded::<()>(1);
     let eng_r = engine.clone();
     let conn_r = conn.clone();
-    let peers_r = peers.clone();
-    let bus_r = bus.clone();
+    let shared_r = shared.clone();
+    let share_id_r = share_id.clone();
+    let access_r = Arc::clone(&access);
     let cid = client_id.clone();
     let recv_handle = thread::Builder::new()
         .name(format!("srv-recv-{client_id}"))
         .spawn(move || {
-            client_recv_loop(cid, eng_r, conn_r, peers_r, bus_r, sent_bundles);
+            client_recv_loop(
+                cid, eng_r, conn_r, shared_r, share_id_r, access_r,
+            );
             let _ = done_tx.send(());
         })?;
 
     let _ = done_rx.recv();
     debug!("filesync: {client_id} recv thread done, removing from peer map");
 
-    peers.write().remove(&client_id);
+    {
+        let mut peers = shared.peers.write();
+        if let Some(bucket) = peers.get_mut(&share_id) {
+            bucket.remove(&conn_id);
+            if bucket.is_empty() {
+                peers.remove(&share_id);
+            }
+        }
+    }
     debug!(
-        "filesync: {client_id} removed from peer map ({} peers remaining)",
-        peers.read().len()
+        "filesync: {client_id} removed from peer map ({} peer(s) remaining)",
+        shared
+            .peers
+            .read()
+            .get(&share_id)
+            .map(|b| b.len())
+            .unwrap_or(0)
     );
 
     conn.shutdown();
@@ -789,21 +1183,24 @@ fn handle_client(
 /// Receives the client's action-journal drain. It ends at the client's
 /// ManifestExchange (sent after the drain). Each `ActionBatchEnd` is
 /// acknowledged only up to the contiguous-applied prefix of its chunk: a
-/// message whose apply failed (or a large file still missing chunks) stops
-/// the prefix, and the ack carries the last-ok seq so the client redelivers
-/// from there. The ledger is persisted before every ack.
+/// message whose apply failed stops the prefix; denials are acknowledged
+/// (the batch drains; `PermissionDenied` reports the denied paths).
 fn recv_action_drain(
     client_id: &str,
     engine: &Arc<SyncEngine>,
     conn: &Arc<Connection>,
-    peers: &Arc<RwLock<HashMap<String, Peer>>>,
-    bus: &Option<Arc<MessageBus>>,
+    shared: &Shared,
+    share_id: &str,
+    access: &Arc<RwLock<AccessView>>,
+    _bus: &Option<Arc<MessageBus>>,
 ) -> io::Result<Manifest> {
     let mut last_acked: u64 = 0;
     let mut chunk_failed = false;
     loop {
         match recv_with_heartbeat(conn)? {
             Message::ManifestExchange(m) => return Ok(m),
+            Message::ShareBind { .. } => return Err(reject_already_bound(conn, "ShareBind")),
+            Message::ShareListRequest => return Err(reject_already_bound(conn, "ShareListRequest")),
             Message::ActionBatchEnd { upto_seq } => {
                 engine.flush_ledger();
                 let ack_upto = if chunk_failed {
@@ -846,10 +1243,17 @@ fn recv_action_drain(
             | Message::LargeFileEnd { .. }
             | Message::Delete { .. }
             | Message::Rename { .. }) => {
-                if !apply_client_action(engine, conn, peers, bus, client_id, msg) {
+                let view = access.read().clone();
+                let applied = apply_client_action(
+                    engine, conn, shared, share_id, &view, client_id, msg,
+                );
+                if !applied.ok {
                     chunk_failed = true;
                 }
             }
+            Message::PermissionDenied { .. }
+            | Message::AccessChanged { .. }
+            | Message::AccessRevoked { .. } => {}
             other => {
                 warn!("filesync: unexpected message during action drain from {client_id}: {other:?}");
             }
@@ -860,23 +1264,37 @@ fn recv_action_drain(
 /// Applies one client-originated action (live or journal drain) and relays
 /// it to the other peers, keeping the action stamp so they judge it the same.
 ///
-/// Returns `true` when the action was applied (relayed), `false` when it
-/// failed or is incomplete (`LargeFileEnd` with missing chunks: the
-/// retransmit is requested but the chunk must NOT be acknowledged past this
-/// message). Callers use this to track the contiguous-applied prefix each
-/// `ActionBatchAck` may cover. Peer-supplied stamps are clamped (see
-/// [`common::clamp_future_stamp`]) before applying *and* relaying so a
-/// fabricated far-future stamp never reaches other peers.
+/// Returns `ok = true` for applied/denied actions (denials send
+/// `PermissionDenied` and allow the journal batch ack to advance), `false`
+/// only for genuine apply failures / missing large-file chunks (the ack must
+/// not advance past them).
+#[allow(clippy::too_many_arguments)]
 fn apply_client_action(
     engine: &Arc<SyncEngine>,
     conn: &Arc<Connection>,
-    peers: &Arc<RwLock<HashMap<String, Peer>>>,
-    bus: &Option<Arc<MessageBus>>,
+    shared: &Shared,
+    share_id: &str,
+    view: &AccessView,
     client_id: &str,
     msg: Message,
-) -> bool {
+) -> Applied {
+    let bus = &shared.bus;
+    let deny = |reason: &str, paths: Vec<PathBuf>| {
+        let _ = conn.send(&Message::PermissionDenied {
+            reason: reason.to_string(),
+            paths,
+        });
+    };
     match msg {
-        Message::Bundle(mut b) => {
+        Message::Bundle(b) => {
+            let (filtered, denied) = filter_bundle_inbound(view, engine, &b);
+            if !denied.is_empty() {
+                deny("bundle entries require editor role", denied);
+            }
+            if filtered.files.is_empty() {
+                return Applied::ok();
+            }
+            let mut b = filtered;
             let n_files = b.files.iter().filter(|f| !f.metadata.is_dir).count();
             let b_bytes: u64 = b.files.iter().map(|f| f.metadata.size).sum();
             debug!(
@@ -886,12 +1304,22 @@ fn apply_client_action(
             common::clamp_bundle(&mut b, client_id, "filesync");
             match common::handle_recv_bundle(engine, &b, client_id, bus, "filesync") {
                 Ok(_) => {
-                    broadcast_to_others(peers, client_id, &Message::Bundle(b));
-                    true
+                    broadcast_to_others(
+                        engine,
+                        &shared.peers,
+                        share_id,
+                        client_id,
+                        &Message::Bundle(b),
+                    );
+                    Applied {
+                        ok: true,
+                        files: n_files,
+                        bytes: b_bytes,
+                    }
                 }
                 Err(e) => {
                     error!("filesync: apply_bundle from {client_id}: {e}");
-                    false
+                    Applied::failed()
                 }
             }
         }
@@ -904,6 +1332,14 @@ fn apply_client_action(
                 "filesync: recv LargeFileStart from {client_id}: path={:?} size={} B chunks={}",
                 metadata.rel_path, metadata.size, total_chunks
             );
+            if !view.can_edit(&metadata.rel_path, metadata.is_dir) {
+                deny(
+                    "large-file upload requires editor role",
+                    vec![metadata.rel_path.clone()],
+                );
+                engine.abort_large_file(&metadata.rel_path);
+                return Applied::ok();
+            }
             let action_ms =
                 common::clamp_future_stamp_opt(action_ms, client_id, "large-file-start", "filesync");
             match common::handle_recv_large_file_start(
@@ -916,7 +1352,9 @@ fn apply_client_action(
             ) {
                 Ok(()) => {
                     broadcast_to_others(
-                        peers,
+                        engine,
+                        &shared.peers,
+                        share_id,
                         client_id,
                         &Message::LargeFileStart {
                             metadata,
@@ -924,11 +1362,12 @@ fn apply_client_action(
                             action_ms,
                         },
                     );
-                    true
+                    Applied::ok()
                 }
                 Err(e) => {
                     error!("filesync: large_file_start from {client_id}: {e}");
-                    false
+                    engine.abort_large_file(&metadata.rel_path);
+                    Applied::failed()
                 }
             }
         }
@@ -941,6 +1380,14 @@ fn apply_client_action(
                 "filesync: recv LargeFileChunk from {client_id}: path={path:?} chunk={chunk_index} size={} B",
                 data.len()
             );
+            if !view.can_edit(&path, false) {
+                deny(
+                    "large-file upload requires editor role",
+                    vec![path.clone()],
+                );
+                engine.abort_large_file(&path);
+                return Applied::ok();
+            }
             match common::handle_recv_large_file_chunk(
                 engine,
                 &path,
@@ -951,7 +1398,9 @@ fn apply_client_action(
             ) {
                 Ok(_) => {
                     broadcast_to_others(
-                        peers,
+                        engine,
+                        &shared.peers,
+                        share_id,
                         client_id,
                         &Message::LargeFileChunk {
                             path,
@@ -959,37 +1408,51 @@ fn apply_client_action(
                             data,
                         },
                     );
-                    true
+                    Applied::ok()
                 }
                 Err(e) => {
                     error!("filesync: large_file_chunk from {client_id}: {e}");
-                    false
+                    engine.abort_large_file(&path);
+                    Applied::failed()
                 }
             }
         }
         Message::LargeFileEnd { path, final_hash } => {
             debug!("filesync: recv LargeFileEnd from {client_id}: path={path:?}");
+            if !view.can_edit(&path, false) {
+                deny(
+                    "large-file upload requires editor role",
+                    vec![path.clone()],
+                );
+                engine.abort_large_file(&path);
+                return Applied::ok();
+            }
             match common::handle_recv_large_file_end(
                 engine, &path, final_hash, client_id, bus, "filesync",
             ) {
                 Ok(LargeFileEndOutcome::Committed)
                 | Ok(LargeFileEndOutcome::CommittedWithConflict(_)) => {
                     broadcast_to_others(
-                        peers,
+                        engine,
+                        &shared.peers,
+                        share_id,
                         client_id,
                         &Message::LargeFileEnd { path, final_hash },
                     );
-                    true
+                    Applied {
+                        ok: true,
+                        files: 1,
+                        bytes: 0,
+                    }
                 }
                 Ok(LargeFileEndOutcome::MissingChunks(indices)) => {
-                    // Incomplete file: request the missing chunks and report
-                    // failure so the ack does NOT advance past it.
                     common::request_retransmit(conn, &path, indices, "filesync");
-                    false
+                    Applied::failed()
                 }
                 Err(e) => {
                     error!("filesync: large_file_end from {client_id}: {e}");
-                    false
+                    engine.abort_large_file(&path);
+                    Applied::failed()
                 }
             }
         }
@@ -1002,11 +1465,18 @@ fn apply_client_action(
                 "filesync: recv Delete from {client_id}: {} path(s)",
                 paths.len()
             );
+            let (allowed, denied) = filter_delete_inbound(view, engine, &paths);
+            if !denied.is_empty() {
+                deny("delete requires editor role", denied);
+            }
+            if allowed.is_empty() {
+                return Applied::ok();
+            }
             let deleted_at_ms =
                 common::clamp_future_stamp(deleted_at_ms, client_id, "delete", "filesync");
             match common::handle_recv_delete_with_meta(
                 engine,
-                &paths,
+                &allowed,
                 deleted_at_ms,
                 &deleter,
                 client_id,
@@ -1015,19 +1485,21 @@ fn apply_client_action(
             ) {
                 Ok(_) => {
                     broadcast_to_others(
-                        peers,
+                        engine,
+                        &shared.peers,
+                        share_id,
                         client_id,
                         &Message::Delete {
-                            paths,
+                            paths: allowed,
                             deleted_at_ms,
                             deleter,
                         },
                     );
-                    true
+                    Applied::ok()
                 }
                 Err(e) => {
                     error!("filesync: apply_deletes from {client_id}: {e}");
-                    false
+                    Applied::failed()
                 }
             }
         }
@@ -1037,6 +1509,13 @@ fn apply_client_action(
             action_ms,
         } => {
             debug!("filesync: recv Rename from {client_id}: {from:?} → {to:?}");
+            if !rename_inbound_allowed(view, engine, &from, &to) {
+                deny(
+                    "rename requires editor role on both ends",
+                    vec![from, to],
+                );
+                return Applied::ok();
+            }
             let action_ms =
                 common::clamp_future_stamp(action_ms, client_id, "rename", "filesync");
             match common::handle_recv_rename(
@@ -1044,7 +1523,9 @@ fn apply_client_action(
             ) {
                 Ok(()) => {
                     broadcast_to_others(
-                        peers,
+                        engine,
+                        &shared.peers,
+                        share_id,
                         client_id,
                         &Message::Rename {
                             from,
@@ -1052,15 +1533,15 @@ fn apply_client_action(
                             action_ms,
                         },
                     );
-                    true
+                    Applied::ok()
                 }
                 Err(e) => {
                     error!("filesync: apply_rename from {client_id}: {e}");
-                    false
+                    Applied::failed()
                 }
             }
         }
-        _ => true,
+        _ => Applied::ok(),
     }
 }
 
@@ -1068,14 +1549,11 @@ fn client_recv_loop(
     client_id: String,
     engine: Arc<SyncEngine>,
     conn: Arc<Connection>,
-    peers: Arc<RwLock<HashMap<String, Peer>>>,
-    bus: Option<Arc<MessageBus>>,
-    sent_bundles: Arc<RwLock<HashMap<u64, BundleTracking>>>, // Add this parameter
+    shared: Shared,
+    share_id: String,
+    access: Arc<RwLock<AccessView>>,
 ) {
     debug!("filesync: recv loop started for {client_id}");
-    // Contiguous-applied prefix for the live journal chunks (same contract
-    // as the drain handler above): a failed message pins the next ack to
-    // `last_acked` so the client redelivers from there.
     let mut last_acked: u64 = 0;
     let mut chunk_failed = false;
     loop {
@@ -1086,9 +1564,23 @@ fn client_recv_loop(
             | Message::LargeFileEnd { .. }
             | Message::Delete { .. }
             | Message::Rename { .. })) => {
-                if !apply_client_action(&engine, &conn, &peers, &bus, &client_id, msg) {
+                let view = access.read().clone();
+                let applied = apply_client_action(
+                    &engine, &conn, &shared, &share_id, &view, &client_id, msg,
+                );
+                if !applied.ok {
                     chunk_failed = true;
                 }
+            }
+            Ok(Message::ShareBind { .. }) => {
+                let _ = reject_already_bound(&conn, "ShareBind");
+                conn.shutdown();
+                return;
+            }
+            Ok(Message::ShareListRequest) => {
+                let _ = reject_already_bound(&conn, "ShareListRequest");
+                conn.shutdown();
+                return;
             }
             Ok(Message::ActionBatchEnd { upto_seq }) => {
                 engine.flush_ledger();
@@ -1120,9 +1612,7 @@ fn client_recv_loop(
                     "filesync: recv ChangeAcknowledgment from {client_id}: bundle_id={} sequences={:?}",
                     bundle_id, sequence_numbers
                 );
-
-                // Record the acknowledgment
-                let mut sent_bundles_lock = sent_bundles.write();
+                let mut sent_bundles_lock = shared.sent_bundles.write();
                 if let Some(bundle_tracking) = sent_bundles_lock.get_mut(&bundle_id) {
                     bundle_tracking.record_acknowledgment(&client_id);
                     debug!(
@@ -1146,8 +1636,18 @@ fn client_recv_loop(
                     "filesync: recv RequestChunks from {client_id}: path={path:?} {} chunk(s)",
                     chunk_indices.len()
                 );
-                handle_request_chunks(&engine, &conn, path, chunk_indices, &client_id);
+                handle_request_chunks(
+                    &engine,
+                    &access.read(),
+                    &conn,
+                    path,
+                    chunk_indices,
+                    &client_id,
+                );
             }
+            Ok(Message::PermissionDenied { .. })
+            | Ok(Message::AccessChanged { .. })
+            | Ok(Message::AccessRevoked { .. }) => {}
             Err(e) => {
                 let kind = e.kind();
                 if kind == io::ErrorKind::ConnectionAborted
@@ -1171,8 +1671,8 @@ fn client_recv_loop(
                 );
                 return;
             }
-            _ => {
-                warn!("filesync: unexpected message from {client_id} in live sync phase");
+            Ok(other) => {
+                warn!("filesync: unexpected message from {client_id} in live sync phase: {other:?}");
             }
         }
     }
@@ -1180,12 +1680,10 @@ fn client_recv_loop(
 
 /// Validate a `RequestChunks` path before touching the filesystem: safe
 /// relative path, listed as a non-directory manifest entry, and a regular
-/// non-symlink file opened through a `SafeRoot`. Returns the open handle so
-/// the caller does not repeat a path-based open (no TOCTOU swap).
-fn chunk_request_open(
-    engine: &SyncEngine,
-    path: &PathBuf,
-) -> Option<std::fs::File> {
+/// non-symlink file opened through a `SafeRoot`. Callers additionally check
+/// ACL visibility (`role_at >= Viewer`). Returns the open handle so the
+/// caller does not repeat a path-based open (no TOCTOU swap).
+fn chunk_request_open(engine: &SyncEngine, path: &PathBuf) -> Option<std::fs::File> {
     use bytehive_core::safefs::{reject_bh_component, EntryKind, RelPath, SafeRoot};
     if !crate::sync_engine::safe_relative(path) {
         return None;
@@ -1216,6 +1714,7 @@ fn chunk_request_allowed(engine: &SyncEngine, path: &PathBuf) -> bool {
 
 fn handle_request_chunks(
     engine: &SyncEngine,
+    view: &AccessView,
     conn: &Connection,
     path: &PathBuf,
     chunk_indices: &[u32],
@@ -1226,8 +1725,10 @@ fn handle_request_chunks(
         "filesync: retransmit {path:?} — {} chunk(s) requested",
         chunk_indices.len()
     );
-    // Only serve regular files that are safe relative paths and present in
-    // the manifest. Never follow symlinks; open once via SafeRoot.
+    if !can_serve_chunks(view, path) {
+        warn!("filesync: rejecting chunk request for non-visible path {path:?}");
+        return;
+    }
     let mut file = match chunk_request_open(engine, path) {
         Some(f) => f,
         None => {
@@ -1273,14 +1774,15 @@ fn handle_request_chunks(
 
 fn local_change_broadcaster(
     engine: Arc<SyncEngine>,
-    peers: Arc<RwLock<HashMap<String, Peer>>>,
+    peers: Arc<RwLock<HashMap<ShareId, HashMap<String, Peer>>>>,
+    share_id: ShareId,
     fs_rx: Receiver<FsEvent>,
     bus: Option<Arc<MessageBus>>,
     stopped: Arc<AtomicBool>,
-    sent_bundles: Arc<RwLock<HashMap<u64, BundleTracking>>>, // Add this parameter
+    sent_bundles: Arc<RwLock<HashMap<u64, BundleTracking>>>,
 ) {
     let mut pending = PendingChanges::new();
-    debug!("filesync server: local change broadcaster started");
+    debug!("filesync server: local change broadcaster started for share {share_id}");
 
     loop {
         if stopped.load(Ordering::SeqCst) {
@@ -1296,18 +1798,25 @@ fn local_change_broadcaster(
         }
 
         if pending.should_flush() {
-            // debug!("filesync server: flushing local changes");
-            flush_local_changes(&engine, &peers, &bus, &mut pending, &sent_bundles);
+            flush_local_changes(
+                &engine,
+                &peers,
+                &share_id,
+                &bus,
+                &mut pending,
+                &sent_bundles,
+            );
         }
     }
 }
 
 fn flush_local_changes(
     engine: &Arc<SyncEngine>,
-    peers: &Arc<RwLock<HashMap<String, Peer>>>,
+    peers: &Arc<RwLock<HashMap<ShareId, HashMap<String, Peer>>>>,
+    share_id: &str,
     bus: &Option<Arc<MessageBus>>,
     pending: &mut PendingChanges,
-    sent_bundles: &Arc<RwLock<HashMap<u64, BundleTracking>>>, // Add this parameter
+    sent_bundles: &Arc<RwLock<HashMap<u64, BundleTracking>>>,
 ) {
     // Local live actions become live-action records before anything is relayed,
     // so relays carry a stamp newer than any tombstone the peers may hold.
@@ -1331,11 +1840,14 @@ fn flush_local_changes(
                     "from": from,
                     "to":   to,
                     "node": engine.node_id(),
+                    "share_id": share_id,
                 }),
             );
         }
         broadcast_to_others(
+            engine,
             peers,
+            share_id,
             "",
             &Message::Rename {
                 from,
@@ -1351,7 +1863,7 @@ fn flush_local_changes(
             "filesync server: broadcasting {} ready path(s)",
             ready_paths.len()
         );
-        broadcast_paths(engine, peers, bus, ready_paths, sent_bundles);
+        broadcast_paths(engine, peers, share_id, bus, ready_paths, sent_bundles);
     }
 
     let stable_paths = pending.take_stable_changes(engine);
@@ -1360,7 +1872,7 @@ fn flush_local_changes(
             "filesync server: broadcasting {} stable-change path(s)",
             stable_paths.len()
         );
-        broadcast_paths(engine, peers, bus, stable_paths, sent_bundles);
+        broadcast_paths(engine, peers, share_id, bus, stable_paths, sent_bundles);
     }
 
     if !pending.deletes.is_empty() {
@@ -1368,13 +1880,12 @@ fn flush_local_changes(
             "filesync server: broadcasting {} delete(s)",
             pending.deletes.len()
         );
-        // Single batch stamp shared between ledger + wire (no re-stamp).
         let (paths, _, deleted_at_ms) = pending.take_deletes_with_engine(engine);
         if let Some(ref bus) = bus {
             bus.publish(
                 "filesync",
                 "filesync.file_deleted",
-                serde_json::json!({ "paths": paths, "node": engine.node_id() }),
+                serde_json::json!({ "paths": paths, "node": engine.node_id(), "share_id": share_id }),
             );
             bus.publish(
                 "filesync",
@@ -1382,12 +1893,15 @@ fn flush_local_changes(
                 serde_json::json!({
                     "node":          engine.node_id(),
                     "peer":          "broadcast",
+                    "share_id":      share_id,
                     "files_deleted": paths.len(),
                 }),
             );
         }
         broadcast_to_others(
+            engine,
             peers,
+            share_id,
             "",
             &Message::Delete {
                 paths,
@@ -1402,10 +1916,11 @@ fn flush_local_changes(
 
 fn broadcast_paths(
     engine: &Arc<SyncEngine>,
-    peers: &Arc<RwLock<HashMap<String, Peer>>>,
+    peers: &Arc<RwLock<HashMap<ShareId, HashMap<String, Peer>>>>,
+    share_id: &str,
     bus: &Option<Arc<MessageBus>>,
     paths: Vec<PathBuf>,
-    sent_bundles: &Arc<RwLock<HashMap<u64, BundleTracking>>>, // Add this parameter
+    sent_bundles: &Arc<RwLock<HashMap<u64, BundleTracking>>>,
 ) {
     const BROADCAST_PIPELINE_DEPTH: usize = 128;
     if paths.is_empty() {
@@ -1414,7 +1929,11 @@ fn broadcast_paths(
     debug!(
         "filesync server: broadcast_paths — {} path(s) to {} peer(s)",
         paths.len(),
-        peers.read().len()
+        peers
+            .read()
+            .get(share_id)
+            .map(|b| b.len())
+            .unwrap_or(0)
     );
 
     let (msg_tx, msg_rx) = bounded::<Message>(BROADCAST_PIPELINE_DEPTH);
@@ -1455,7 +1974,8 @@ fn broadcast_paths(
                             "filesync.file_changed",
                             serde_json::json!({
                                 "path": fd.metadata.rel_path,
-                                "node": engine.node_id()
+                                "node": engine.node_id(),
+                                "share_id": share_id,
                             }),
                         );
                     }
@@ -1486,14 +2006,15 @@ fn broadcast_paths(
                         "filesync.file_changed",
                         serde_json::json!({
                             "path": metadata.rel_path,
-                            "node": engine.node_id()
+                            "node": engine.node_id(),
+                            "share_id": share_id,
                         }),
                     );
                 }
             }
             _ => {}
         }
-        broadcast_to_others(peers, "", &msg);
+        broadcast_to_others(engine, peers, share_id, "", &msg);
     }
 
     if total_files > 0 {
@@ -1508,6 +2029,7 @@ fn broadcast_paths(
                 serde_json::json!({
                     "node":          engine.node_id(),
                     "peer":          "broadcast",
+                    "share_id":      share_id,
                     "files_changed": total_files,
                     "bytes_sent":    total_bytes,
                 }),
@@ -1524,7 +2046,6 @@ fn compute_deletes_to_push(
     remote: &Manifest,
     ledger: &DeletionLedger,
 ) -> Vec<(PathBuf, u64, String)> {
-    // At most one entry per tombstone.
     let mut out: Vec<(PathBuf, u64, String)> = Vec::with_capacity(ledger.len());
     for (path, tomb) in ledger.iter() {
         if local.files.contains_key(path) {
@@ -1540,30 +2061,56 @@ fn compute_deletes_to_push(
     out
 }
 
-fn broadcast_to_others(peers: &Arc<RwLock<HashMap<String, Peer>>>, sender_id: &str, msg: &Message) {    let peers = peers.read();
-    if peers.is_empty() {
+/// Broadcast one message to all *other* peers of `share_id`, filtering and
+/// translating it per peer visibility (outbound ACL enforcement) before
+/// serialising. `sender_id` is the originating random conn id ("" for local
+/// server changes); peers are keyed by conn id, never by client node_id.
+fn broadcast_to_others(
+    engine: &Arc<SyncEngine>,
+    peers: &Arc<RwLock<HashMap<ShareId, HashMap<String, Peer>>>>,
+    share_id: &str,
+    sender_id: &str,
+    msg: &Message,
+) {
+    let targets: Vec<(String, Sender<Option<Frame>>, AccessView)> = {
+        let peers_guard = peers.read();
+        let Some(bucket) = peers_guard.get(share_id) else {
+            return;
+        };
+        bucket
+            .iter()
+            .filter(|(id, _)| id.as_str() != sender_id)
+            .map(|(id, p)| {
+                (
+                    id.clone(),
+                    p.broadcast_tx.clone(),
+                    p.access.read().clone(),
+                )
+            })
+            .collect()
+    };
+    if targets.is_empty() {
         return;
     }
 
-    let frame = match crate::protocol::serialise_message(msg) {
-        Ok(f) => Arc::new(f),
-        Err(e) => {
-            error!("filesync: broadcast serialise error: {e}");
-            return;
-        }
-    };
-
-    for (id, peer) in peers.iter() {
-        if id == sender_id {
-            continue;
-        }
-        match peer.broadcast_tx.try_send(Some(frame.clone())) {
-            Ok(_) => {}
-            Err(TrySendError::Full(_)) => {
-                warn!("filesync: broadcast to {id} dropped (queue full)");
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                log::debug!("filesync: broadcast to {id} skipped (peer disconnecting)");
+    for (id, tx, view) in targets {
+        let outs = filter_message_for_peer(engine, &view, msg);
+        for out in outs {
+            let frame = match crate::protocol::serialise_message(&out) {
+                Ok(f) => Arc::new(f),
+                Err(e) => {
+                    error!("filesync: broadcast serialise error: {e}");
+                    continue;
+                }
+            };
+            match tx.try_send(Some(frame)) {
+                Ok(_) => {}
+                Err(TrySendError::Full(_)) => {
+                    warn!("filesync: broadcast to {id} dropped (queue full)");
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    log::debug!("filesync: broadcast to {id} skipped (peer disconnecting)");
+                }
             }
         }
     }
@@ -1618,4 +2165,5 @@ mod chunk_guard_tests {
         }
         let _ = std::fs::remove_dir_all(&base);
     }
+
 }

@@ -1,10 +1,14 @@
+use crate::acl::AccessView;
 use crate::client::Client;
 use crate::exclusions::{ExclusionConfig, Exclusions};
 use crate::known_hosts::{ClientStatus, KnownClients};
-use crate::server::Server;
+use crate::server::{Server, ShareRegistry};
 use crate::sync_engine::{SyncEngine, SyncEngineConfig};
 use crate::{cert_fingerprint, timestamp_id};
 
+use bytehive_core::safefs::RelPath;
+use bytehive_core::shares::{Role, ShareStore};
+use bytehive_core::users::{AuthContext, UserStore};
 use bytehive_core::{
     App, AppContext, AppManifest, BusMessage, CoreError, HttpRequest, HttpResponse, MessageBus,
 };
@@ -15,6 +19,7 @@ use rustls::crypto::ring::cipher_suite::{
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -24,13 +29,12 @@ const METRICS_INTERVAL_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct FileSyncConfig {
-    pub root: PathBuf,
+    /// Legacy client-only local root (server mode uses `ShareStore` shares).
+    #[serde(default)]
+    pub root: Option<PathBuf>,
     pub mode: String,
     pub bind_addr: Option<String>,
     pub server_addr: Option<String>,
-
-    #[serde(default)]
-    pub auth_token: Option<String>,
 
     #[serde(default)]
     pub exclude_patterns: Vec<String>,
@@ -60,14 +64,23 @@ enum ShutdownHandle {
 }
 
 struct State {
-    engine: Arc<SyncEngine>,
     cfg: FileSyncConfig,
     shutdown: ShutdownHandle,
     /// Only `Some` in server mode.
     known_clients: Option<Arc<Mutex<KnownClients>>>,
     bus: Arc<MessageBus>,
+    shares: Arc<ShareStore>,
+    registry: Arc<RwLock<ShareRegistry>>,
+    #[allow(dead_code)]
+    user_store: Arc<UserStore>,
+    node_id: String,
+    exclusions: Arc<Exclusions>,
     #[allow(dead_code)]
     filesync_dir: PathBuf,
+    /// Legacy single-root client engine (client mode only in 4a).
+    #[allow(dead_code)]
+    client_engine: Option<Arc<SyncEngine>>,
+    server: Option<Arc<Server>>,
 }
 
 pub struct FileSyncApp {
@@ -82,6 +95,50 @@ impl FileSyncApp {
     }
 }
 
+fn build_share_engine(
+    share: &bytehive_core::config::ShareDef,
+    node_id: &str,
+    exclusions: Arc<Exclusions>,
+    cfg: &FileSyncConfig,
+) -> Arc<SyncEngine> {
+    let engine = Arc::new(SyncEngine::new_configured(
+        PathBuf::from(&share.path),
+        node_id.to_string(),
+        exclusions,
+        SyncEngineConfig {
+            trash_expiry_days: cfg.trash_expiry_days,
+            full_scan_interval_secs: cfg.full_scan_interval_secs,
+        },
+    ));
+    engine.set_expected_share_id(share.id.clone());
+    engine
+}
+
+fn spawn_share_scan(engine: Arc<SyncEngine>, label: String) {
+    let _ = thread::Builder::new()
+        .name(format!("filesync-scan-{label}"))
+        .spawn(move || match engine.scan() {
+            Ok(m) => {
+                let (fc, dc, tb) = crate::client::count_manifest(&m);
+                log::info!(
+                    "filesync[{label}]: initial scan complete — {fc} file(s), {dc} dir(s), {tb} byte(s)"
+                );
+            }
+            Err(e) => {
+                log::warn!("filesync[{label}]: initial scan failed (offline?): {e}");
+            }
+        });
+}
+
+fn spawn_trash_gc(engine: Arc<SyncEngine>, label: String) {
+    let _ = thread::Builder::new()
+        .name(format!("filesync-trash-gc-{label}"))
+        .spawn(move || loop {
+            thread::sleep(Duration::from_secs(3600));
+            engine.purge_expired_trash();
+        });
+}
+
 impl App for FileSyncApp {
     fn manifest(&self) -> AppManifest {
         AppManifest {
@@ -93,7 +150,13 @@ impl App for FileSyncApp {
             nav_label: "Filesync",
             nav_icon: "\u{1F5C2}",
             show_in_nav: false,
-            subscriptions: &["core.user_deleted"],
+            subscriptions: &[
+                "core.user_deleted",
+                "share.created",
+                "share.deleted",
+                "grant_added",
+                "grant_revoked",
+            ],
             publishes: &[
                 "filesync.file_changed",
                 "filesync.file_deleted",
@@ -123,65 +186,21 @@ impl App for FileSyncApp {
             ))
         })?;
 
-        let node_id = if cfg.mode == "server" {
-            format!("srv-{:x}", timestamp_id())
-        } else {
-            format!("cli-{:x}", timestamp_id())
-        };
-
         let exclusions = cfg.exclusions();
         log::info!(
             "filesync: {} exclusion rule(s) active",
             exclusions.rule_count()
         );
 
-        let engine = Arc::new(SyncEngine::new_configured(
-            cfg.root.clone(),
-            node_id,
-            exclusions,
-            SyncEngineConfig {
-                trash_expiry_days: cfg.trash_expiry_days,
-                full_scan_interval_secs: cfg.full_scan_interval_secs,
-            },
-        ));
-
-        {
-            let eng = Arc::clone(&engine);
-            thread::Builder::new()
-                .name("filesync-initial-scan".into())
-                .spawn(move || match eng.scan() {
-                    Ok(m) => {
-                        let (fc, dc, tb) = crate::client::count_manifest(&m);
-                        log::info!(
-                            "filesync: initial scan complete — {fc} file(s), {dc} dir(s), {tb} byte(s)"
-                        );
-                    }
-                    Err(e) => {
-                        log::warn!("filesync: initial scan failed (metrics will show 0 until next scan): {e}");
-                    }
-                })
-                .map_err(CoreError::Io)?;
-        }
-
-        if cfg.trash_expiry_days.map(|d| d > 0).unwrap_or(false) {
-            let eng = Arc::clone(&engine);
-            thread::Builder::new()
-                .name("filesync-trash-gc".into())
-                .spawn(move || loop {
-                    thread::sleep(Duration::from_secs(3600));
-                    eng.purge_expired_trash();
-                })
-                .map_err(CoreError::Io)?;
-        }
-
         match cfg.mode.as_str() {
             "server" => {
                 let bind = cfg.bind_addr.clone().ok_or_else(|| {
                     CoreError::Config("filesync: bind_addr required for server mode".into())
                 })?;
-
+                let node_id = format!("srv-{:x}", timestamp_id());
+                let shares = Arc::clone(&ctx.shares);
+                let user_store = Arc::clone(&ctx.auth_service);
                 let bus = Arc::clone(&ctx.bus);
-                let eng = Arc::clone(&engine);
 
                 let known_clients = Arc::new(Mutex::new(KnownClients::load_from_config(
                     ctx.config_path.clone(),
@@ -190,13 +209,36 @@ impl App for FileSyncApp {
                 let tls_server_config = build_server_tls_config(&filesync_dir)
                     .map_err(|e| CoreError::Config(format!("filesync: TLS setup failed: {e}")))?;
 
+                // Build one engine per configured share, enforcing the share
+                // marker id (`Offline` on missing/binding/mismatch).
+                let mut registry_map: ShareRegistry = HashMap::new();
+                let share_defs = shares.shares();
+                for share in &share_defs {
+                    let engine = build_share_engine(share, &node_id, exclusions.clone(), &cfg);
+                    registry_map.insert(share.id.clone(), engine);
+                }
+                let registry = Arc::new(RwLock::new(registry_map));
+
                 let server = Arc::new(Server::new(
-                    eng,
+                    Arc::clone(&registry),
+                    Arc::clone(&shares),
+                    Arc::clone(&user_store),
+                    node_id.clone(),
                     bind,
                     Arc::clone(&bus),
                     Arc::clone(&known_clients),
                     tls_server_config,
                 ));
+
+                for share in &share_defs {
+                    let engine = registry.read().get(&share.id).cloned();
+                    if let Some(engine) = engine {
+                        spawn_share_scan(engine.clone(), share.name.clone());
+                        if cfg.trash_expiry_days.map(|d| d > 0).unwrap_or(false) {
+                            spawn_trash_gc(engine, share.name.clone());
+                        }
+                    }
+                }
 
                 let srv = Arc::clone(&server);
                 thread::Builder::new()
@@ -208,15 +250,25 @@ impl App for FileSyncApp {
                     })
                     .map_err(CoreError::Io)?;
 
-                spawn_metrics_thread(Arc::clone(&engine), Arc::clone(&ctx.bus), cfg.mode.clone());
+                spawn_metrics_thread(
+                    Arc::clone(&registry),
+                    Arc::clone(&bus),
+                    cfg.mode.clone(),
+                );
 
                 *self.state.write() = Some(Arc::new(State {
-                    engine,
                     cfg: cfg.clone(),
-                    shutdown: ShutdownHandle::Server(server),
+                    shutdown: ShutdownHandle::Server(server.clone()),
                     known_clients: Some(known_clients),
                     bus,
+                    shares,
+                    registry,
+                    user_store,
+                    node_id,
+                    exclusions,
                     filesync_dir,
+                    client_engine: None,
+                    server: Some(server),
                 }));
             }
 
@@ -224,15 +276,28 @@ impl App for FileSyncApp {
                 let server_addr = cfg.server_addr.clone().ok_or_else(|| {
                     CoreError::Config("filesync: server_addr required for client mode".into())
                 })?;
+                let root = cfg.root.clone().ok_or_else(|| {
+                    CoreError::Config(
+                        "filesync: root required for legacy client mode (multi-share client is phase 4b)".into(),
+                    )
+                })?;
+                let node_id = format!("cli-{:x}", timestamp_id());
+                let engine = Arc::new(SyncEngine::new_configured(
+                    root,
+                    node_id.clone(),
+                    exclusions.clone(),
+                    SyncEngineConfig {
+                        trash_expiry_days: cfg.trash_expiry_days,
+                        full_scan_interval_secs: cfg.full_scan_interval_secs,
+                    },
+                ));
 
                 let bus = Arc::clone(&ctx.bus);
-                let eng = Arc::clone(&engine);
-
                 let tls_client_config = build_client_tls_config(&filesync_dir)
                     .map_err(|e| CoreError::Config(format!("filesync: TLS setup failed: {e}")))?;
 
                 let client = Arc::new(Client::new_with_engine(
-                    eng,
+                    Arc::clone(&engine),
                     server_addr,
                     Arc::clone(&bus),
                     filesync_dir.clone(),
@@ -245,15 +310,21 @@ impl App for FileSyncApp {
                     .spawn(move || cli.run())
                     .map_err(CoreError::Io)?;
 
-                spawn_metrics_thread(Arc::clone(&engine), Arc::clone(&ctx.bus), cfg.mode.clone());
+                spawn_metrics_thread_client(Arc::clone(&engine), Arc::clone(&bus), cfg.mode.clone());
 
                 *self.state.write() = Some(Arc::new(State {
-                    engine,
                     cfg: cfg.clone(),
                     shutdown: ShutdownHandle::Client(client),
                     known_clients: None,
                     bus,
+                    shares: Arc::clone(&ctx.shares),
+                    registry: Arc::new(RwLock::new(HashMap::new())),
+                    user_store: Arc::clone(&ctx.auth_service),
+                    node_id,
+                    exclusions,
                     filesync_dir,
+                    client_engine: Some(engine),
+                    server: None,
                 }));
             }
 
@@ -265,9 +336,9 @@ impl App for FileSyncApp {
         }
 
         log::info!(
-            "filesync started in {} mode (TLS 1.3 mutual auth), root={:?}",
+            "filesync started in {} mode (TLS 1.3 mutual auth), {} share(s)",
             cfg.mode,
-            cfg.root
+            ctx.shares.shares().len()
         );
         Ok(())
     }
@@ -289,75 +360,28 @@ impl App for FileSyncApp {
 
         let sub = req.path.strip_prefix("/api/filesync").unwrap_or(&req.path);
 
-        // Admin-only surface, gated on the authenticated context (not on the
-        // route) so that no mutating method on this subtree is reachable by a
-        // non-admin user:
-        //   * all of /known-clients (listing, approve/reject, label, delete);
-        //   * every non-read-only method (anything other than GET/HEAD), which
-        //     covers rescan, trash restore/purge/empty, and any future mutating
-        //     route. This also applies to the unmatched fallthrough, so an
-        //     unknown POST/DELETE cannot be used to probe or mutate as non-admin.
-        // Read-only GETs for status, manifest and trash listing stay open to any
-        // authenticated user.
-        if is_known_clients_path(sub) || !is_read_only_method(&req.method) {
+        // Admin-only surface: all of /known-clients, plus every unmatched
+        // mutating fallthrough path. Matched share routes (/rescan, /trash*)
+        // perform their own role-based authorization inside the handler.
+        let is_known = is_known_clients_path(sub);
+        let is_share_mutation = (req.method == "POST" && sub == "/rescan")
+            || (req.method == "GET" && sub == "/trash")
+            || (req.method == "DELETE" && (sub == "/trash" || sub.starts_with("/trash/")))
+            || (req.method == "POST"
+                && (sub == "/trash/purge-expired"
+                    || (sub.starts_with("/trash/") && sub.ends_with("/restore"))));
+        if is_known || (!is_read_only_method(&req.method) && !is_share_mutation) {
             if let Some(resp) = admin_gate(req) {
                 return Some(resp);
             }
         }
 
         match (req.method.as_str(), sub) {
-            ("GET", "" | "/" | "/status") => {
-                let manifest = state.engine.get_manifest();
-                let (file_count, dir_count, total_bytes) = crate::client::count_manifest(&manifest);
-                let pending = state
-                    .known_clients
-                    .as_ref()
-                    .map(|kc| kc.lock().pending_count())
-                    .unwrap_or(0);
-                Some(HttpResponse::ok_json(json!({
-                    "mode":              state.cfg.mode,
-                    "root":              state.cfg.root,
-                    "node_id":           state.engine.node_id(),
-                    "file_count":        file_count,
-                    "dir_count":         dir_count,
-                    "total_bytes":       total_bytes,
-                    "tls":               "TLS 1.3 / ECDSA P-384 (mutual auth)",
-                    "pending_approvals": pending,
-                    "exclude_patterns":  state.cfg.exclude_patterns,
-                    "exclude_regex":     state.cfg.exclude_regex,
-                })))
-            }
+            ("GET", "" | "/" | "/status") => Some(self.handle_status(state, req)),
 
-            ("GET", "/manifest") => {
-                let manifest = state.engine.get_manifest();
-                let files: Vec<_> = manifest
-                    .files
-                    .values()
-                    .map(|m| {
-                        json!({
-                            "path":        m.rel_path,
-                            "size":        m.size,
-                            "modified_ms": m.modified_ms,
-                            "is_dir":      m.is_dir,
-                            "hash":        crate::hex(&m.hash),
-                        })
-                    })
-                    .collect();
-                Some(HttpResponse::ok_json(json!({ "files": files })))
-            }
+            ("GET", "/manifest") => Some(self.handle_manifest(state, req)),
 
-            ("POST", "/rescan") => match state.engine.scan() {
-                Ok(m) => {
-                    let (file_count, dir_count, total_bytes) = crate::client::count_manifest(&m);
-                    Some(HttpResponse::ok_json(json!({
-                        "ok":          true,
-                        "file_count":  file_count,
-                        "dir_count":   dir_count,
-                        "total_bytes": total_bytes,
-                    })))
-                }
-                Err(e) => Some(HttpResponse::internal_error(e.to_string())),
-            },
+            ("POST", "/rescan") => Some(self.handle_rescan(state, req)),
 
             ("GET", "/known-clients") => {
                 let Some(ref kc_arc) = state.known_clients else {
@@ -396,8 +420,6 @@ impl App for FileSyncApp {
                         "known-clients management is only available in server mode".to_string(),
                     ));
                 };
-                // Optional body: {"bound_user": "alice"} (empty/null clears,
-                // omitted leaves the current value untouched).
                 let bound_update = match parse_approve_body(&req.body) {
                     Ok(v) => v,
                     Err(e) => return Some(HttpResponse::bad_request(e)),
@@ -481,7 +503,6 @@ impl App for FileSyncApp {
                         "known-clients management is only available in server mode".to_string(),
                     ));
                 };
-                // A missing or malformed body is an error, not an implicit "clear".
                 let Some(raw) = req
                     .json()
                     .ok()
@@ -536,107 +557,616 @@ impl App for FileSyncApp {
                 }
             }
 
-            ("GET", "/trash") => {
-                let entries: Vec<_> = state
-                    .engine
-                    .list_trash()
-                    .into_iter()
-                    .map(|e| {
-                        json!({
-                            "id":             e.id,
-                            "original_path":  e.original_path,
-                            "deleted_at_ms":  e.deleted_at_ms,
-                            "size":           e.size,
-                            "is_dir":         e.is_dir,
-                            "deleted_by":     e.deleted_by,
-                        })
-                    })
-                    .collect();
-                Some(HttpResponse::ok_json(json!({ "entries": entries })))
-            }
+            ("GET", "/trash") => Some(self.handle_trash_list(state, req)),
 
             ("POST", sub) if sub.starts_with("/trash/") && sub.ends_with("/restore") => {
                 let id = sub
                     .trim_start_matches("/trash/")
                     .trim_end_matches("/restore");
-                let dest: Option<PathBuf> = req
-                    .json()
-                    .ok()
-                    .and_then(|v: serde_json::Value| {
-                        v.get("dest")
-                            .and_then(|d| d.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(PathBuf::from)
-                    });
-                match state
-                    .engine
-                    .restore_trash_entry_with_dest(id, dest.as_deref())
-                {
-                    Ok(restored) => {
-                        Some(HttpResponse::ok_json(json!({ "ok": true, "path": restored })))
-                    }
-                    Err(e) if e.contains("already exists") => {
-                        Some(HttpResponse::conflict(e))
-                    }
-                    Err(e) => Some(HttpResponse::bad_request(e)),
-                }
+                Some(self.handle_trash_restore(state, req, id))
             }
 
             ("DELETE", sub) if sub.starts_with("/trash/") => {
                 let id = sub.trim_start_matches("/trash/");
-                match state.engine.purge_trash_entry(id) {
-                    Ok(()) => Some(HttpResponse::ok_json(json!({ "ok": true }))),
-                    Err(e) => Some(HttpResponse::not_found(e)),
-                }
+                Some(self.handle_trash_purge(state, req, id))
             }
 
-            ("DELETE", "/trash") => {
-                let count = state.engine.empty_trash();
-                Some(HttpResponse::ok_json(
-                    json!({ "ok": true, "purged": count }),
-                ))
-            }
+            ("DELETE", "/trash") => Some(self.handle_trash_empty(state, req)),
 
-            ("POST", "/trash/purge-expired") => {
-                let count = state.engine.purge_expired_trash();
-                Some(HttpResponse::ok_json(
-                    json!({ "ok": true, "purged": count }),
-                ))
-            }
+            ("POST", "/trash/purge-expired") => Some(self.handle_trash_purge_expired(state, req)),
 
             _ => None,
         }
     }
 
     fn on_message(&self, msg: &Arc<BusMessage>) {
-        if msg.topic != "core.user_deleted" {
-            return;
+        match msg.topic.as_str() {
+            "core.user_deleted" => {
+                let Some(username) = msg.payload.get("username").and_then(|v| v.as_str()) else {
+                    return;
+                };
+                if username.trim().is_empty() {
+                    return;
+                }
+                let state = self.state.read();
+                let Some(state) = state.as_ref() else {
+                    return;
+                };
+                if let Some(ref kc_arc) = state.known_clients {
+                    let cleared = kc_arc.lock().clear_bound_user(username);
+                    if cleared > 0 {
+                        log::info!(
+                            "filesync: cleared bound_user for deleted user '{username}' on {cleared} client(s)"
+                        );
+                    }
+                }
+                if let Some(server) = &state.server {
+                    for share in state.shares.shares() {
+                        server.recompute_access(&share.id);
+                    }
+                }
+            }
+            "share.created" => {
+                let state = self.state.read();
+                let Some(state) = state.as_ref() else {
+                    return;
+                };
+                let id = payload_str(&msg.payload, "share_id")
+                    .or_else(|| payload_str(&msg.payload, "id"));
+                let ids: Vec<String> = match id {
+                    Some(id) => vec![id],
+                    None => state
+                        .shares
+                        .shares()
+                        .into_iter()
+                        .map(|s| s.id)
+                        .filter(|id| !state.registry.read().contains_key(id))
+                        .collect(),
+                };
+                for share_id in ids {
+                    if state.registry.read().contains_key(&share_id) {
+                        continue;
+                    }
+                    let Some(share) = state.shares.get_share(&share_id) else {
+                        continue;
+                    };
+                    let engine = build_share_engine(
+                        &share,
+                        &state.node_id,
+                        Arc::clone(&state.exclusions),
+                        &state.cfg,
+                    );
+                    if let Some(server) = &state.server {
+                        server.register_share(share_id.clone(), Arc::clone(&engine));
+                    } else {
+                        state
+                            .registry
+                            .write()
+                            .insert(share_id.clone(), Arc::clone(&engine));
+                    }
+                    log::info!("filesync: started engine for new share '{}'", share.name);
+                    spawn_share_scan(engine.clone(), share.name.clone());
+                    if state.cfg.trash_expiry_days.map(|d| d > 0).unwrap_or(false) {
+                        spawn_trash_gc(engine, share.name.clone());
+                    }
+                }
+            }
+            "share.deleted" => {
+                let state = self.state.read();
+                let Some(state) = state.as_ref() else {
+                    return;
+                };
+                let Some(share_id) = payload_str(&msg.payload, "share_id")
+                    .or_else(|| payload_str(&msg.payload, "id"))
+                else {
+                    return;
+                };
+                match &state.server {
+                    Some(server) => server.unregister_share(&share_id),
+                    None => {
+                        state.registry.write().remove(&share_id);
+                    }
+                }
+                log::info!("filesync: stopped engine for deleted share {share_id}");
+            }
+            "grant_added" | "grant_revoked" => {
+                let state = self.state.read();
+                let Some(state) = state.as_ref() else {
+                    return;
+                };
+                let Some(server) = &state.server else {
+                    return;
+                };
+                match payload_str(&msg.payload, "share_id") {
+                    Some(id) => server.recompute_access(&id),
+                    None => {
+                        for share in state.shares.shares() {
+                            server.recompute_access(&share.id);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        let Some(username) = msg.payload.get("username").and_then(|v| v.as_str()) else {
-            return;
-        };
-        if username.trim().is_empty() {
-            return;
+    }
+}
+
+fn payload_str(payload: &serde_json::Value, key: &str) -> Option<String> {
+    payload
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn pct_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(hi), Some(lo)) = (hi, lo) {
+                    out.push((hi * 16 + lo) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
         }
-        let state = self.state.read();
-        let Some(state) = state.as_ref() else {
-            return;
-        };
-        let Some(ref kc_arc) = state.known_clients else {
-            return;
-        };
-        let cleared = kc_arc.lock().clear_bound_user(username);
-        if cleared > 0 {
-            log::info!(
-                "filesync: cleared bound_user for deleted user '{username}' on {cleared} client(s)"
-            );
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_params(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
         }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        map.insert(pct_decode(k), pct_decode(v));
+    }
+    map
+}
+
+fn require_auth(req: &HttpRequest) -> Result<AuthContext, HttpResponse> {
+    match req.auth.as_ref() {
+        Some(a) if !a.username.trim().is_empty() => Ok(a.clone()),
+        _ => Err(HttpResponse::unauthorized()),
+    }
+}
+
+fn selected_share(state: &State, req: &HttpRequest) -> Result<bytehive_core::config::ShareDef, HttpResponse> {
+    let q = query_params(&req.query);
+    let sel = q
+        .get("share")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req.headers
+                .get("x-bytehive-share")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(sel) = sel {
+        return state
+            .shares
+            .get_share(&sel)
+            .or_else(|| state.shares.share_by_name(&sel))
+            .ok_or_else(|| HttpResponse::not_found("share not found"));
+    }
+    let shares = state.shares.shares();
+    if shares.len() == 1 {
+        return Ok(shares.into_iter().next().unwrap());
+    }
+    Err(HttpResponse::bad_request("share parameter required"))
+}
+
+fn share_engine(
+    state: &State,
+    share_id: &str,
+) -> Result<Arc<SyncEngine>, HttpResponse> {
+    state
+        .registry
+        .read()
+        .get(share_id)
+        .cloned()
+        .ok_or_else(|| HttpResponse {
+            status: 503,
+            content_type: "application/json".into(),
+            headers: HashMap::new(),
+            body: serde_json::to_vec(&json!({ "error": "share engine offline" }))
+                .unwrap_or_default(),
+        })
+}
+
+fn view_for(state: &State, auth: &AuthContext, share_id: &str) -> AccessView {
+    AccessView::new(Arc::clone(&state.shares), auth.clone(), share_id.to_string())
+}
+
+impl FileSyncApp {
+    fn handle_status(&self, state: &Arc<State>, req: &HttpRequest) -> HttpResponse {
+        let auth = match require_auth(req) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let pending = state
+            .known_clients
+            .as_ref()
+            .map(|kc| kc.lock().pending_count())
+            .unwrap_or(0);
+        let mut shares_info = Vec::new();
+        let mut total_files = 0u64;
+        let mut total_dirs = 0u64;
+        let mut total_bytes = 0u64;
+        for share in state.shares.shares() {
+            let view = view_for(state, &auth, &share.id);
+            if !auth.is_admin() && !view.has_any_read() {
+                continue;
+            }
+            let engine = state.registry.read().get(&share.id).cloned();
+            let (file_count, dir_count, bytes, offline, scan_incomplete) = match &engine {
+                Some(eng) => {
+                    let m = eng.get_manifest();
+                    let (fc, dc, tb) = crate::client::count_manifest(&m);
+                    let offline = eng.check_marker().is_err();
+                    (fc as u64, dc as u64, tb, offline, eng.scan_incomplete())
+                }
+                None => (0, 0, 0, true, false),
+            };
+            let role = view
+                .regions()
+                .iter()
+                .map(|(_, r)| *r)
+                .max()
+                .unwrap_or(Role::None);
+            total_files += file_count;
+            total_dirs += dir_count;
+            total_bytes += bytes;
+            shares_info.push(json!({
+                "share_id":       share.id,
+                "id":             share.id,
+                "name":           share.name,
+                "path":           share.path,
+                "owner":          share.owner,
+                "role":           role.as_str(),
+                "file_count":     file_count,
+                "dir_count":      dir_count,
+                "total_bytes":    bytes,
+                "offline":        offline,
+                "scan_incomplete": scan_incomplete,
+            }));
+        }
+        HttpResponse::ok_json(json!({
+            "mode":              state.cfg.mode,
+            "node_id":           state.node_id,
+            "file_count":        total_files,
+            "dir_count":         total_dirs,
+            "total_bytes":       total_bytes,
+            "tls":               "TLS 1.3 / ECDSA P-384 (mutual auth)",
+            "pending_approvals": pending,
+            "exclude_patterns":  state.cfg.exclude_patterns,
+            "exclude_regex":     state.cfg.exclude_regex,
+            "shares":            shares_info,
+        }))
+    }
+
+    fn handle_manifest(&self, state: &Arc<State>, req: &HttpRequest) -> HttpResponse {
+        let auth = match require_auth(req) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let share = match selected_share(state, req) {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let view = view_for(state, &auth, &share.id);
+        if !view.has_any_read() {
+            return HttpResponse::forbidden();
+        }
+        let engine = match share_engine(state, &share.id) {
+            Ok(e) => e,
+            Err(r) => return r,
+        };
+        let q = query_params(&req.query);
+        let prefix = q.get("prefix").map(|s| s.trim().trim_matches('/').to_string()).unwrap_or_default();
+        let prefix_rp = if prefix.is_empty() {
+            None
+        } else {
+            match RelPath::parse(&prefix) {
+                Ok(rp) => Some(rp.as_path().to_path_buf()),
+                Err(e) => return HttpResponse::bad_request(format!("invalid prefix: {e}")),
+            }
+        };
+        let limit: usize = q
+            .get("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(10_000);
+        let cursor: usize = q
+            .get("cursor")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+
+        let manifest = engine.get_manifest();
+        let mut entries: Vec<_> = manifest
+            .files
+            .iter()
+            .filter(|(path, meta)| {
+                if !view.is_visible(path, meta.is_dir) {
+                    return false;
+                }
+                if let Some(pref) = &prefix_rp {
+                    path.starts_with(pref)
+                } else {
+                    true
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let total = entries.len();
+        let slice: Vec<_> = entries.iter().skip(cursor).take(limit).collect();
+        let next_cursor = if cursor + slice.len() < total {
+            Some((cursor + slice.len()).to_string())
+        } else {
+            None
+        };
+        let files: Vec<_> = slice
+            .iter()
+            .map(|(_, m)| {
+                json!({
+                    "path":        m.rel_path,
+                    "size":        m.size,
+                    "modified_ms": m.modified_ms,
+                    "is_dir":      m.is_dir,
+                    "hash":        crate::hex(&m.hash),
+                })
+            })
+            .collect();
+        HttpResponse::ok_json(json!({
+            "share_id":    share.id,
+            "files":       files,
+            "total":       total,
+            "next_cursor": next_cursor,
+        }))
+    }
+
+    fn handle_rescan(&self, state: &Arc<State>, req: &HttpRequest) -> HttpResponse {
+        let auth = match require_auth(req) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let share = match selected_share(state, req) {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let view = view_for(state, &auth, &share.id);
+        if view.root_role() != Role::Editor {
+            return HttpResponse::forbidden();
+        }
+        let engine = match share_engine(state, &share.id) {
+            Ok(e) => e,
+            Err(r) => return r,
+        };
+        match engine.scan() {
+            Ok(m) => {
+                let (file_count, dir_count, total_bytes) = crate::client::count_manifest(&m);
+                HttpResponse::ok_json(json!({
+                    "ok":          true,
+                    "share_id":    share.id,
+                    "file_count":  file_count,
+                    "dir_count":   dir_count,
+                    "total_bytes": total_bytes,
+                }))
+            }
+            Err(e) => {
+                if e.to_string().contains("offline") {
+                    HttpResponse {
+                        status: 503,
+                        content_type: "application/json".into(),
+                        headers: HashMap::new(),
+                        body: serde_json::to_vec(&json!({ "error": e.to_string() }))
+                            .unwrap_or_default(),
+                    }
+                } else {
+                    HttpResponse::internal_error(e.to_string())
+                }
+            }
+        }
+    }
+
+    fn handle_trash_list(&self, state: &Arc<State>, req: &HttpRequest) -> HttpResponse {
+        let auth = match require_auth(req) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let share = match selected_share(state, req) {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let view = view_for(state, &auth, &share.id);
+        if !view.has_any_read() {
+            return HttpResponse::forbidden();
+        }
+        let engine = match share_engine(state, &share.id) {
+            Ok(e) => e,
+            Err(r) => return r,
+        };
+        let entries: Vec<_> = engine
+            .list_trash()
+            .into_iter()
+            .filter(|e| {
+                auth.is_admin()
+                    || view.root_role() == Role::Editor
+                    || view.role_at(&e.original_path) == Role::Editor
+            })
+            .map(|e| {
+                json!({
+                    "id":             e.id,
+                    "original_path":  e.original_path,
+                    "deleted_at_ms":  e.deleted_at_ms,
+                    "size":           e.size,
+                    "is_dir":         e.is_dir,
+                    "deleted_by":     e.deleted_by,
+                    "share_id":       share.id,
+                })
+            })
+            .collect();
+        HttpResponse::ok_json(json!({ "entries": entries, "share_id": share.id }))
+    }
+
+    fn handle_trash_restore(
+        &self,
+        state: &Arc<State>,
+        req: &HttpRequest,
+        id: &str,
+    ) -> HttpResponse {
+        let auth = match require_auth(req) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let share = match selected_share(state, req) {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let view = view_for(state, &auth, &share.id);
+        if !view.has_any_read() || !view.has_any_editor() {
+            return HttpResponse::forbidden();
+        }
+        let engine = match share_engine(state, &share.id) {
+            Ok(e) => e,
+            Err(r) => return r,
+        };
+        let entry = engine.list_trash().into_iter().find(|e| e.id == id);
+        let Some(entry) = entry else {
+            return HttpResponse::not_found(format!("no trash entry {id}"));
+        };
+        let dest: Option<PathBuf> = req
+            .json()
+            .ok()
+            .and_then(|v: serde_json::Value| {
+                v.get("dest")
+                    .and_then(|d| d.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
+        let target_path = dest.clone().unwrap_or_else(|| entry.original_path.clone());
+        if RelPath::new(&target_path).is_err() {
+            return HttpResponse::bad_request("invalid restore destination");
+        }
+        if view.role_at(&target_path) != Role::Editor {
+            return HttpResponse::forbidden();
+        }
+        if let Some(parent) = target_path.parent() {
+            if !parent.as_os_str().is_empty() && view.role_at(parent) != Role::Editor {
+                return HttpResponse::forbidden();
+            }
+        }
+        match engine.restore_trash_entry_with_dest(id, dest.as_deref()) {
+            Ok(restored) => HttpResponse::ok_json(json!({
+                "ok": true,
+                "path": restored,
+                "share_id": share.id,
+            })),
+            Err(e) if e.contains("already exists") => HttpResponse::conflict(e),
+            Err(e) => HttpResponse::bad_request(e),
+        }
+    }
+
+    fn handle_trash_purge(&self, state: &Arc<State>, req: &HttpRequest, id: &str) -> HttpResponse {
+        let auth = match require_auth(req) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let share = match selected_share(state, req) {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let view = view_for(state, &auth, &share.id);
+        if !view.has_any_read() || !view.has_any_editor() {
+            return HttpResponse::forbidden();
+        }
+        let engine = match share_engine(state, &share.id) {
+            Ok(e) => e,
+            Err(r) => return r,
+        };
+        let original = engine
+            .list_trash()
+            .into_iter()
+            .find(|e| e.id == id)
+            .map(|e| e.original_path);
+        match original {
+            Some(p) if view.role_at(&p) == Role::Editor => {}
+            Some(_) => return HttpResponse::forbidden(),
+            None => return HttpResponse::not_found(format!("no trash entry {id}")),
+        }
+        match engine.purge_trash_entry(id) {
+            Ok(()) => HttpResponse::ok_json(json!({ "ok": true, "share_id": share.id })),
+            Err(e) => HttpResponse::not_found(e),
+        }
+    }
+
+    fn handle_trash_empty(&self, state: &Arc<State>, req: &HttpRequest) -> HttpResponse {
+        let auth = match require_auth(req) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let share = match selected_share(state, req) {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let view = view_for(state, &auth, &share.id);
+        if view.root_role() != Role::Editor {
+            return HttpResponse::forbidden();
+        }
+        let engine = match share_engine(state, &share.id) {
+            Ok(e) => e,
+            Err(r) => return r,
+        };
+        let count = engine.empty_trash();
+        HttpResponse::ok_json(json!({ "ok": true, "purged": count, "share_id": share.id }))
+    }
+
+    fn handle_trash_purge_expired(&self, state: &Arc<State>, req: &HttpRequest) -> HttpResponse {
+        let auth = match require_auth(req) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+        let share = match selected_share(state, req) {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let view = view_for(state, &auth, &share.id);
+        if view.root_role() != Role::Editor {
+            return HttpResponse::forbidden();
+        }
+        let engine = match share_engine(state, &share.id) {
+            Ok(e) => e,
+            Err(r) => return r,
+        };
+        let count = engine.purge_expired_trash();
+        HttpResponse::ok_json(json!({ "ok": true, "purged": count, "share_id": share.id }))
     }
 }
 
 /// Parse the optional approval body.
 /// Returns `Ok(None)` when the body is absent/empty or has no `bound_user`
-/// field, `Ok(Some(None))` for explicit null/empty clear, and
+/// field, `Ok(Some(None))` for explicit null/clear, and
 /// `Ok(Some(Some(user)))` for a validated binding.
 fn parse_approve_body(body: &[u8]) -> Result<Option<Option<String>>, String> {
     if body.iter().all(|b| b.is_ascii_whitespace()) {
@@ -688,34 +1218,61 @@ fn client_identity(kc: &KnownClients, fingerprint: &str) -> (String, String) {
         .unwrap_or_default()
 }
 
-fn spawn_metrics_thread(engine: Arc<SyncEngine>, bus: Arc<MessageBus>, mode: String) {
+fn spawn_metrics_thread(registry: Arc<RwLock<ShareRegistry>>, bus: Arc<MessageBus>, mode: String) {
     thread::Builder::new()
         .name("filesync-metrics".into())
-        .spawn(move || metrics_loop(engine, bus, mode))
+        .spawn(move || loop {
+            thread::sleep(Duration::from_secs(METRICS_INTERVAL_SECS));
+            let snapshot: Vec<(String, Arc<SyncEngine>)> = registry
+                .read()
+                .iter()
+                .map(|(id, e)| (id.clone(), Arc::clone(e)))
+                .collect();
+            for (share_id, engine) in snapshot {
+                let manifest = engine.get_manifest();
+                let (file_count, dir_count, total_bytes) =
+                    crate::client::count_manifest(&manifest);
+                bus.publish(
+                    "filesync",
+                    "filesync.root_stats",
+                    json!({
+                        "node":          manifest.node_id,
+                        "mode":          mode,
+                        "share_id":      share_id,
+                        "file_count":    file_count,
+                        "dir_count":     dir_count,
+                        "total_bytes":   total_bytes,
+                        "total_entries": file_count + dir_count,
+                        "root":          engine.root(),
+                    }),
+                );
+            }
+        })
         .expect("spawn filesync-metrics thread");
 }
 
-fn metrics_loop(engine: Arc<SyncEngine>, bus: Arc<MessageBus>, mode: String) {
-    loop {
-        thread::sleep(Duration::from_secs(METRICS_INTERVAL_SECS));
-
-        let manifest = engine.get_manifest();
-        let (file_count, dir_count, total_bytes) = crate::client::count_manifest(&manifest);
-
-        bus.publish(
-            "filesync",
-            "filesync.root_stats",
-            json!({
-                "node":          manifest.node_id,
-                "mode":          mode,
-                "file_count":    file_count,
-                "dir_count":     dir_count,
-                "total_bytes":   total_bytes,
-                "total_entries": file_count + dir_count,
-                "root":          engine.root(),
-            }),
-        );
-    }
+fn spawn_metrics_thread_client(engine: Arc<SyncEngine>, bus: Arc<MessageBus>, mode: String) {
+    thread::Builder::new()
+        .name("filesync-metrics".into())
+        .spawn(move || loop {
+            thread::sleep(Duration::from_secs(METRICS_INTERVAL_SECS));
+            let manifest = engine.get_manifest();
+            let (file_count, dir_count, total_bytes) = crate::client::count_manifest(&manifest);
+            bus.publish(
+                "filesync",
+                "filesync.root_stats",
+                json!({
+                    "node":          manifest.node_id,
+                    "mode":          mode,
+                    "file_count":    file_count,
+                    "dir_count":     dir_count,
+                    "total_bytes":   total_bytes,
+                    "total_entries": file_count + dir_count,
+                    "root":          engine.root(),
+                }),
+            );
+        })
+        .expect("spawn filesync-metrics thread");
 }
 
 fn strong_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {

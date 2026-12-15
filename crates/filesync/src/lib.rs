@@ -1,3 +1,4 @@
+pub mod acl;
 pub mod action_journal;
 pub mod app;
 pub mod bundler;
@@ -16,6 +17,7 @@ pub mod transport;
 pub mod watcher;
 
 pub use app::FileSyncApp;
+pub use server::{Server, ShareRegistry};
 pub use known_hosts::{ClientStatus, KnownClient, KnownClients, KnownServer, KnownServers};
 pub use ledger::{DeletionLedger, Tombstone, DELETION_LEDGER_TTL_MS};
 pub use manifest_cache::{CachedEntry, ManifestCache, CACHE_MIN_AGE_MS};

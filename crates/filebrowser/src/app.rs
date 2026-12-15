@@ -49,6 +49,8 @@ pub struct FileBrowserApp {
     pub dir_size_cache: Arc<RwLock<HashMap<PathBuf, CachedDirSize>>>,
     /// Multi-share ACL store. Replaced with `AppContext.shares` on start.
     pub share_store: RwLock<Arc<ShareStore>>,
+    /// Message bus captured on start; publishes share/grant change events.
+    pub bus: RwLock<Option<Arc<bytehive_core::MessageBus>>>,
     /// Real user/group store; used to revalidate link creators.
     pub auth_service: RwLock<Option<Arc<UserStore>>>,
     pub password_attempts: Arc<RwLock<HashMap<String, PasswordAttempt>>>,
@@ -77,6 +79,7 @@ impl FileBrowserApp {
             shares: Arc::new(RwLock::new(HashMap::new())),
             dir_size_cache: crate::fs_util::new_dir_size_cache(),
             share_store: RwLock::new(shares),
+            bus: RwLock::new(None),
             auth_service: RwLock::new(None),
             password_attempts: Arc::new(RwLock::new(HashMap::new())),
             filesync_root,
@@ -99,6 +102,12 @@ impl FileBrowserApp {
 
     pub fn set_share_store(&self, store: Arc<ShareStore>) {
         *self.share_store.write() = store;
+    }
+
+    pub(crate) fn publish_bus(&self, topic: &str, payload: serde_json::Value) {
+        if let Some(bus) = self.bus.read().clone() {
+            bus.publish("filebrowser", topic, payload);
+        }
     }
 
     pub(crate) fn auth_from_req(req: &HttpRequest) -> Option<AuthContext> {
@@ -341,13 +350,14 @@ impl App for FileBrowserApp {
             nav_icon: "\u{1F5C2}",
             show_in_nav: true,
             subscriptions: &[],
-            publishes: &["filebrowser.share_created", "filebrowser.share_accessed"],
+            publishes: &["filebrowser.share_created", "filebrowser.share_accessed", "share.created", "share.deleted", "grant_added", "grant_revoked"],
         }
     }
 
     fn start(&self, ctx: AppContext) -> Result<(), CoreError> {
         let cfg: FileBrowserConfig = ctx.config.get().unwrap_or_default();
         *self.share_store.write() = Arc::clone(&ctx.shares);
+        *self.bus.write() = Some(Arc::clone(&ctx.bus));
         *self.auth_service.write() = Some(Arc::clone(&ctx.auth_service));
 
         let root = if let Some(r) = cfg.root {
@@ -502,6 +512,10 @@ impl App for FileBrowserApp {
                     .trim_start_matches("/spaces/")
                     .trim_end_matches("/adopt");
                 Some(self.handle_adopt_space(req, id))
+            }
+            ("DELETE", sub) if sub.starts_with("/spaces/") => {
+                let id = sub.trim_start_matches("/spaces/");
+                Some(self.handle_delete_space(req, id))
             }
             ("GET", "/space-grants") => Some(self.handle_list_space_grants(req)),
             ("POST", "/space-grants") => Some(self.handle_add_space_grant(req)),

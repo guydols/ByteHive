@@ -115,7 +115,19 @@ impl FileBrowserApp {
             None => store.create_share(name, Path::new(path), &auth.username),
         };
         match result {
-            Ok(share) => HttpResponse::ok_json(json!({ "ok": true, "share": share })),
+            Ok(share) => {
+                self.publish_bus(
+                    "share.created",
+                    json!({
+                        "share_id": share.id,
+                        "id": share.id,
+                        "name": share.name,
+                        "path": share.path,
+                        "owner": share.owner,
+                    }),
+                );
+                HttpResponse::ok_json(json!({ "ok": true, "share": share }))
+            }
             Err(e) => share_err_response(e),
         }
     }
@@ -147,7 +159,43 @@ impl FileBrowserApp {
             _ => store.adopt_share(id, Path::new(&path)),
         };
         match result {
-            Ok(share) => HttpResponse::ok_json(json!({ "ok": true, "share": share })),
+            Ok(share) => {
+                self.publish_bus(
+                    "share.created",
+                    json!({
+                        "share_id": share.id,
+                        "id": share.id,
+                        "name": share.name,
+                        "path": share.path,
+                        "owner": share.owner,
+                    }),
+                );
+                HttpResponse::ok_json(json!({ "ok": true, "share": share }))
+            }
+            Err(e) => share_err_response(e),
+        }
+    }
+
+    pub fn handle_delete_space(&self, req: &HttpRequest, id: &str) -> HttpResponse {
+        let auth = match Self::auth_from_req(req) {
+            Some(a) => a,
+            None => return HttpResponse::unauthorized(),
+        };
+        let store = self.share_store.read().clone();
+        let Some(share) = store.get_share(id).or_else(|| store.share_by_name(id)) else {
+            return HttpResponse::not_found("share not found");
+        };
+        if !can_manage_share(&auth, &share) {
+            return HttpResponse::forbidden();
+        }
+        match store.delete_share(&share.id) {
+            Ok(removed) => {
+                self.publish_bus(
+                    "share.deleted",
+                    json!({ "share_id": removed.id, "id": removed.id, "name": removed.name }),
+                );
+                HttpResponse::ok_json(json!({ "ok": true, "share": removed }))
+            }
             Err(e) => share_err_response(e),
         }
     }
@@ -261,7 +309,19 @@ impl FileBrowserApp {
             return HttpResponse::forbidden();
         }
         match store.add_grant(&share.id, pt, principal, role, prefix) {
-            Ok(grant) => HttpResponse::ok_json(json!({ "ok": true, "grant": grant })),
+            Ok(grant) => {
+                self.publish_bus(
+                    "grant_added",
+                    json!({
+                        "share_id": share.id,
+                        "principal_type": grant.principal_type,
+                        "principal": grant.principal,
+                        "role": grant.role,
+                        "prefix": grant.prefix,
+                    }),
+                );
+                HttpResponse::ok_json(json!({ "ok": true, "grant": grant }))
+            }
             Err(e) => share_err_response(e),
         }
     }
@@ -293,7 +353,19 @@ impl FileBrowserApp {
             return HttpResponse::forbidden();
         }
         match store.remove_grant(&share.id, &principal_type, &principal, &prefix) {
-            Ok(removed) => HttpResponse::ok_json(json!({ "ok": true, "grant": removed })),
+            Ok(removed) => {
+                self.publish_bus(
+                    "grant_revoked",
+                    json!({
+                        "share_id": share.id,
+                        "principal_type": removed.principal_type,
+                        "principal": removed.principal,
+                        "role": removed.role,
+                        "prefix": removed.prefix,
+                    }),
+                );
+                HttpResponse::ok_json(json!({ "ok": true, "grant": removed }))
+            }
             Err(e) => share_err_response(e),
         }
     }

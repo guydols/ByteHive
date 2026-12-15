@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bytehive_core::safefs::{write_marker, MarkerState, ShareMarker};
 use bytehive_core::MessageBus;
 use bytehive_filesync::app::build_server_tls_config;
 use bytehive_filesync::client::Client;
@@ -29,6 +30,15 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 fn engine(root: &Path, node: &str) -> Arc<SyncEngine> {
+    std::fs::create_dir_all(root).unwrap();
+    write_marker(
+        root,
+        &ShareMarker {
+            share_id: "s1".into(),
+            state: MarkerState::Bound,
+        },
+    )
+    .unwrap();
     let ex = Arc::new(Exclusions::compile(&ExclusionConfig::default()));
     Arc::new(SyncEngine::new(root.to_path_buf(), node.to_string(), ex))
 }
@@ -43,7 +53,7 @@ fn start_server(engine: Arc<SyncEngine>) -> (Arc<Server>, String) {
     let known = Arc::new(parking_lot::Mutex::new(
         KnownClients::load_from_config_permissive(tls_dir.join("config.toml")),
     ));
-    let server = Arc::new(Server::new(engine, addr.clone(), MessageBus::new(), known, tls));
+    let server = Arc::new(Server::new_single_share(engine, addr.clone(), MessageBus::new(), known, tls));
     let srv = server.clone();
     thread::spawn(move || {
         let _ = srv.run_with_listener(listener);
