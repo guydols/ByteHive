@@ -819,6 +819,131 @@ fn zip_downloads_skip_none_paths_for_viewers() {
 }
 
 #[test]
+fn web_taxonomy_403_viewer_409_partial_404_link_and_hidden_internal_dir() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("dir/sub")).unwrap();
+    std::fs::create_dir_all(tmp.path().join(".bh_filesync")).unwrap();
+    std::fs::write(tmp.path().join("dir/top.txt"), b"top").unwrap();
+    std::fs::write(tmp.path().join("dir/sub/hidden.txt"), b"hidden").unwrap();
+    std::fs::write(tmp.path().join("root.txt"), b"root").unwrap();
+    std::fs::write(tmp.path().join(".bh_filesync/secret.txt"), b"secret").unwrap();
+    let cfg = cfg_one_share(
+        tmp.path(),
+        vec![
+            grant("s1", "user", "bob", "viewer", ""),
+            grant("s1", "user", "eve", "editor", ""),
+            grant("s1", "user", "eve", "viewer", "dir/sub"),
+        ],
+    );
+    let app = make_app(tmp.path(), cfg);
+    let bob = user_ctx("bob", &["user"]);
+    let eve = user_ctx("eve", &["user"]);
+    let owner = user_ctx("owner", &["user"]);
+
+    // 403: viewer mutations are denied (no grant change, file untouched).
+    let resp = app
+        .handle_http(&req(
+            "POST",
+            "/write",
+            "share=s1",
+            Some(json!({"path": "root.txt", "content": "nope"})),
+            Some(bob.clone()),
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 403);
+    assert_eq!(std::fs::read(tmp.path().join("root.txt")).unwrap(), b"root");
+
+    // 409: directory mutation with a <editor descendant is atomic no-partial.
+    let resp = app
+        .handle_http(&req(
+            "DELETE",
+            "/delete",
+            "share=s1&path=dir",
+            None,
+            Some(eve.clone()),
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 409);
+    assert!(tmp.path().join("dir/sub/hidden.txt").exists());
+
+    // 404: link creator revalidation failure (editor grant removed at target).
+    let resp = app
+        .handle_http(&req(
+            "POST",
+            "/share",
+            "",
+            Some(json!({"share": "s1", "prefix": "root.txt"})),
+            Some(eve.clone()),
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let token = body_json(&resp)["token"].as_str().unwrap().to_string();
+    app.share_store
+        .read()
+        .add_grant("s1", "user", "eve", Role::None, "root.txt")
+        .unwrap();
+    let resp = app
+        .handle_http(&req("GET", &format!("/s/{token}"), "", None, None))
+        .unwrap();
+    assert_eq!(resp.status, 404);
+
+    // 403: viewer trash restore is denied; viewers also don't see trash entries.
+    let resp = app
+        .handle_http(&req(
+            "DELETE",
+            "/delete",
+            "share=s1&path=root.txt",
+            None,
+            Some(owner.clone()),
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let resp = app
+        .handle_http(&req("GET", "/trash", "share=s1", None, Some(bob.clone())))
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    assert!(body_json(&resp)["entries"].as_array().unwrap().is_empty());
+    let resp = app
+        .handle_http(&req("GET", "/trash", "share=s1", None, Some(owner.clone())))
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let id = body_json(&resp)["entries"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = app
+        .handle_http(&req(
+            "POST",
+            &format!("/trash/{id}/restore"),
+            "share=s1",
+            Some(json!({})),
+            Some(bob),
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 403);
+    assert!(!tmp.path().join("root.txt").exists());
+
+    // Internal sync dir is hidden from listings and rejected as a path.
+    let resp = app
+        .handle_http(&req("GET", "/ls", "share=s1", None, Some(owner.clone())))
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let entries = body_json(&resp)["entries"].as_array().unwrap().clone();
+    assert!(entries.iter().all(|e| e["name"] != ".bh_filesync"));
+    let resp = app
+        .handle_http(&req(
+            "GET",
+            "/read",
+            "share=s1&path=.bh_filesync/secret.txt",
+            None,
+            Some(owner),
+        ))
+        .unwrap();
+    assert!(resp.status == 400 || resp.status == 404);
+    assert_ne!(resp.body, b"secret");
+}
+
+#[test]
 fn public_link_serde_defaults_and_password_check() {
     let json = json!({
         "token": "t",

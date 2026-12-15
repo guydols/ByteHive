@@ -4,6 +4,7 @@ use crate::html::{
     ADMIN_DASHBOARD_HTML, BYTEHIVE_ICON_32_PNG, BYTEHIVE_ICON_64_PNG, PORTAL_HTML, SETUP_HTML,
 };
 use crate::registry::AppRegistry;
+use crate::settings::{SettingsError, SettingsStore, UserSettingsPatch};
 use crate::shares::ShareStore;
 use crate::users::{AuthContext, AuthMethod, Group, UserEntry, UserStore};
 
@@ -17,7 +18,7 @@ use axum::{
         IntoResponse, Response,
     },
     routing::{delete, get, post, put},
-    Json, Router,
+    Extension, Json, Router,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -147,6 +148,7 @@ pub struct ApiState {
     pub auth: Arc<Auth>,
     pub users: Arc<UserStore>,
     pub shares: Arc<ShareStore>,
+    pub settings: SettingsStore,
     pub web_root: String,
 }
 
@@ -157,6 +159,7 @@ pub struct ApiServer {
     auth: Arc<Auth>,
     users: Arc<UserStore>,
     shares: Arc<ShareStore>,
+    settings: SettingsStore,
     web_root: String,
 }
 
@@ -170,6 +173,9 @@ impl ApiServer {
         shares: Arc<ShareStore>,
         web_root: impl Into<String>,
     ) -> Self {
+        // The registry carries the framework config path; per-user settings
+        // live in `<config_dir>/users/<username>.toml`.
+        let settings = SettingsStore::from_config_path(registry.config_path());
         Self {
             addr: addr.into(),
             registry,
@@ -177,6 +183,7 @@ impl ApiServer {
             auth,
             users,
             shares,
+            settings,
             web_root: web_root.into(),
         }
     }
@@ -189,6 +196,7 @@ impl ApiServer {
             auth,
             users,
             shares,
+            settings,
             web_root,
         } = self;
         let state = ApiState {
@@ -197,6 +205,7 @@ impl ApiServer {
             auth,
             users,
             shares,
+            settings,
             web_root,
         };
         std::thread::Builder::new()
@@ -269,6 +278,10 @@ fn build_router(state: ApiState) -> Router {
 
     let authenticated_auth = Router::new()
         .route("/me", get(me_handler))
+        .route(
+            "/me/settings",
+            get(me_settings_get_handler).patch(me_settings_patch_handler),
+        )
         .route("/logout", post(logout_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -583,6 +596,63 @@ async fn me_handler(State(s): State<ApiState>, headers: HeaderMap) -> Response {
             .into_response()
         }
         None => (StatusCode::UNAUTHORIZED, Json(json!({"ok":false}))).into_response(),
+    }
+}
+
+fn settings_error_response(err: SettingsError) -> Response {
+    match err {
+        SettingsError::Invalid(m) | SettingsError::InvalidUser(m) => {
+            (StatusCode::BAD_REQUEST, Json(json!({"error": m}))).into_response()
+        }
+        SettingsError::Io(m) => {
+            log::error!("settings: {m}");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": m}))).into_response()
+        }
+    }
+}
+
+async fn me_settings_get_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Response {
+    let store = s.settings.clone();
+    let username = ctx.username;
+    match tokio::task::spawn_blocking(move || store.get(&username)).await {
+        Ok(Ok(settings)) => Json(json!({"ok": true, "settings": settings})).into_response(),
+        Ok(Err(e)) => settings_error_response(e),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "settings task panicked"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn me_settings_patch_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+    body: axum::body::Bytes,
+) -> Response {
+    let patch: UserSettingsPatch = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("invalid settings JSON: {e}")})),
+            )
+                .into_response()
+        }
+    };
+    let store = s.settings.clone();
+    let username = ctx.username;
+    match tokio::task::spawn_blocking(move || store.patch(&username, &patch)).await {
+        Ok(Ok(settings)) => Json(json!({"ok": true, "settings": settings})).into_response(),
+        Ok(Err(e)) => settings_error_response(e),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "settings task panicked"})),
+        )
+            .into_response(),
     }
 }
 
@@ -1280,6 +1350,7 @@ mod export_tests {
             auth: Arc::new(Auth::new("")),
             users,
             shares,
+            settings: SettingsStore::new(std::env::temp_dir()),
             web_root: String::new(),
         }
     }

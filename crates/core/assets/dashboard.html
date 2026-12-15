@@ -2124,7 +2124,11 @@
                         if (!hr.ok) continue;
                         const hd = await hr.json();
                         for (const h of hd.holds || []) {
-                            holds.push({ ...h, share_name: sh.name });
+                            holds.push({
+                                ...h,
+                                share_id: h.share_id || sid,
+                                share_name: sh.name,
+                            });
                         }
                     }
                     renderHoldsPanel(holds);
@@ -2196,6 +2200,11 @@ ${holds.length === 0 ? '<div class="panel-loading">No active delete holds.</div>
                     }
                     const { clients } = await r.json();
                     kcClients = clients || [];
+                    kcStatus = null;
+                    try {
+                        const sr = await api("GET", "/api/filesync/status");
+                        if (sr.ok) kcStatus = await sr.json();
+                    } catch (_) {}
                     try {
                         const ur = await api("GET", "/api/core/users");
                         if (ur.ok) {
@@ -2245,7 +2254,72 @@ ${holds.length === 0 ? '<div class="panel-loading">No active delete holds.</div>
                     if (selected && !opts.includes(selected)) opts.unshift(selected);
                     return `<option value="">— none —</option>` + opts.map((u) => `<option value="${escAttr(u)}"${u === selected ? " selected" : ""}>${esc(u)}</option>`).join("");
                 }
+                const statusShares = (kcStatus && kcStatus.shares) || [];
+                const allHolds = [];
+                for (const s of statusShares) {
+                    for (const h of s.holds || []) {
+                        allHolds.push({ ...h, share_name: s.name || s.share_id || s.id });
+                    }
+                }
+                function deviceStatusLabel(c) {
+                    if (c.status === "pending") return { label: "Pending approval", color: "var(--warn)" };
+                    if (c.status === "rejected") return { label: "Rejected", color: "var(--danger-lo)" };
+                    const hold = allHolds.find(
+                        (h) =>
+                            (h.fingerprint && h.fingerprint === c.fingerprint) ||
+                            (h.node_id && c.node_id && h.node_id === c.node_id),
+                    );
+                    if (hold) return { label: "Hold pending", color: "var(--warn)" };
+                    return { label: "Allowed", color: "var(--bh-hi)" };
+                }
+                function shareStatusLabel(s) {
+                    const label = s.status || (s.offline ? "Offline" : "Online");
+                    const offline =
+                        !!s.offline || String(label).toLowerCase().startsWith("offline");
+                    const color = offline
+                        ? "var(--danger-lo)"
+                        : label === "Connected" || label === "Online"
+                          ? "var(--bh-hi)"
+                          : "var(--warn)";
+                    return { label, offline, color };
+                }
+                const statusRows = statusShares
+                    .map((s) => {
+                        const st = shareStatusLabel(s);
+                        const kind = s.status !== undefined ? "Client folder" : "Server share";
+                        const holds = (s.holds || []).length || s.hold_count || 0;
+                        const detailBits = [];
+                        if (s.role) detailBits.push("role: " + s.role);
+                        if (s.local || (kind === "Client folder" && s.path))
+                            detailBits.push(esc(s.local || s.path));
+                        if (s.read_only) detailBits.push("read-only");
+                        if (s.detached) detailBits.push("detached");
+                        if (s.adopt_requested) detailBits.push("adopt requested");
+                        if (s.held_paths) detailBits.push(s.held_paths + " held path(s)");
+                        if (s.scan_incomplete) detailBits.push("scan incomplete");
+                        if (holds) detailBits.push(holds + " hold(s)");
+                        return `<tr>
+            <td>${esc(s.name || s.share_id || s.id || "—")}</td>
+            <td style="color:var(--lo)">${esc(kind)}</td>
+            <td><span style="color:${st.color};font-size:var(--fs-xs);font-weight:500;text-transform:uppercase;font-family:var(--mono)">${esc(st.label)}</span></td>
+            <td style="color:var(--lo)">${detailBits.join(" · ") || "—"}</td>
+        </tr>`;
+                    })
+                    .join("");
+                const syncStatusHtml = statusShares.length
+                    ? `
+<div class="sec-title" style="margin-top:1.25rem">Share &amp; Device Status</div>
+<div style="overflow-x:auto;margin-bottom:1.25rem">
+<table class="tbl">
+    <thead><tr><th>Share / Folder</th><th>Kind</th><th>Status</th><th>Details</th></tr></thead>
+    <tbody>${statusRows}</tbody>
+</table>
+</div>`
+                    : kcStatus
+                      ? `<div class="inline-msg" style="margin-bottom:1rem">No shares reported by filesync status.</div>`
+                      : "";
                 function clientRow(c, showApprove, showReject, showRemove) {
+                    const device = deviceStatusLabel(c);
                     const statusColor =
                         c.status === "allowed"
                             ? "var(--bh-hi)"
@@ -2255,6 +2329,10 @@ ${holds.length === 0 ? '<div class="panel-loading">No active delete holds.</div>
                     const bindCell = showApprove
                         ? `<select class="kc-bind-user" name="bound_user" data-kc-bind-user="${escAttr(c.fingerprint)}" aria-label="Bind user">${kcBindOptions(c.bound_user || "")}</select>`
                         : esc(c.bound_user || "—");
+                    const deviceExtra =
+                        device.label !== "Allowed"
+                            ? `<div style="color:${device.color};font-size:var(--fs-xs);font-family:var(--mono);margin-top:.15rem">${esc(device.label)}</div>`
+                            : "";
                     return `<tr>
             <td data-kc-name="${escAttr(c.fingerprint)}">${kcNameInner(c)}</td>
             <td class="mono" style="font-size:var(--fs-xs);color:var(--lo)" title="${esc(c.fingerprint)}">${esc(fpShort(c.fingerprint))}</td>
@@ -2262,7 +2340,7 @@ ${holds.length === 0 ? '<div class="panel-loading">No active delete holds.</div>
             <td style="color:var(--lo)">${fmtTs(c.first_seen_ms)}</td>
             <td style="color:var(--lo)">${fmtTs(c.last_seen_ms)}</td>
             <td style="color:var(--lo)">${bindCell}</td>
-            <td><span style="color:${statusColor};font-size:var(--fs-xs);font-weight:500;text-transform:uppercase;font-family:var(--mono)">${esc(c.status)}</span></td>
+            <td><span style="color:${statusColor};font-size:var(--fs-xs);font-weight:500;text-transform:uppercase;font-family:var(--mono)">${esc(c.status)}</span>${deviceExtra}</td>
             <td style="text-align:right;white-space:nowrap">
                 ${showApprove ? `<button class="btn btn-ok" style="font-size:.68rem" onclick="approveClient('${esc(c.fingerprint)}')">Approve</button>` : ""}
                 ${showReject ? `<button class="btn btn-err" style="font-size:.68rem" onclick="rejectClient('${esc(c.fingerprint)}')">Reject</button>` : ""}
@@ -2282,6 +2360,7 @@ ${holds.length === 0 ? '<div class="panel-loading">No active delete holds.</div>
     New clients require explicit approval before they can sync.
     The server certificate fingerprint is shown to new clients on first connection (TOFU).
 </p>
+${syncStatusHtml}
 
 ${
     pending.length > 0
@@ -2337,6 +2416,7 @@ ${
             const KC_NAME_MAX = 64;
             let kcClients = [];
             let kcUsers = [];
+            let kcStatus = null;
             // fingerprint -> { mode: "view" | "edit" | "saving", draft, error, note, noteKind, token }
             const kcNameUi = new Map();
             let kcRendering = false;

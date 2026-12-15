@@ -110,6 +110,26 @@ impl AppRegistry {
         })
     }
 
+    /// The framework config file path used to build this registry.
+    pub fn config_path(&self) -> &std::path::Path {
+        &self.config_path
+    }
+
+    /// Directory containing the framework config (per-user files live under
+    /// `<config_dir>/users`). If `config_path` itself is an existing directory
+    /// it is used directly.
+    pub fn config_dir(&self) -> std::path::PathBuf {
+        if self.config_path.is_dir() {
+            self.config_path.clone()
+        } else {
+            self.config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .to_path_buf()
+        }
+    }
+
     pub fn register(&self, app: Arc<dyn App>) -> Result<(), CoreError> {
         let manifest = app.manifest();
         let name = manifest.name;
