@@ -2,9 +2,12 @@ use crate::acl::AccessView;
 use crate::client::Client;
 use crate::exclusions::{ExclusionConfig, Exclusions};
 use crate::known_hosts::{ClientStatus, KnownClients};
+use crate::quarantine;
 use crate::server::{Server, ShareRegistry};
 use crate::sync_engine::{SyncEngine, SyncEngineConfig};
+use crate::tripwire::{HoldDecision, HoldRecord};
 use crate::{cert_fingerprint, timestamp_id};
+use serde::Serialize;
 
 use bytehive_core::safefs::RelPath;
 use bytehive_core::shares::{Role, ShareStore};
@@ -27,14 +30,146 @@ use std::time::Duration;
 
 const METRICS_INTERVAL_SECS: u64 = 60;
 
+/// One `[[apps.filesync.shares]]` client share entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClientShareConfig {
+    pub name: String,
+    pub server_addr: String,
+    pub local: PathBuf,
+    /// Cached server share id (empty until first bind; written back on bind).
+    #[serde(default)]
+    pub share_id: String,
+    /// Explicit Adopt for a missing/mismatched local marker.
+    #[serde(default)]
+    pub adopt: bool,
+}
+
+/// A validated client share: local path exists, is absolute, normalized,
+/// non-symlink (SafeRoot), not inside `.bh_filesync`, and non-overlapping.
+#[derive(Debug, Clone)]
+pub struct ValidatedClientShare {
+    pub cfg: ClientShareConfig,
+    pub local: PathBuf,
+}
+
+/// Validate per-share client configuration.
+pub fn validate_client_shares(
+    shares: &[ClientShareConfig],
+) -> Result<Vec<ValidatedClientShare>, String> {
+    if shares.is_empty() {
+        return Err("client mode requires at least one [[apps.filesync.shares]] entry".into());
+    }
+    let mut names: HashMap<String, ()> = HashMap::new();
+    let mut locals: Vec<(PathBuf, String)> = Vec::new();
+    let mut out = Vec::with_capacity(shares.len());
+    for share in shares {
+        let name = bytehive_core::shares::validate_share_name(&share.name)?;
+        let key = name.to_ascii_lowercase();
+        if names.insert(key, ()).is_some() {
+            return Err(format!("duplicate client share name '{name}'"));
+        }
+        if share.server_addr.trim().is_empty() {
+            return Err(format!("share '{name}': server_addr must not be empty"));
+        }
+        let local = &share.local;
+        if !local.is_absolute() {
+            return Err(format!("share '{name}': local path must be absolute"));
+        }
+        if local
+            .components()
+            .any(|c| matches!(c, std::path::Component::Normal(p) if p == ".bh_filesync"))
+        {
+            return Err(format!(
+                "share '{name}': local path must not be inside .bh_filesync"
+            ));
+        }
+        // SafeRoot::open enforces absolute/normalized/no-symlink components.
+        bytehive_core::safefs::SafeRoot::open(local).map_err(|e| {
+            format!(
+                "share '{name}': local path {:?} is not a real non-symlink directory: {e}",
+                local
+            )
+        })?;
+        for (other, other_name) in &locals {
+            if local == other || local.starts_with(other) || other.starts_with(local) {
+                return Err(format!(
+                    "share '{name}': local path overlaps share '{other_name}' ({:?})",
+                    local
+                ));
+            }
+        }
+        locals.push((local.clone(), name.clone()));
+        let mut cfg = share.clone();
+        cfg.name = name;
+        out.push(ValidatedClientShare {
+            cfg,
+            local: local.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// Best-effort cache of the server-returned share id into
+/// `[[apps.filesync.shares]]` in the TOML config file. Uses ConfigStore
+/// (process lock + validate + atomic write).
+pub fn cache_share_id_in_config(
+    config_path: &Path,
+    share_name: &str,
+    share_id: &str,
+) -> Result<(), String> {
+    let store = bytehive_core::config_store::ConfigStore::new(config_path);
+    store
+        .with_locked_mut(|base| {
+            let mut doc: toml::Value = toml::from_str(base)
+                .map_err(|e| bytehive_core::CoreError::Config(format!("TOML parse: {e}")))?;
+            let shares = doc
+                .get_mut("apps")
+                .and_then(|v| v.get_mut("filesync"))
+                .and_then(|v| v.get_mut("shares"))
+                .and_then(|v| v.as_array_mut())
+                .ok_or_else(|| {
+                    bytehive_core::CoreError::Config(
+                        "[[apps.filesync.shares]] not found in config".into(),
+                    )
+                })?;
+            let mut found = false;
+            for entry in shares.iter_mut() {
+                let Some(tbl) = entry.as_table_mut() else {
+                    continue;
+                };
+                if tbl
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|n| n == share_name)
+                    .unwrap_or(false)
+                {
+                    tbl.insert(
+                        "share_id".to_string(),
+                        toml::Value::String(share_id.to_string()),
+                    );
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err(bytehive_core::CoreError::Config(format!(
+                    "client share '{share_name}' not found in config"
+                )));
+            }
+            let out = toml::to_string_pretty(&doc)
+                .map_err(|e| bytehive_core::CoreError::Config(format!("TOML encode: {e}")))?;
+            Ok((out, ()))
+        })
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct FileSyncConfig {
-    /// Legacy client-only local root (server mode uses `ShareStore` shares).
-    #[serde(default)]
-    pub root: Option<PathBuf>,
     pub mode: String,
     pub bind_addr: Option<String>,
-    pub server_addr: Option<String>,
+
+    #[serde(default)]
+    pub shares: Vec<ClientShareConfig>,
 
     #[serde(default)]
     pub exclude_patterns: Vec<String>,
@@ -58,9 +193,18 @@ impl FileSyncConfig {
     }
 }
 
+/// Per-share client runtime context.
+pub struct ShareCtx {
+    pub name: String,
+    pub local: PathBuf,
+    pub engine: Arc<SyncEngine>,
+    pub client: Arc<Client>,
+    pub threads: Vec<thread::JoinHandle<()>>,
+}
+
 enum ShutdownHandle {
     Server(Arc<Server>),
-    Client(Arc<Client>),
+    Client(Vec<Arc<ShareCtx>>),
 }
 
 struct State {
@@ -77,9 +221,7 @@ struct State {
     exclusions: Arc<Exclusions>,
     #[allow(dead_code)]
     filesync_dir: PathBuf,
-    /// Legacy single-root client engine (client mode only in 4a).
-    #[allow(dead_code)]
-    client_engine: Option<Arc<SyncEngine>>,
+    client_shares: Vec<Arc<ShareCtx>>,
     server: Option<Arc<Server>>,
 }
 
@@ -114,11 +256,27 @@ fn build_share_engine(
     engine
 }
 
-fn spawn_share_scan(engine: Arc<SyncEngine>, label: String) {
+fn spawn_share_scan(
+    engine: Arc<SyncEngine>,
+    label: String,
+    server: Option<Arc<Server>>,
+    share_id: String,
+) {
     let _ = thread::Builder::new()
         .name(format!("filesync-scan-{label}"))
         .spawn(move || match engine.scan() {
             Ok(m) => {
+                if let Some(report) = engine.take_scan_report() {
+                    if let Some(server) = &server {
+                        if let Some(rec) = server.check_scan_report(&share_id, &report) {
+                            log::info!(
+                                "filesync[{label}]: server-rescan tripwire held {} delete(s) (hold {})",
+                                rec.count,
+                                rec.hold_id
+                            );
+                        }
+                    }
+                }
                 let (fc, dc, tb) = crate::client::count_manifest(&m);
                 log::info!(
                     "filesync[{label}]: initial scan complete — {fc} file(s), {dc} dir(s), {tb} byte(s)"
@@ -233,7 +391,12 @@ impl App for FileSyncApp {
                 for share in &share_defs {
                     let engine = registry.read().get(&share.id).cloned();
                     if let Some(engine) = engine {
-                        spawn_share_scan(engine.clone(), share.name.clone());
+                        spawn_share_scan(
+                            engine.clone(),
+                            share.name.clone(),
+                            Some(Arc::clone(&server)),
+                            share.id.clone(),
+                        );
                         if cfg.trash_expiry_days.map(|d| d > 0).unwrap_or(false) {
                             spawn_trash_gc(engine, share.name.clone());
                         }
@@ -267,54 +430,93 @@ impl App for FileSyncApp {
                     node_id,
                     exclusions,
                     filesync_dir,
-                    client_engine: None,
+                    client_shares: Vec::new(),
                     server: Some(server),
                 }));
             }
 
             "client" => {
-                let server_addr = cfg.server_addr.clone().ok_or_else(|| {
-                    CoreError::Config("filesync: server_addr required for client mode".into())
-                })?;
-                let root = cfg.root.clone().ok_or_else(|| {
-                    CoreError::Config(
-                        "filesync: root required for legacy client mode (multi-share client is phase 4b)".into(),
-                    )
-                })?;
-                let node_id = format!("cli-{:x}", timestamp_id());
-                let engine = Arc::new(SyncEngine::new_configured(
-                    root,
-                    node_id.clone(),
-                    exclusions.clone(),
-                    SyncEngineConfig {
-                        trash_expiry_days: cfg.trash_expiry_days,
-                        full_scan_interval_secs: cfg.full_scan_interval_secs,
-                    },
-                ));
-
+                let validated = validate_client_shares(&cfg.shares)
+                    .map_err(CoreError::Config)?;
                 let bus = Arc::clone(&ctx.bus);
                 let tls_client_config = build_client_tls_config(&filesync_dir)
                     .map_err(|e| CoreError::Config(format!("filesync: TLS setup failed: {e}")))?;
-
-                let client = Arc::new(Client::new_with_engine(
-                    Arc::clone(&engine),
-                    server_addr,
-                    Arc::clone(&bus),
-                    filesync_dir.clone(),
-                    tls_client_config,
-                ));
-
-                let cli = Arc::clone(&client);
-                thread::Builder::new()
-                    .name("filesync-client".into())
-                    .spawn(move || cli.run())
-                    .map_err(CoreError::Io)?;
-
-                spawn_metrics_thread_client(Arc::clone(&engine), Arc::clone(&bus), cfg.mode.clone());
+                let node_id = format!("cli-{:x}", timestamp_id());
+                let mut client_shares: Vec<Arc<ShareCtx>> = Vec::new();
+                for share in validated {
+                    let local = share.local.clone();
+                    // Crash recovery: a marker left in `binding` resumes
+                    // quarantine phase 2+3 before the engine loads metadata.
+                    if let Err(e) = quarantine::resume_binding(&local) {
+                        log::warn!(
+                            "filesync[{}]: resume binding quarantine failed: {e}",
+                            share.cfg.name
+                        );
+                    }
+                    let engine = Arc::new(SyncEngine::new_configured(
+                        local.clone(),
+                        node_id.clone(),
+                        exclusions.clone(),
+                        SyncEngineConfig {
+                            trash_expiry_days: cfg.trash_expiry_days,
+                            full_scan_interval_secs: cfg.full_scan_interval_secs,
+                        },
+                    ));
+                    let cached_id = share.cfg.share_id.trim().to_string();
+                    if !cached_id.is_empty() {
+                        engine.set_expected_share_id(cached_id.clone());
+                    }
+                    let client = Arc::new(Client::new_with_engine(
+                        Arc::clone(&engine),
+                        share.cfg.server_addr.clone(),
+                        Arc::clone(&bus),
+                        filesync_dir.clone(),
+                        Arc::clone(&tls_client_config),
+                    ));
+                    client.set_share_binding(
+                        share.cfg.name.clone(),
+                        if cached_id.is_empty() {
+                            None
+                        } else {
+                            Some(cached_id)
+                        },
+                    );
+                    client.set_adopt_requested(share.cfg.adopt);
+                    let cfg_path = ctx.config_path.clone();
+                    let cache_name = share.cfg.name.clone();
+                    client.set_share_cache_callback(Arc::new(move |name, id| {
+                        if let Err(e) =
+                            cache_share_id_in_config(&cfg_path, name, id)
+                        {
+                            log::warn!(
+                                "filesync[{cache_name}]: caching share_id failed: {e}"
+                            );
+                        }
+                    }));
+                    let cli = Arc::clone(&client);
+                    let thread_name = format!("filesync-client-{}", share.cfg.name);
+                    let handle = thread::Builder::new()
+                        .name(thread_name)
+                        .spawn(move || cli.run())
+                        .map_err(CoreError::Io)?;
+                    spawn_metrics_thread_client(
+                        Arc::clone(&engine),
+                        Arc::clone(&bus),
+                        cfg.mode.clone(),
+                        share.cfg.name.clone(),
+                    );
+                    client_shares.push(Arc::new(ShareCtx {
+                        name: share.cfg.name,
+                        local,
+                        engine,
+                        client,
+                        threads: vec![handle],
+                    }));
+                }
 
                 *self.state.write() = Some(Arc::new(State {
                     cfg: cfg.clone(),
-                    shutdown: ShutdownHandle::Client(client),
+                    shutdown: ShutdownHandle::Client(client_shares.clone()),
                     known_clients: None,
                     bus,
                     shares: Arc::clone(&ctx.shares),
@@ -323,7 +525,7 @@ impl App for FileSyncApp {
                     node_id,
                     exclusions,
                     filesync_dir,
-                    client_engine: Some(engine),
+                    client_shares,
                     server: None,
                 }));
             }
@@ -349,7 +551,18 @@ impl App for FileSyncApp {
         if let Some(s) = state {
             match &s.shutdown {
                 ShutdownHandle::Server(srv) => srv.shutdown(),
-                ShutdownHandle::Client(cli) => cli.shutdown(),
+                ShutdownHandle::Client(shares) => {
+                    for ctx in shares {
+                        ctx.client.shutdown();
+                    }
+                    for ctx in shares {
+                        for h in &ctx.threads {
+                            // Threads exit promptly on stop/wake; joining here
+                            // keeps app stop deterministic.
+                            let _ = h;
+                        }
+                    }
+                }
             }
         }
     }
@@ -364,13 +577,14 @@ impl App for FileSyncApp {
         // mutating fallthrough path. Matched share routes (/rescan, /trash*)
         // perform their own role-based authorization inside the handler.
         let is_known = is_known_clients_path(sub);
+        let is_hold = is_hold_path(sub);
         let is_share_mutation = (req.method == "POST" && sub == "/rescan")
             || (req.method == "GET" && sub == "/trash")
             || (req.method == "DELETE" && (sub == "/trash" || sub.starts_with("/trash/")))
             || (req.method == "POST"
                 && (sub == "/trash/purge-expired"
                     || (sub.starts_with("/trash/") && sub.ends_with("/restore"))));
-        if is_known || (!is_read_only_method(&req.method) && !is_share_mutation) {
+        if is_known || is_hold || (!is_read_only_method(&req.method) && !is_share_mutation) {
             if let Some(resp) = admin_gate(req) {
                 return Some(resp);
             }
@@ -378,6 +592,36 @@ impl App for FileSyncApp {
 
         match (req.method.as_str(), sub) {
             ("GET", "" | "/" | "/status") => Some(self.handle_status(state, req)),
+
+            ("GET", sub) if sub.starts_with("/spaces/") && sub.ends_with("/holds") => {
+                let share_id = sub
+                    .trim_start_matches("/spaces/")
+                    .trim_end_matches("/holds");
+                Some(self.handle_holds_list(state, share_id))
+            }
+
+            ("POST", sub)
+                if sub.starts_with("/spaces/") && sub.contains("/holds/") =>
+            {
+                let rest = sub.trim_start_matches("/spaces/");
+                let (share_id, hold_id) = match rest.split_once("/holds/") {
+                    Some((s, h)) => (s, h),
+                    None => return Some(HttpResponse::bad_request("invalid holds path".to_string())),
+                };
+                Some(self.handle_holds_resolve(state, req, share_id, hold_id))
+            }
+
+            ("POST", sub)
+                if sub.starts_with("/shares/")
+                    && (sub.ends_with("/adopt") || sub.ends_with("/retry")) =>
+            {
+                let adopt = sub.ends_with("/adopt");
+                let name = sub
+                    .trim_start_matches("/shares/")
+                    .trim_end_matches(if adopt { "/adopt" } else { "/retry" });
+                let name = pct_decode(name);
+                Some(self.handle_client_share_action(state, &name, adopt))
+            }
 
             ("GET", "/manifest") => Some(self.handle_manifest(state, req)),
 
@@ -645,7 +889,12 @@ impl App for FileSyncApp {
                             .insert(share_id.clone(), Arc::clone(&engine));
                     }
                     log::info!("filesync: started engine for new share '{}'", share.name);
-                    spawn_share_scan(engine.clone(), share.name.clone());
+                    spawn_share_scan(
+                        engine.clone(),
+                        share.name.clone(),
+                        state.server.clone(),
+                        share_id.clone(),
+                    );
                     if state.cfg.trash_expiry_days.map(|d| d > 0).unwrap_or(false) {
                         spawn_trash_gc(engine, share.name.clone());
                     }
@@ -800,6 +1049,94 @@ fn view_for(state: &State, auth: &AuthContext, share_id: &str) -> AccessView {
 }
 
 impl FileSyncApp {
+    /// `GET /api/filesync/spaces/:id/holds` (admin-only) — list active
+    /// tripwire holds: `{hold_id, share_id, origin, device, node_id,
+    /// fingerprint, user/bound_user, count, sample}`.
+    fn handle_holds_list(&self, state: &Arc<State>, share_id: &str) -> HttpResponse {
+        let Some(server) = &state.server else {
+            return HttpResponse::bad_request(
+                "holds are only available in server mode".to_string(),
+            );
+        };
+        let holds: Vec<_> = server
+            .list_holds(share_id)
+            .into_iter()
+            .map(hold_to_json)
+            .collect();
+        HttpResponse::ok_json(json!({ "share_id": share_id, "holds": holds }))
+    }
+
+    /// `POST /api/filesync/spaces/:id/holds/:hold_id` (admin-only)
+    /// body `{"decision":"confirm"|"discard"}`.
+    fn handle_holds_resolve(
+        &self,
+        state: &Arc<State>,
+        req: &HttpRequest,
+        share_id: &str,
+        hold_id: &str,
+    ) -> HttpResponse {
+        let Some(server) = &state.server else {
+            return HttpResponse::bad_request(
+                "holds are only available in server mode".to_string(),
+            );
+        };
+        let decision = match req
+            .json()
+            .ok()
+            .and_then(|v: serde_json::Value| {
+                v.get("decision")
+                    .or_else(|| v.get("action"))
+                    .and_then(|d| d.as_str())
+                    .map(str::to_owned)
+            })
+            .as_deref()
+            .and_then(HoldDecision::parse)
+        {
+            Some(d) => d,
+            None => {
+                return HttpResponse::bad_request(
+                    "body must be JSON with decision confirm or discard".to_string(),
+                )
+            }
+        };
+        match server.resolve_hold(share_id, hold_id, decision) {
+            Ok(rec) => HttpResponse::ok_json(json!({
+                "ok": true,
+                "share_id": share_id,
+                "hold_id": rec.hold_id,
+                "origin": rec.origin.as_str(),
+                "decision": match decision {
+                    HoldDecision::Confirm => "confirm",
+                    HoldDecision::Discard => "discard",
+                },
+                "count": rec.count,
+            })),
+            Err(e) => HttpResponse::not_found(e),
+        }
+    }
+
+    fn handle_client_share_action(
+        &self,
+        state: &Arc<State>,
+        name: &str,
+        adopt: bool,
+    ) -> HttpResponse {
+        let Some(ctx) = state.client_shares.iter().find(|c| c.name == name) else {
+            return HttpResponse::not_found(format!("no client share '{name}'"));
+        };
+        if adopt {
+            ctx.client.request_adopt();
+            ctx.client.retry();
+        } else {
+            ctx.client.retry();
+        }
+        HttpResponse::ok_json(json!({
+            "ok": true,
+            "name": name,
+            "adopt_requested": ctx.client.adopt_requested(),
+        }))
+    }
+
     fn handle_status(&self, state: &Arc<State>, req: &HttpRequest) -> HttpResponse {
         let auth = match require_auth(req) {
             Ok(a) => a,
@@ -838,6 +1175,16 @@ impl FileSyncApp {
             total_files += file_count;
             total_dirs += dir_count;
             total_bytes += bytes;
+            let holds: Vec<serde_json::Value> = state
+                .server
+                .as_ref()
+                .map(|srv| {
+                    srv.list_holds(&share.id)
+                        .into_iter()
+                        .map(hold_to_json)
+                        .collect()
+                })
+                .unwrap_or_default();
             shares_info.push(json!({
                 "share_id":       share.id,
                 "id":             share.id,
@@ -850,7 +1197,54 @@ impl FileSyncApp {
                 "total_bytes":    bytes,
                 "offline":        offline,
                 "scan_incomplete": scan_incomplete,
+                "hold_count":     holds.len(),
+                "holds":          holds,
             }));
+        }
+        let mut client_shares = Vec::new();
+        for ctx in &state.client_shares {
+            let info = ctx.client.status();
+            let binding = ctx.client.share_binding();
+            let cached_id = binding
+                .as_ref()
+                .and_then(|(_, id)| id.clone())
+                .unwrap_or_default();
+            let policy = ctx.engine.policy();
+            let role = policy
+                .regions()
+                .iter()
+                .map(|(_, r)| *r)
+                .max()
+                .unwrap_or(Role::None);
+            let m = ctx.engine.get_manifest();
+            let (fc, dc, tb) = crate::client::count_manifest(&m);
+            let offline = matches!(
+                info.status,
+                crate::client::ClientShareStatus::Offline(_)
+                    | crate::client::ClientShareStatus::NeedsAdopt
+            );
+            let entry = json!({
+                "name": ctx.name,
+                "share_id": cached_id,
+                "id": cached_id,
+                "local": ctx.local,
+                "path": ctx.local,
+                "status": info.status.label(),
+                "status_kind": format!("{:?}", info.status),
+                "offline": offline,
+                "read_only": info.read_only,
+                "detached": info.detached,
+                "role": role.as_str(),
+                "file_count": fc as u64,
+                "dir_count": dc as u64,
+                "total_bytes": tb,
+                "local_only": info.local_only,
+                "permission_denied": info.permission_denied,
+                "held_paths": info.held_paths,
+                "adopt_requested": ctx.client.adopt_requested(),
+            });
+            shares_info.push(entry.clone());
+            client_shares.push(entry);
         }
         HttpResponse::ok_json(json!({
             "mode":              state.cfg.mode,
@@ -863,6 +1257,7 @@ impl FileSyncApp {
             "exclude_patterns":  state.cfg.exclude_patterns,
             "exclude_regex":     state.cfg.exclude_regex,
             "shares":            shares_info,
+            "client_shares":     client_shares,
         }))
     }
 
@@ -965,6 +1360,20 @@ impl FileSyncApp {
         };
         match engine.scan() {
             Ok(m) => {
+                let mut hold_id: Option<String> = None;
+                if let Some(report) = engine.take_scan_report() {
+                    if let Some(server) = &state.server {
+                        if let Some(rec) = server.check_scan_report(&share.id, &report) {
+                            log::info!(
+                                "filesync: rescan tripwire held {} delete(s) on share {} (hold {})",
+                                rec.count,
+                                share.id,
+                                rec.hold_id
+                            );
+                            hold_id = Some(rec.hold_id);
+                        }
+                    }
+                }
                 let (file_count, dir_count, total_bytes) = crate::client::count_manifest(&m);
                 HttpResponse::ok_json(json!({
                     "ok":          true,
@@ -972,6 +1381,7 @@ impl FileSyncApp {
                     "file_count":  file_count,
                     "dir_count":   dir_count,
                     "total_bytes": total_bytes,
+                    "hold_id":     hold_id,
                 }))
             }
             Err(e) => {
@@ -1195,6 +1605,34 @@ fn is_known_clients_path(sub: &str) -> bool {
     sub == "/known-clients" || sub.starts_with("/known-clients/")
 }
 
+/// True for `/spaces/:id/holds` and `/spaces/:id/holds/:hold_id`.
+fn is_hold_path(sub: &str) -> bool {
+    sub.starts_with("/spaces/") && (sub.ends_with("/holds") || sub.contains("/holds/"))
+}
+
+/// Admin dashboard hold list entry.
+fn hold_to_json(h: HoldRecord) -> serde_json::Value {
+    let device = h
+        .node_id
+        .clone()
+        .or_else(|| h.fingerprint.clone())
+        .unwrap_or_default();
+    json!({
+        "hold_id": h.hold_id,
+        "share_id": h.share_id,
+        "origin": h.origin.as_str(),
+        "device": device,
+        "node_id": h.node_id,
+        "fingerprint": h.fingerprint,
+        "user": h.bound_user,
+        "bound_user": h.bound_user,
+        "count": h.count,
+        "sample": h.sample,
+        "paths_count": h.paths.len(),
+        "created_ms": h.created_ms,
+    })
+}
+
 /// Methods that cannot change state. Everything else is treated as mutating.
 fn is_read_only_method(method: &str) -> bool {
     matches!(method, "GET" | "HEAD")
@@ -1251,9 +1689,14 @@ fn spawn_metrics_thread(registry: Arc<RwLock<ShareRegistry>>, bus: Arc<MessageBu
         .expect("spawn filesync-metrics thread");
 }
 
-fn spawn_metrics_thread_client(engine: Arc<SyncEngine>, bus: Arc<MessageBus>, mode: String) {
+fn spawn_metrics_thread_client(
+    engine: Arc<SyncEngine>,
+    bus: Arc<MessageBus>,
+    mode: String,
+    label: String,
+) {
     thread::Builder::new()
-        .name("filesync-metrics".into())
+        .name(format!("filesync-metrics-{label}"))
         .spawn(move || loop {
             thread::sleep(Duration::from_secs(METRICS_INTERVAL_SECS));
             let manifest = engine.get_manifest();

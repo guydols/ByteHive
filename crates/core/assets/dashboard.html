@@ -1636,6 +1636,13 @@
                     </div>
                     <div
                         class="sb-item"
+                        id="nav-holds"
+                        onclick="selHolds()"
+                    >
+                        <span class="material-icons">pause_circle</span>Delete Holds
+                    </div>
+                    <div
+                        class="sb-item"
                         id="nav-known-clients"
                         onclick="selKnownClients()"
                     >
@@ -1708,6 +1715,7 @@
                 <div id="panel-groups" style="display: none"></div>
                 <div id="panel-apikeys" style="display: none"></div>
                 <div id="panel-known-clients" style="display: none"></div>
+                <div id="panel-holds" style="display: none"></div>
                 <div id="panel-events" style="display: none"></div>
             </div>
 
@@ -2007,6 +2015,7 @@
                     "panel-groups",
                     "panel-apikeys",
                     "panel-known-clients",
+                    "panel-holds",
                     "panel-events",
                 ].forEach((p) => {
                     const el = $(p);
@@ -2028,6 +2037,7 @@
                     "nav-groups",
                     "nav-apikeys",
                     "nav-known-clients",
+                    "nav-holds",
                     "nav-ov",
                     "nav-events",
                 ].forEach((id) => {
@@ -2079,6 +2089,98 @@
                 showPanel("panel-known-clients");
                 loadKnownClients();
                 closeSidebar();
+            }
+
+
+            function selHolds() {
+                selApp = null;
+                renderSidebar();
+                clearSecNav();
+                $("nav-holds").classList.add("active");
+                showPanel("panel-holds");
+                loadHolds();
+                closeSidebar();
+            }
+
+            async function loadHolds() {
+                const p = $("panel-holds");
+                p.innerHTML =
+                    '<div class="panel-loading"><span class="material-icons">hourglass_empty</span>Loading delete holds…</div>';
+                try {
+                    const sr = await api("GET", "/api/filebrowser/spaces-defs");
+                    if (!sr.ok) {
+                        p.innerHTML = `<div class="err-box">✗ ${esc(sr.status)}</div>`;
+                        return;
+                    }
+                    const sd = await sr.json();
+                    const shares = sd.shares || [];
+                    let holds = [];
+                    for (const sh of shares) {
+                        const sid = sh.share_id || sh.id;
+                        const hr = await api(
+                            "GET",
+                            `/api/filesync/spaces/${encodeURIComponent(sid)}/holds`,
+                        );
+                        if (!hr.ok) continue;
+                        const hd = await hr.json();
+                        for (const h of hd.holds || []) {
+                            holds.push({ ...h, share_name: sh.name });
+                        }
+                    }
+                    renderHoldsPanel(holds);
+                } catch (e) {
+                    p.innerHTML = `<div class="err-box">✗ ${esc(e.message)}</div>`;
+                }
+            }
+
+            function renderHoldsPanel(holds) {
+                const p = $("panel-holds");
+                const rows = holds
+                    .map((h) => {
+                        const sample = (h.sample || [])
+                            .slice(0, 5)
+                            .map((x) => `<span class="mono">${esc(x)}</span>`)
+                            .join(", ");
+                        return `<tr>
+            <td>${esc(h.share_name || h.share_id)}</td>
+            <td class="mono">${esc(h.origin)}</td>
+            <td>${esc(h.device || "—")}<div class="mono" style="font-size:var(--fs-xs);color:var(--lo)">${esc(h.user || "—")}</div></td>
+            <td class="mono">${esc(h.count)}</td>
+            <td style="max-width:26rem;overflow-wrap:anywhere">${sample || "—"}</td>
+            <td style="text-align:right;white-space:nowrap">
+                <button class="btn btn-ok" style="font-size:.68rem" onclick="resolveHold('${escAttr(h.share_id)}','${escAttr(h.hold_id)}','confirm')">Confirm</button>
+                <button class="btn btn-err" style="font-size:.68rem" onclick="resolveHold('${escAttr(h.share_id)}','${escAttr(h.hold_id)}','discard')">Discard</button>
+            </td>
+        </tr>`;
+                    })
+                    .join("");
+                p.innerHTML = `
+<div class="sec-panel-title">
+    <span class="material-icons">pause_circle</span> Delete Holds
+    <span class="spacer"></span>
+    <button class="btn btn-ghost" onclick="loadHolds()"><span class="material-icons">refresh</span> Refresh</button>
+</div>
+<p style="font-size:var(--fs-sm);color:var(--muted);margin-bottom:1.25rem;line-height:1.55;max-width:52rem">
+    A tripwire hold pauses only deletes while the rest of the share keeps syncing.
+    Clients cannot resolve holds; confirm to propagate the deletes or discard to forget them
+    (clients then re-upload / re-download normally).
+</p>
+${holds.length === 0 ? '<div class="panel-loading">No active delete holds.</div>' : `<table class="tbl"><thead><tr><th>Share</th><th>Origin</th><th>Device / User</th><th>Deletes</th><th>Sample</th><th></th></tr></thead><tbody>${rows}</tbody></table>`}`;
+            }
+
+            async function resolveHold(shareId, holdId, decision) {
+                const verb = decision === "confirm" ? "Confirm (propagate)" : "Discard (forget)";
+                if (!confirm(`${verb} hold ${holdId.slice(0, 12)}…?`)) return;
+                const r = await api(
+                    "POST",
+                    `/api/filesync/spaces/${encodeURIComponent(shareId)}/holds/${encodeURIComponent(holdId)}`,
+                    { decision },
+                );
+                if (!r.ok) {
+                    const err = await r.json().catch(() => ({}));
+                    alert("Hold resolution failed: " + (err.error || r.status));
+                }
+                loadHolds();
             }
 
             async function loadKnownClients() {

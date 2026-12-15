@@ -1596,6 +1596,11 @@
                 title="Select share"
                 style="margin-right:.5rem;background:var(--bg2);color:var(--text);border:1px solid var(--bd);border-radius:4px;padding:.2rem .4rem;max-width:180px"
             ></select>
+            <span
+                id="hold-status"
+                style="display:none;margin-right:.5rem;font-size:.72rem;color:var(--warn, #ffc53d)"
+                title="Tripwire delete hold waiting for admin resolution"
+            ></span>
             <span id="search-spinner" class="material-icons" aria-hidden="true"
                 >autorenew</span
             >
@@ -2269,8 +2274,45 @@
                     if (shares.length) {
                         currentShare = shares[0].share_id || shares[0].id;
                         picker.value = currentShare;
+                        refreshHoldStatus();
                     }
                 } catch (_) {}
+            }
+            async function refreshHoldStatus() {
+                const el = document.getElementById("hold-status");
+                if (!el) return;
+                if (!currentShare) {
+                    el.style.display = "none";
+                    return;
+                }
+                try {
+                    const r = await window.fetch(
+                        "/api/filesync/spaces/" +
+                            encodeURIComponent(currentShare) +
+                            "/holds",
+                    );
+                    if (!r.ok) {
+                        el.style.display = "none";
+                        return;
+                    }
+                    const d = await r.json();
+                    const holds = d.holds || [];
+                    if (holds.length) {
+                        const total = holds.reduce(
+                            (n, h) => n + (h.count || 0),
+                            0,
+                        );
+                        el.textContent =
+                            "⏸ " +
+                            total +
+                            " delete(s) held — waiting for admin";
+                        el.style.display = "inline";
+                    } else {
+                        el.style.display = "none";
+                    }
+                } catch (_) {
+                    el.style.display = "none";
+                }
             }
             function onShareChange(value) {
                 currentShare = value || "";
@@ -2278,6 +2320,7 @@
                 treeExpanded.clear();
                 currentPath = "";
                 selected.clear();
+                refreshHoldStatus();
                 navTo("");
             }
             let currentPath = "",

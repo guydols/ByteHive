@@ -24,6 +24,21 @@ pub const LEDGER_FILE_NAME: &str = "deletion-ledger.json";
 /// Default time-to-live for tombstones: 90 days in milliseconds.
 pub const DELETION_LEDGER_TTL_MS: u64 = 90 * 24 * 60 * 60 * 1000;
 
+/// How a tombstone was recorded (persisted, wire-compatible via default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TombstoneOrigin {
+    /// Legacy/unspecified delete (normal propagation).
+    #[default]
+    Other,
+    /// Full rescan detected the deletion.
+    Rescan,
+    /// Live watcher detected the deletion (excluded from tripwire counts).
+    LiveWatcher,
+    /// Held by a client/server tripwire until admin resolution.
+    Held,
+}
+
 /// A single deletion tombstone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tombstone {
@@ -32,6 +47,14 @@ pub struct Tombstone {
     pub deleter_node: String,
     pub prev_hash: Option<String>,
     pub prev_mtime_ms: Option<u64>,
+    /// Record-time origin tag; excluded from serde output when default so
+    /// existing ledger files keep loading unchanged.
+    #[serde(default, skip_serializing_if = "is_default_origin")]
+    pub origin: TombstoneOrigin,
+}
+
+fn is_default_origin(o: &TombstoneOrigin) -> bool {
+    matches!(o, TombstoneOrigin::Other)
 }
 
 impl Tombstone {
@@ -48,7 +71,13 @@ impl Tombstone {
             deleter_node,
             prev_hash,
             prev_mtime_ms,
+            origin: TombstoneOrigin::Other,
         }
+    }
+
+    pub fn with_origin(mut self, origin: TombstoneOrigin) -> Self {
+        self.origin = origin;
+        self
     }
 }
 
@@ -186,6 +215,26 @@ impl DeletionLedger {
         prev_hash: Option<String>,
         prev_mtime_ms: Option<u64>,
     ) {
+        self.record_with_origin(
+            path,
+            deleted_at_ms,
+            deleter_node,
+            prev_hash,
+            prev_mtime_ms,
+            TombstoneOrigin::Other,
+        );
+    }
+
+    /// Like [`Self::record`] with a record-time origin tag.
+    pub fn record_with_origin(
+        &mut self,
+        path: PathBuf,
+        deleted_at_ms: u64,
+        deleter_node: String,
+        prev_hash: Option<String>,
+        prev_mtime_ms: Option<u64>,
+        origin: TombstoneOrigin,
+    ) {
         if self.is_superseded(&path, deleted_at_ms) {
             return;
         }
@@ -195,7 +244,8 @@ impl DeletionLedger {
             deleter_node,
             prev_hash,
             prev_mtime_ms,
-        );
+        )
+        .with_origin(origin);
         match self.entries.get(&path) {
             Some(existing) if existing.deleted_at_ms >= deleted_at_ms => {}
             _ => {
@@ -294,6 +344,54 @@ impl DeletionLedger {
     /// Returns the removed tombstone, if any.
     pub fn remove(&mut self, path: &Path) -> Option<Tombstone> {
         self.entries.remove(path)
+    }
+
+    /// Drop tombstones and live-action records at or under `prefix` without
+    /// creating new tombstones (narrowing / tripwire discard).
+    pub fn forget_under(&mut self, prefix: &Path) -> usize {
+        let before = self.entries.len() + self.alive.len();
+        self.entries
+            .retain(|p, _| !(p == prefix || p.starts_with(prefix)));
+        self.alive
+            .retain(|p, _| !(p == prefix || p.starts_with(prefix)));
+        before - (self.entries.len() + self.alive.len())
+    }
+
+    /// Drop tombstones/live records for exact paths or prefixes in `paths`.
+    pub fn forget_paths(&mut self, paths: &[PathBuf]) -> usize {
+        let mut removed = 0usize;
+        for p in paths {
+            removed += self.forget_under(p);
+        }
+        removed
+    }
+
+    /// Tombstone paths recorded with a given origin.
+    pub fn paths_with_origin(&self, origin: TombstoneOrigin) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self
+            .entries
+            .values()
+            .filter(|t| t.origin == origin)
+            .map(|t| t.path.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Change the origin tag on all tombstones at/under `paths`.
+    pub fn set_origin(&mut self, paths: &[PathBuf], origin: TombstoneOrigin) -> usize {
+        let mut changed = 0usize;
+        for t in self.entries.values_mut() {
+            if paths
+                .iter()
+                .any(|p| t.path == *p || t.path.starts_with(p))
+                && t.origin != origin
+            {
+                t.origin = origin;
+                changed += 1;
+            }
+        }
+        changed
     }
 
     /// Borrow the tombstone for `path`, if any.

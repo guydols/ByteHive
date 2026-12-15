@@ -103,6 +103,18 @@ impl ManifestCache {
         Self::new()
     }
 
+    /// Drop cached entries at or under `prefix` (narrowing/forget).
+    pub fn remove_under(&mut self, prefix: &Path) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|p, _| !(p == prefix || p.starts_with(prefix)));
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.dirty = true;
+        }
+        removed
+    }
+
     /// Persist atomically (write `<file>.tmp` then rename), creating
     /// `<root>/.bh_filesync` if needed. Skips the write entirely when
     /// nothing changed since load/last save.

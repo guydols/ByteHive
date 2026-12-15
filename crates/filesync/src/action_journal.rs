@@ -436,6 +436,55 @@ impl ActionJournal {
         Ok(())
     }
 
+    /// Drop all pending entries at or under `prefix` (narrowing / tripwire
+    /// discard / permission-denied ack) and rewrite the journal. Returns the
+    /// number of entries removed. No tombstone is created.
+    pub fn forget_prefix(&self, prefix: &Path) -> io::Result<usize> {
+        let mut st = self.state.lock();
+        let victims: Vec<u64> = st
+            .entries
+            .values()
+            .filter(|e| {
+                e.path == prefix
+                    || e.path.starts_with(prefix)
+                    || matches!(&e.op, JournalOp::Rename { to } if to == prefix || to.starts_with(prefix))
+            })
+            .map(|e| e.seq)
+            .collect();
+        let removed = victims.len();
+        for seq in victims {
+            st.remove(seq);
+        }
+        if removed > 0 {
+            write_compacted(self, &mut st)?;
+        }
+        Ok(removed)
+    }
+
+    /// Drop exact pending entries for `paths` (plus anything under them).
+    pub fn forget_paths(&self, paths: &[PathBuf]) -> io::Result<usize> {
+        let mut total = 0usize;
+        for p in paths {
+            total += self.forget_prefix(p)?;
+        }
+        Ok(total)
+    }
+
+    /// Drop every pending entry (quarantine reset) and rewrite the journal.
+    pub fn clear_all(&self) -> io::Result<usize> {
+        let mut st = self.state.lock();
+        let removed = st.entries.len();
+        st.entries.clear();
+        st.by_path.clear();
+        st.by_to.clear();
+        st.acked = 0;
+        st.next_seq = 1;
+        if removed > 0 || st.lines_on_disk > 0 {
+            write_compacted(self, &mut st)?;
+        }
+        Ok(removed)
+    }
+
     /// Mark entries up to and including `upto_seq` as delivered and applied
     /// by the peer. Entries recorded after the batch started survive.
     pub fn ack(&self, upto_seq: u64) -> io::Result<()> {

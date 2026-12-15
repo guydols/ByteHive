@@ -5,13 +5,22 @@ use std::path::PathBuf;
 
 pub const APP_NAME: &str = "bytehive-filesync";
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct GuiConfig {
+/// One configured client share in the GUI (`[[shares]]`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuiShareConfig {
+    pub name: String,
     pub server_addr: String,
+    pub local: PathBuf,
+    #[serde(default)]
+    pub share_id: String,
+    #[serde(default)]
+    pub adopt: bool,
+}
 
-    pub sync_root: PathBuf,
-
-    pub auth_token: String,
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct GuiConfig {
+    #[serde(default)]
+    pub shares: Vec<GuiShareConfig>,
 
     #[serde(default)]
     pub exclude_patterns: Vec<String>,
@@ -52,8 +61,39 @@ impl GuiConfig {
     }
 
     pub fn is_complete(&self) -> bool {
-        !self.server_addr.is_empty()
-            && !self.sync_root.as_os_str().is_empty()
-            && !self.auth_token.is_empty()
+        !self.shares.is_empty()
+            && self.shares.iter().all(|s| {
+                !s.name.trim().is_empty()
+                    && !s.server_addr.trim().is_empty()
+                    && !s.local.as_os_str().is_empty()
+            })
+    }
+
+    pub fn primary_local(&self) -> Option<&PathBuf> {
+        self.shares.first().map(|s| &s.local)
+    }
+}
+
+impl GuiShareConfig {
+    pub fn to_app_config(&self) -> crate::app::ClientShareConfig {
+        crate::app::ClientShareConfig {
+            name: self.name.clone(),
+            server_addr: self.server_addr.clone(),
+            local: self.local.clone(),
+            share_id: self.share_id.clone(),
+            adopt: self.adopt,
+        }
+    }
+}
+
+impl From<&crate::app::ClientShareConfig> for GuiShareConfig {
+    fn from(c: &crate::app::ClientShareConfig) -> Self {
+        Self {
+            name: c.name.clone(),
+            server_addr: c.server_addr.clone(),
+            local: c.local.clone(),
+            share_id: c.share_id.clone(),
+            adopt: c.adopt,
+        }
     }
 }

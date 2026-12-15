@@ -1,9 +1,10 @@
 use crate::action_journal::ActionJournal;
 use crate::bundler;
 use crate::exclusions::Exclusions;
-use crate::ledger::{now_ms, DeletionLedger, Tombstone, DELETION_LEDGER_TTL_MS};
+use crate::ledger::{now_ms, DeletionLedger, Tombstone, TombstoneOrigin, DELETION_LEDGER_TTL_MS};
 use crate::manifest;
 use crate::manifest_cache::ManifestCache;
+use crate::policy::PathPolicy;
 use crate::protocol::FILE_STABILITY_MS;
 use crate::protocol::*;
 use crate::transport::Connection;
@@ -128,6 +129,20 @@ pub struct SyncEngineConfig {
     pub full_scan_interval_secs: Option<u64>,
 }
 
+/// Result of comparing the pre-scan manifest with a finished scan, used by
+/// the tripwire (callers `take_scan_report()` after a scan).
+#[derive(Debug, Clone, Default)]
+pub struct ScanTripwireReport {
+    /// Number of entries in the pre-scan manifest (threshold denominator).
+    pub pre_manifest_entries: u64,
+    /// Paths removed by the scan, excluding paths already tagged by the live
+    /// watcher at record time.
+    pub deleted_paths: Vec<PathBuf>,
+    /// Pre-scan metadata for the removed paths (used to avoid resurrecting
+    /// held deletes on the wire).
+    pub removed_entries: Vec<(PathBuf, FileMetadata)>,
+}
+
 pub struct SyncEngine {
     root: PathBuf,
     node_id: String,
@@ -146,6 +161,9 @@ pub struct SyncEngine {
     live_capture: Mutex<bool>,
     expected_share_id: RwLock<Option<String>>,
     scan_incomplete: AtomicBool,
+    policy: RwLock<PathPolicy>,
+    live_delete_tags: RwLock<HashSet<PathBuf>>,
+    scan_report: Mutex<Option<ScanTripwireReport>>,
 }
 
 /// Validate a share-relative path for engine use: normal components only,
@@ -327,6 +345,9 @@ impl SyncEngine {
             live_capture: Mutex::new(false),
             expected_share_id: RwLock::new(None),
             scan_incomplete: AtomicBool::new(false),
+            policy: RwLock::new(PathPolicy::default()),
+            live_delete_tags: RwLock::new(HashSet::new()),
+            scan_report: Mutex::new(None),
         }
     }
 
@@ -334,6 +355,34 @@ impl SyncEngine {
     /// When set, a missing/binding/mismatched marker makes scans fail offline.
     pub fn set_expected_share_id(&self, share_id: impl Into<String>) {
         *self.expected_share_id.write() = Some(share_id.into());
+    }
+
+    /// Install the per-share path policy (from `ShareBound`/`AccessChanged`).
+    pub fn set_policy(&self, policy: PathPolicy) {
+        *self.policy.write() = policy;
+    }
+
+    pub fn policy(&self) -> PathPolicy {
+        self.policy.read().clone()
+    }
+
+    pub fn can_write(&self, path: &Path) -> bool {
+        self.policy.read().can_write(path)
+    }
+
+    /// Tag a path as deleted by the live watcher at record time (excluded
+    /// from rescan tripwire counts).
+    pub fn tag_live_delete(&self, path: &Path) {
+        self.live_delete_tags.write().insert(path.to_path_buf());
+    }
+
+    pub fn live_delete_tags(&self) -> HashSet<PathBuf> {
+        self.live_delete_tags.read().clone()
+    }
+
+    /// Take the report produced by the most recent scan, if any.
+    pub fn take_scan_report(&self) -> Option<ScanTripwireReport> {
+        self.scan_report.lock().take()
     }
 
     /// True when the last scan saw unreadable subdirectories (carried over).
@@ -524,6 +573,9 @@ impl SyncEngine {
             live_capture: Mutex::new(false),
             expected_share_id: RwLock::new(self.expected_share_id.read().clone()),
             scan_incomplete: AtomicBool::new(self.scan_incomplete.load(Ordering::Relaxed)),
+            policy: RwLock::new(self.policy.read().clone()),
+            live_delete_tags: RwLock::new(self.live_delete_tags.read().clone()),
+            scan_report: Mutex::new(None),
         }
     }
 
@@ -660,12 +712,14 @@ impl SyncEngine {
         // Offline guard: marker must be valid (binding/mismatch/corrupt, and
         // missing when a share id is expected => Offline, keep manifest).
         self.verify_marker_for_scan()?;
+        let old_manifest = self.manifest.read().clone();
         // Offline guard: if the share root disappeared, was unmounted, is a
         // symlink or is unreadable, fail the scan and keep the previous
         // manifest. Never let an empty result diff into mass deletions.
         let safe = SafeRoot::open(&self.root)?;
         safe.read_dir_root()?;
         let cache = ManifestCache::load(&self.root);
+        let prior_cache_for_tripwire = cache.clone();
         let (mut m, mut updated, stats) = manifest::build_manifest(
             &self.root,
             &self.node_id,
@@ -717,6 +771,63 @@ impl SyncEngine {
             stats.cache_hits,
             stats.cache_misses,
         );
+        // Tripwire scan report: deletes only (paths in the pre-scan manifest
+        // that disappeared), excluding paths the live watcher already tagged
+        // at record time. On a fresh engine (restart) the persisted
+        // manifest cache supplies the pre-scan baseline so deletes that
+        // happened while down are still re-detected.
+        let mut baseline = old_manifest.clone();
+        if baseline.files.is_empty() && !prior_cache_for_tripwire.entries.is_empty() {
+            for (p, e) in prior_cache_for_tripwire.entries.iter() {
+                let mut hash = [0u8; 32];
+                if e.hash.len() == 64 {
+                    for i in 0..32 {
+                        if let Ok(b) = u8::from_str_radix(&e.hash[i * 2..i * 2 + 2], 16) {
+                            hash[i] = b;
+                        }
+                    }
+                }
+                baseline.files.insert(
+                    p.clone(),
+                    FileMetadata {
+                        rel_path: p.clone(),
+                        size: e.size,
+                        hash,
+                        modified_ms: (e.mtime_s.max(0) as u64) * 1000
+                            + (e.mtime_ns / 1_000_000) as u64,
+                        change_sequence: 0,
+                        is_dir: false,
+                    },
+                );
+            }
+        }
+        let live_tags = self.live_delete_tags.read().clone();
+        let mut deleted_paths: Vec<PathBuf> = Vec::new();
+        let mut removed_entries: Vec<(PathBuf, FileMetadata)> = Vec::new();
+        for (p, meta) in baseline.files.iter() {
+            if m.files.contains_key(p) {
+                continue;
+            }
+            let tagged = live_tags
+                .iter()
+                .any(|t| p == t || p.starts_with(t));
+            if !tagged {
+                deleted_paths.push(p.clone());
+                removed_entries.push((p.clone(), meta.clone()));
+            }
+        }
+        deleted_paths.sort();
+        removed_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        *self.scan_report.lock() = Some(ScanTripwireReport {
+            pre_manifest_entries: baseline.files.len() as u64,
+            deleted_paths,
+            removed_entries,
+        });
+        // Drop live-delete tags for paths that reappeared.
+        {
+            let mut tags = self.live_delete_tags.write();
+            tags.retain(|t| !m.files.contains_key(t));
+        }
         *self.manifest.write() = m.clone();
         // Cheap upkeep (persisted only when entries actually expire).
         self.prune_ledger();
@@ -795,15 +906,20 @@ impl SyncEngine {
     /// Journal one watcher event as a user action, stamped with receipt time.
     pub fn capture_fs_event(&self, event: FsEvent) {
         let now = now_ms();
+        let policy = self.policy.read().clone();
         let result = match event {
             FsEvent::Changed(p) | FsEvent::WriteComplete(p) => {
-                if self.is_suppressed(&p) || self.is_excluded(&p) {
+                if self.is_suppressed(&p) || self.is_excluded(&p) || !policy.can_write(&p) {
                     return;
                 }
                 self.journal.upsert(p, now)
             }
             FsEvent::Deleted(p) => {
                 if self.is_delete_suppressed(&p) || self.is_excluded(&p) {
+                    return;
+                }
+                self.tag_live_delete(&p);
+                if !policy.can_write(&p) {
                     return;
                 }
                 self.journal.delete(p, now)
@@ -813,6 +929,8 @@ impl SyncEngine {
                     || self.is_suppressed(&to)
                     || self.is_excluded(&from)
                     || self.is_excluded(&to)
+                    || !policy.can_write(&from)
+                    || !policy.can_write(&to)
                 {
                     return;
                 }
@@ -850,17 +968,176 @@ impl SyncEngine {
         prev_hash: Option<String>,
         prev_mtime_ms: Option<u64>,
     ) {
+        self.record_delete_with_origin(
+            path,
+            deleted_at_ms,
+            deleter,
+            prev_hash,
+            prev_mtime_ms,
+            TombstoneOrigin::Other,
+        );
+    }
+
+    pub fn record_delete_with_origin(
+        &self,
+        path: PathBuf,
+        deleted_at_ms: u64,
+        deleter: &str,
+        prev_hash: Option<String>,
+        prev_mtime_ms: Option<u64>,
+        origin: TombstoneOrigin,
+    ) {
         self.ledger_mut(|l| {
-            l.record(
+            l.record_with_origin(
                 path,
                 deleted_at_ms,
                 deleter.to_string(),
                 prev_hash,
                 prev_mtime_ms,
+                origin,
             );
             true
         });
         self.flush_ledger();
+    }
+
+    /// Record a batch of held tombstones (one flush) with `origin`.
+    pub fn record_deletes_batch(
+        &self,
+        entries: &[(PathBuf, Option<String>, Option<u64>)],
+        deleted_at_ms: u64,
+        deleter: &str,
+        origin: TombstoneOrigin,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        self.ledger_mut(|l| {
+            for (path, prev_hash, prev_mtime_ms) in entries {
+                l.record_with_origin(
+                    path.clone(),
+                    deleted_at_ms,
+                    deleter.to_string(),
+                    prev_hash.clone(),
+                    *prev_mtime_ms,
+                    origin,
+                );
+            }
+            true
+        });
+        self.flush_ledger();
+    }
+
+    /// All ledger tombstones recorded with `origin` (sorted).
+    pub fn tombstone_paths_with_origin(&self, origin: TombstoneOrigin) -> Vec<PathBuf> {
+        self.ledger.read().paths_with_origin(origin)
+    }
+
+    /// Held tombstone infos `(path, prev_hash, prev_mtime_ms)`.
+    pub fn held_tombstone_infos(&self) -> Vec<(PathBuf, Option<String>, Option<u64>)> {
+        let l = self.ledger.read();
+        let mut out: Vec<(PathBuf, Option<String>, Option<u64>)> = l
+            .iter()
+            .filter(|(_, t)| t.origin == TombstoneOrigin::Held)
+            .map(|(p, t)| (p.clone(), t.prev_hash.clone(), t.prev_mtime_ms))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// True when `path` is covered by a held tripwire tombstone.
+    pub fn is_path_held(&self, path: &Path) -> bool {
+        let l = self.ledger.read();
+        let held = l.iter().any(|(p, t)| {
+            t.origin == TombstoneOrigin::Held
+                && (path == p.as_path()
+                    || path.starts_with(p)
+                    || p.starts_with(path))
+        });
+        held
+    }
+
+    /// Ledger DTOs excluding tombstones held by a tripwire (`origin=Held`).
+    pub fn ledger_entries_unheld(&self) -> Vec<TombstoneDto> {
+        let held: HashSet<PathBuf> = self
+            .ledger
+            .read()
+            .paths_with_origin(TombstoneOrigin::Held)
+            .into_iter()
+            .collect();
+        self.ledger_entries()
+            .into_iter()
+            .filter(|e| e.alive || !held.contains(&e.path))
+            .collect()
+    }
+
+    /// Change origin of held tombstones to `origin` (release on confirm).
+    pub fn set_tombstone_origin(&self, paths: &[PathBuf], origin: TombstoneOrigin) -> usize {
+        let n = self.ledger.write().set_origin(paths, origin);
+        if n > 0 {
+            self.ledger_dirty.store(true, Ordering::SeqCst);
+            self.flush_ledger();
+        }
+        n
+    }
+
+    /// Remove tombstones/live records at/under `paths` with no tombstones.
+    pub fn forget_ledger_paths(&self, paths: &[PathBuf]) -> usize {
+        let n = self.ledger.write().forget_paths(paths);
+        if n > 0 {
+            self.ledger_dirty.store(true, Ordering::SeqCst);
+            self.flush_ledger();
+        }
+        n
+    }
+
+    /// Drop non-tombstone metadata at/under `prefix` (manifest, manifest
+    /// cache, ledger, action journal) without deleting local files and
+    /// without recording any tombstones (AccessChanged narrowing / Discard).
+    pub fn forget_prefix(&self, prefix: &Path) -> usize {
+        let mut removed = 0usize;
+        {
+            let mut m = self.manifest.write();
+            let before = m.files.len();
+            m.files
+                .retain(|p, _| !(p == prefix || p.starts_with(prefix)));
+            removed += before - m.files.len();
+        }
+        let mut cache = ManifestCache::load(&self.root);
+        removed += cache.remove_under(prefix);
+        let _ = cache.save_atomic(&self.root);
+        removed += self.forget_ledger_paths(&[prefix.to_path_buf()]);
+        if let Ok(n) = self.journal.forget_prefix(prefix) {
+            removed += n;
+        }
+        if removed > 0 {
+            self.ledger_dirty.store(false, Ordering::SeqCst);
+        }
+        removed
+    }
+
+    pub fn forget_paths(&self, paths: &[PathBuf]) -> usize {
+        let mut total = 0usize;
+        for p in paths {
+            total += self.forget_prefix(p);
+        }
+        total
+    }
+
+    /// Drop in-memory metadata and journal entries after a local quarantine
+    /// (marker adoption). The on-disk files were moved by `quarantine`.
+    pub fn reset_local_state(&self) {
+        *self.manifest.write() = Manifest {
+            files: HashMap::new(),
+            node_id: self.node_id.clone(),
+        };
+        *self.ledger.write() = DeletionLedger::new();
+        self.ledger_dirty.store(false, Ordering::SeqCst);
+        let _ = self.journal.clear_all();
+        self.suppressed.write().clear();
+        self.suppressed_deletes.write().clear();
+        self.live_delete_tags.write().clear();
+        *self.scan_report.lock() = None;
     }
 
     /// Merge remote ledger entries and persist. Live records (`alive`) are
@@ -1045,6 +1322,12 @@ impl SyncEngine {
     }
 
     pub fn send_paths(&self, paths: &[PathBuf], conn: &Arc<Connection>) -> std::io::Result<()> {
+        let policy = self.policy.read().clone();
+        let paths: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| policy.can_write(p))
+            .cloned()
+            .collect();
         if paths.is_empty() {
             return Ok(());
         }
@@ -1165,7 +1448,24 @@ impl SyncEngine {
                 fd.metadata.modified_ms,
             );
 
-            if !fd.metadata.is_dir {
+            let read_only = !self.policy.read().can_write(&fd.metadata.rel_path);
+            if !fd.metadata.is_dir && read_only {
+                // Server-wins for paths below Editor: a differing local file is
+                // moved to `<root>/.bh_filesync/trash` before the server copy
+                // is written. Local-only files are never touched (not in the
+                // incoming bundle). Local deletes simply re-download.
+                if matches!(safe.kind(&rp)?, Some(EntryKind::File)) {
+                    let local_hash = hash_file_safe(&safe, &rp);
+                    if local_hash != Some(fd.metadata.hash) {
+                        self.trash_manager.move_to_trash_rel(&fd.metadata.rel_path, &self.node_id);
+                        log::info!(
+                            "policy: read-only {:?} diverged — local copy moved to trash, server wins",
+                            fd.metadata.rel_path
+                        );
+                    }
+                }
+            }
+            if !fd.metadata.is_dir && !read_only {
                 if let Some(_ancestor_hash) =
                     self.detect_conflict(&safe, &fd.metadata.rel_path, &rp, &fd.metadata.hash)
                 {
@@ -1466,9 +1766,24 @@ impl SyncEngine {
             ));
         }
 
+        if !self.policy.read().can_write(path) {
+            // Server-wins for read-only path: move a differing local copy to
+            // trash, then install the server's file.
+            if matches!(safe.kind(&asm.dst)?, Some(EntryKind::File)) {
+                let local_hash = hash_file_safe(&safe, &asm.dst);
+                if local_hash != Some(final_hash) {
+                    self.trash_manager.move_to_trash_rel(path, &self.node_id);
+                    log::info!(
+                        "policy: read-only large file {path:?} diverged — local copy moved to trash"
+                    );
+                }
+            }
+        }
         let conflict = {
             let manifest_hash = self.manifest.read().files.get(path).map(|m| m.hash);
-            if let Some(manifest_hash) = manifest_hash {
+            if !self.policy.read().can_write(path) {
+                None
+            } else if let Some(manifest_hash) = manifest_hash {
                 if final_hash != manifest_hash {
                     if let Some(on_disk_hash) = hash_file_safe(&safe, &asm.dst) {
                         if on_disk_hash != manifest_hash && on_disk_hash != final_hash {

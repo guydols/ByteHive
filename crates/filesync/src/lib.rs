@@ -4,6 +4,8 @@ pub mod app;
 pub mod bundler;
 pub mod client;
 pub mod common;
+pub mod policy;
+pub mod quarantine;
 pub mod exclusions;
 pub mod gui;
 pub mod known_hosts;
@@ -14,12 +16,13 @@ pub mod protocol;
 pub mod server;
 pub mod sync_engine;
 pub mod transport;
+pub mod tripwire;
 pub mod watcher;
 
 pub use app::FileSyncApp;
 pub use server::{Server, ShareRegistry};
 pub use known_hosts::{ClientStatus, KnownClient, KnownClients, KnownServer, KnownServers};
-pub use ledger::{DeletionLedger, Tombstone, DELETION_LEDGER_TTL_MS};
+pub use ledger::{DeletionLedger, Tombstone, TombstoneOrigin, DELETION_LEDGER_TTL_MS};
 pub use manifest_cache::{CachedEntry, ManifestCache, CACHE_MIN_AGE_MS};
 
 pub fn timestamp_id() -> u64 {

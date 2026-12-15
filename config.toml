@@ -198,15 +198,15 @@ created_at = 1773176839540
 #
 # Server mode
 # ───────────
-#   The server authenticates every client using the framework's UserStore —
-#   the same session tokens, named API keys, and static admin bearer token
-#   used by the HTTP portal.  No extra server-side config is required; just
-#   ensure clients supply a valid token in auth_token.
+#   Clients authenticate with a stable TLS client certificate fingerprint;
+#   approve the fingerprint via the dashboard (Known Clients) and bind it to a
+#   framework user. No shared secret/auth token is configured here.
 #
 # Client mode
 # ───────────
-#   Set auth_token to a valid bearer token (session token, API key, or the
-#   static http_token).  Omit to connect without authentication (dev only).
+#   Configure one or more `[[apps.filesync.shares]]` entries (name,
+#   server_addr, local, optional cached share_id/adopt). Each share gets its
+#   own local .bh_filesync state and sync thread.
 #
 # Exclusion rules
 # ───────────────
@@ -321,12 +321,19 @@ exclude_regex = [
 # Client example (separate machine or second instance):
 #
 # [apps.filesync]
-# root        = "/home/alice/cloud"   # legacy single-root client (phase 4b replaces this)
-# mode        = "client"
-# server_addr = "192.168.1.10:7878"
-#
+# mode = "client"
 # exclude_patterns = ["*.log", "build/**"]
 # exclude_regex    = ['.*\.(tmp|bak)$']
+#
+# [[apps.filesync.shares]]
+# name        = "Docs"
+# server_addr = "192.168.1.10:7878"
+# local       = "/home/alice/cloud"
+# share_id    = ""      # cached after first bind (written back automatically)
+# adopt       = false   # explicit Adopt for missing/mismatched local marker
+#
+# Client auth uses the approved TLS client-certificate fingerprint bound to a
+# user on the server (known-clients); auth_token/root are no longer used.
 
 
 [apps.filebrowser]

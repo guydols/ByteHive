@@ -1,8 +1,5 @@
 [apps.filesync]
-root        = "/home/alice/cloud"
-mode        = "client"
-server_addr = "192.168.1.10:7878"
-auth_token  = "00000000-0000-0000-0000-000000000001"  # API key or session token
+mode = "client"
 
 exclude_patterns = [
     # ── Python ────────────────────────────────────────────────
@@ -74,3 +71,13 @@ exclude_regex = [
     r'(^|/)\.DS_Store$',
     r'(^|/)Thumbs\.db$',
 ]
+
+# One or more per-share client roots. Each entry gets its own
+# filesync-client-<name> thread, its own local .bh_filesync state and its own
+# share marker / cached share_id.
+[[apps.filesync.shares]]
+name        = "cloud"
+server_addr = "192.168.1.10:7878"
+local       = "/home/alice/cloud"
+share_id    = ""       # cached after first bind (written back automatically)
+adopt       = false    # set true (or use GUI/API Adopt) for a missing/mismatched marker
