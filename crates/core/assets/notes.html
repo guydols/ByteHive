@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Notes — ByteHive</title>
+<style>
+  :root {
+    --bg: #11141a;
+    --panel: #171b23;
+    --panel-2: #1d222c;
+    --border: #2a3140;
+    --text: #e6e9ef;
+    --muted: #8b94a7;
+    --accent: #6ea8fe;
+    --accent-soft: rgba(110, 168, 254, 0.14);
+    --danger: #ff6b6b;
+    --warn: #ffcc66;
+    --ok: #6bd38a;
+    --radius: 8px;
+    --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f4f6fa;
+      --panel: #ffffff;
+      --panel-2: #f0f3f8;
+      --border: #d8dee9;
+      --text: #1c2330;
+      --muted: #667085;
+      --accent: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.1);
+      --danger: #d92d20;
+      --warn: #b54708;
+      --ok: #067647;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 14px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header.topbar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    flex: 0 0 auto;
+  }
+  .brand { font-weight: 700; letter-spacing: 0.2px; white-space: nowrap; }
+  .brand span { color: var(--accent); }
+  .search-wrap { flex: 1; max-width: 460px; }
+  .search-wrap input {
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    outline: none;
+  }
+  .search-wrap input:focus { border-color: var(--accent); }
+  .top-actions { margin-left: auto; display: flex; gap: 8px; }
+  button {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 7px 12px;
+    cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { color: var(--danger); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  main { flex: 1; display: flex; min-height: 0; }
+  aside.sidebar {
+    width: 290px;
+    flex: 0 0 290px;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .sidebar-head {
+    padding: 10px 12px;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    border-bottom: 1px solid var(--border);
+  }
+  #noteList { flex: 1; overflow: auto; padding: 6px; }
+  .note-item {
+    padding: 8px 10px;
+    border-radius: var(--radius);
+    cursor: pointer;
+    margin-bottom: 2px;
+    border: 1px solid transparent;
+  }
+  .note-item:hover { background: var(--panel-2); }
+  .note-item.active { background: var(--accent-soft); border-color: var(--accent); }
+  .note-item.dir { cursor: default; color: var(--muted); font-size: 12px; padding: 5px 10px; }
+  .note-item .note-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .note-item .note-path { display: block; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .empty { color: var(--muted); padding: 14px 10px; font-size: 13px; }
+  section.editor-wrap {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .editor-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    min-height: 46px;
+  }
+  #notePath { font-family: var(--mono); font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #status { margin-left: auto; font-size: 12px; color: var(--muted); white-space: nowrap; }
+  #status.ok { color: var(--ok); }
+  #status.warn { color: var(--warn); }
+  #status.err { color: var(--danger); }
+  #roleBadge { font-size: 11px; border: 1px solid var(--border); border-radius: 999px; padding: 2px 8px; color: var(--muted); display: none; }
+  .banner { display: none; padding: 9px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .banner.show { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .banner.conflict { background: rgba(255, 204, 102, 0.12); color: var(--warn); }
+  .banner.readonly { background: var(--accent-soft); color: var(--accent); }
+  .banner .spacer { flex: 1; }
+  textarea#editor {
+    flex: 1;
+    width: 100%;
+    min-height: 0;
+    resize: none;
+    border: 0;
+    outline: none;
+    background: var(--bg);
+    color: var(--text);
+    padding: 22px 26px;
+    font-family: var(--mono);
+    font-size: 15px;
+    line-height: 1.6;
+    tab-size: 2;
+  }
+  textarea#editor[readonly] { color: var(--muted); }
+  .placeholder { color: var(--muted); padding: 30px; font-size: 14px; }
+  @media (max-width: 760px) {
+    aside.sidebar { width: 190px; flex-basis: 190px; }
+    textarea#editor { padding: 14px; }
+  }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">ByteHive <span>Notes</span></div>
+    <div class="search-wrap"><input id="search" type="search" placeholder="Search notes…" autocomplete="off"></div>
+    <div class="top-actions">
+      <button id="newBtn" class="primary" title="New note">+ New note</button>
+    </div>
+  </header>
+  <main>
+    <aside class="sidebar">
+      <div class="sidebar-head" id="sidebarHead">Notes</div>
+      <div id="noteList"><div class="empty">Loading…</div></div>
+    </aside>
+    <section class="editor-wrap">
+      <div class="editor-head">
+        <div id="notePath">No note selected</div>
+        <span id="roleBadge"></span>
+        <span id="status"></span>
+        <button id="deleteBtn" class="danger" title="Delete note" disabled>Delete</button>
+      </div>
+      <div id="readonlyBanner" class="banner readonly">You can view this note but do not have permission to edit it.</div>
+      <div id="conflictBanner" class="banner conflict">
+        <span>This note changed on the server.</span>
+        <span class="spacer"></span>
+        <button id="copyBtn">Save as copy</button>
+        <button id="reloadBtn">Reload remote</button>
+      </div>
+      <textarea id="editor" spellcheck="true" placeholder="Select or create a note…" disabled></textarea>
+    </section>
+  </main>
+<script>
+(function () {
+  'use strict';
+
+  var AUTOSAVE_MS = 800;
+
+  var els = {
+    search: document.getElementById('search'),
+    newBtn: document.getElementById('newBtn'),
+    noteList: document.getElementById('noteList'),
+    sidebarHead: document.getElementById('sidebarHead'),
+    notePath: document.getElementById('notePath'),
+    roleBadge: document.getElementById('roleBadge'),
+    status: document.getElementById('status'),
+    deleteBtn: document.getElementById('deleteBtn'),
+    readonlyBanner: document.getElementById('readonlyBanner'),
+    conflictBanner: document.getElementById('conflictBanner'),
+    copyBtn: document.getElementById('copyBtn'),
+    reloadBtn: document.getElementById('reloadBtn'),
+    editor: document.getElementById('editor')
+  };
+
+  var state = {
+    entries: [],
+    selectedPath: null,
+    baseHash: null,
+    savedContent: '',
+    savedPath: null,
+    readOnly: false,
+    dirty: false,
+    saveTimer: null,
+    searchTimer: null,
+    conflict: null,
+    saving: false,
+    opening: false
+  };
+
+  function setStatus(text, cls) {
+    els.status.textContent = text || '';
+    els.status.className = cls || '';
+  }
+
+  function showBanner(el, show) {
+    if (show) el.classList.add('show');
+    else el.classList.remove('show');
+  }
+
+  function clearConflict() {
+    state.conflict = null;
+    showBanner(els.conflictBanner, false);
+  }
+
+  function setReadOnly(ro) {
+    state.readOnly = ro;
+    els.editor.readOnly = ro;
+    showBanner(els.readonlyBanner, ro && !!state.selectedPath);
+    if (ro) {
+      els.roleBadge.textContent = 'read-only';
+      els.roleBadge.style.display = 'inline-block';
+      els.deleteBtn.disabled = true;
+      els.newBtn.disabled = true;
+    } else {
+      els.roleBadge.style.display = 'none';
+      els.deleteBtn.disabled = !state.selectedPath;
+      els.newBtn.disabled = false;
+    }
+  }
+
+  async function api(path, options) {
+    var opts = options || {};
+    var headers = { 'Content-Type': 'application/json' };
+    if (opts.headers) {
+      for (var k in opts.headers) headers[k] = opts.headers[k];
+    }
+    try {
+      var res = await fetch(path, {
+        method: opts.method || 'GET',
+        credentials: 'same-origin',
+        headers: headers,
+        body: opts.body
+      });
+      var text = await res.text();
+      var data = null;
+      if (text) {
+        try { data = JSON.parse(text); } catch (e) { data = { error: text }; }
+      }
+      return { status: res.status, ok: res.ok, data: data };
+    } catch (e) {
+      return { status: 0, ok: false, data: { error: 'Network error: ' + e.message } };
+    }
+  }
+
+  function renderEntries(entries, emptyText) {
+    els.noteList.textContent = '';
+    if (!entries || entries.length === 0) {
+      var empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = emptyText || 'No notes yet';
+      els.noteList.appendChild(empty);
+      return;
+    }
+    entries.forEach(function (entry) {
+      var item = document.createElement('div');
+      item.className = 'note-item' + (entry.is_dir ? ' dir' : '');
+      if (!entry.is_dir && entry.path === state.selectedPath) item.classList.add('active');
+      var title = document.createElement('span');
+      title.className = 'note-title';
+      title.textContent = entry.is_dir ? (entry.title + '/') : (entry.title || entry.name || entry.path);
+      item.appendChild(title);
+      if (!entry.is_dir) {
+        var pathEl = document.createElement('span');
+        pathEl.className = 'note-path';
+        pathEl.textContent = entry.path;
+        item.appendChild(pathEl);
+        item.addEventListener('click', function () {
+          openNote(entry.path, false);
+        });
+      }
+      els.noteList.appendChild(item);
+    });
+  }
+
+  async function loadList() {
+    if (els.search.value.trim() !== '') {
+      await runSearch(els.search.value.trim());
+      return;
+    }
+    var resp = await api('/api/notes/list', { method: 'GET' });
+    if (resp.status === 200 && resp.data && Array.isArray(resp.data.entries)) {
+      state.entries = resp.data.entries;
+      els.sidebarHead.textContent = 'Notes';
+      renderEntries(state.entries, 'No notes yet');
+    } else if (resp.status === 403) {
+      renderEntries([], 'No accessible notes');
+      setStatus('Forbidden', 'err');
+    } else {
+      renderEntries([], 'Could not load notes');
+      setStatus((resp.data && resp.data.error) || 'Failed to load notes', 'err');
+    }
+  }
+
+  async function runSearch(q) {
+    if (!q) { await loadList(); return; }
+    var resp = await api('/api/notes/search?q=' + encodeURIComponent(q), { method: 'GET' });
+    if (resp.status === 200 && resp.data && Array.isArray(resp.data.results)) {
+      state.entries = resp.data.results;
+      els.sidebarHead.textContent = 'Search results';
+      renderEntries(state.entries, 'No matches');
+    } else if (resp.status === 403) {
+      renderEntries([], 'No accessible notes');
+      setStatus('Forbidden', 'err');
+    } else {
+      renderEntries([], 'Search failed');
+      setStatus((resp.data && resp.data.error) || 'Search failed', 'err');
+    }
+  }
+
+  function updateHeader() {
+    if (state.selectedPath) {
+      els.notePath.textContent = state.selectedPath;
+      els.editor.disabled = false;
+      els.deleteBtn.disabled = state.readOnly;
+    } else {
+      els.notePath.textContent = 'No note selected';
+      els.editor.disabled = true;
+      els.deleteBtn.disabled = true;
+      els.roleBadge.style.display = 'none';
+      showBanner(els.readonlyBanner, false);
+    }
+  }
+
+  function isDirty() {
+    return !!state.selectedPath && !state.readOnly && els.editor.value !== state.savedContent;
+  }
+
+  async function openNote(path, skipFlush) {
+    if (!path) return;
+    if (!skipFlush) {
+      if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
+      if (isDirty()) {
+        await saveNote();
+      }
+    }
+    state.opening = true;
+    var resp = await api('/api/notes/read?path=' + encodeURIComponent(path), { method: 'GET' });
+    state.opening = false;
+    if (resp.status === 200 && resp.data) {
+      state.selectedPath = resp.data.path || path;
+      state.baseHash = resp.data.hash || '';
+      state.savedContent = resp.data.content || '';
+      state.dirty = false;
+      clearConflict();
+      els.editor.value = state.savedContent;
+      setReadOnly(resp.data.editable === false);
+      updateHeader();
+      setStatus(resp.data.editable === false ? 'Read-only' : 'Saved', resp.data.editable === false ? 'warn' : 'ok');
+      await refreshListOnly();
+    } else if (resp.status === 403) {
+      state.selectedPath = null;
+      state.readOnly = true;
+      els.editor.value = '';
+      updateHeader();
+      setStatus('You do not have access to this note', 'err');
+    } else if (resp.status === 404) {
+      setStatus('Note not found', 'err');
+      await loadList();
+    } else {
+      setStatus((resp.data && resp.data.error) || 'Could not open note', 'err');
+    }
+  }
+
+  async function refreshListOnly() {
+    if (els.search.value.trim() !== '') return;
+    var resp = await api('/api/notes/list', { method: 'GET' });
+    if (resp.status === 200 && resp.data && Array.isArray(resp.data.entries)) {
+      state.entries = resp.data.entries;
+      renderEntries(state.entries, 'No notes yet');
+    }
+  }
+
+  function scheduleAutosave() {
+    if (state.readOnly || !state.selectedPath) return;
+    state.dirty = true;
+    if (state.saveTimer) clearTimeout(state.saveTimer);
+    setStatus('Unsaved changes', 'warn');
+    state.saveTimer = setTimeout(function () {
+      state.saveTimer = null;
+      saveNote();
+    }, AUTOSAVE_MS);
+  }
+
+  async function saveNote() {
+    if (state.readOnly || !state.selectedPath) return true;
+    if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
+    if (state.saving) return true;
+    var pathAtSave = state.selectedPath;
+    var content = els.editor.value;
+    if (content === state.savedContent) {
+      state.dirty = false;
+      setStatus(state.readOnly ? 'Read-only' : 'Saved', state.readOnly ? 'warn' : 'ok');
+      return true;
+    }
+    state.saving = true;
+    setStatus('Saving…', '');
+    var resp = await api('/api/notes/write', {
+      method: 'POST',
+      body: JSON.stringify({
+        path: pathAtSave,
+        content: content,
+        base_hash: state.baseHash || '',
+        action_ms: Date.now()
+      })
+    });
+    state.saving = false;
+    if (state.selectedPath !== pathAtSave) return true;
+
+    if (resp.status === 200 && resp.data && resp.data.ok) {
+      state.baseHash = resp.data.hash;
+      state.savedContent = content;
+      state.dirty = els.editor.value !== content;
+      if (state.dirty) {
+        scheduleAutosave();
+      } else {
+        setStatus('Saved', 'ok');
+      }
+      await refreshListOnly();
+      return true;
+    }
+    if (resp.status === 409) {
+      state.conflict = {
+        currentContent: (resp.data && resp.data.current_content) || '',
+        currentHash: (resp.data && resp.data.current_hash) || ''
+      };
+      showBanner(els.conflictBanner, true);
+      setStatus('Conflict — changed on server', 'warn');
+      return false;
+    }
+    if (resp.status === 403) {
+      setReadOnly(true);
+      setStatus('Read-only — write forbidden', 'err');
+      return false;
+    }
+    if (resp.status === 413) {
+      setStatus((resp.data && resp.data.error) || 'Note too large', 'err');
+      return false;
+    }
+    setStatus((resp.data && resp.data.error) || 'Save failed', 'err');
+    return false;
+  }
+
+  async function saveAsCopy() {
+    if (!state.conflict || !state.selectedPath) return;
+    var stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    var p = state.selectedPath;
+    var slash = p.lastIndexOf('/');
+    var dir = slash >= 0 ? p.slice(0, slash + 1) : '';
+    var base = slash >= 0 ? p.slice(slash + 1) : p;
+    var stem = base.endsWith('.md') ? base.slice(0, -3) : base;
+    var content = els.editor.value;
+    var copyPath = dir + stem + ' (conflict ' + stamp + ').md';
+    for (var attempt = 0; attempt < 3; attempt++) {
+      var resp = await api('/api/notes/write', {
+        method: 'POST',
+        body: JSON.stringify({
+          path: copyPath,
+          content: content,
+          base_hash: '',
+          action_ms: Date.now()
+        })
+      });
+      if (resp.status === 200 && resp.data && resp.data.ok) {
+        state.selectedPath = resp.data.path;
+        state.baseHash = resp.data.hash;
+        state.savedContent = content;
+        state.dirty = false;
+        clearConflict();
+        updateHeader();
+        setStatus('Saved as copy', 'ok');
+        await loadList();
+        return;
+      }
+      if (resp.status === 409) {
+        copyPath = dir + stem + ' (conflict ' + stamp + '-' + (attempt + 1) + ').md';
+        continue;
+      }
+      if (resp.status === 403) {
+        setReadOnly(true);
+        setStatus('Read-only — cannot save copy', 'err');
+        return;
+      }
+      setStatus((resp.data && resp.data.error) || 'Could not save copy', 'err');
+      return;
+    }
+    setStatus('Could not save copy', 'err');
+  }
+
+  async function reloadRemote() {
+    if (!state.selectedPath) return;
+    clearConflict();
+    await openNote(state.selectedPath, true);
+  }
+
+  async function createNote() {
+    var raw = window.prompt('Note name (e.g. ideas.md or folder/ideas.md):', 'new-note.md');
+    if (raw === null) return;
+    var name = raw.trim();
+    if (!name) return;
+    if (!name.endsWith('.md')) name += '.md';
+    var title = name.split('/').pop().replace(/\.md$/, '');
+    var content = '# ' + title + '\n\n';
+    var resp = await api('/api/notes/write', {
+      method: 'POST',
+      body: JSON.stringify({
+        path: name,
+        content: content,
+        base_hash: '',
+        action_ms: Date.now()
+      })
+    });
+    if (resp.status === 200 && resp.data && resp.data.ok) {
+      clearConflict();
+      state.selectedPath = resp.data.path;
+      state.baseHash = resp.data.hash;
+      state.savedContent = content;
+      state.dirty = false;
+      setReadOnly(false);
+      els.editor.value = content;
+      updateHeader();
+      setStatus('Saved', 'ok');
+      await loadList();
+    } else if (resp.status === 409) {
+      setStatus('Note already exists — opening it', 'warn');
+      await openNote(name, true);
+    } else if (resp.status === 403) {
+      setStatus('Read-only — cannot create notes', 'err');
+    } else {
+      setStatus((resp.data && resp.data.error) || 'Could not create note', 'err');
+    }
+  }
+
+  async function deleteNote() {
+    if (!state.selectedPath || state.readOnly) return;
+    if (!window.confirm('Delete "' + state.selectedPath + '"?')) return;
+    if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
+    var path = state.selectedPath;
+    var resp = await api('/api/notes/delete?path=' + encodeURIComponent(path), { method: 'DELETE' });
+    if (resp.status === 200 && resp.data && resp.data.ok) {
+      state.selectedPath = null;
+      state.baseHash = null;
+      state.savedContent = '';
+      state.dirty = false;
+      els.editor.value = '';
+      clearConflict();
+      updateHeader();
+      setStatus('Deleted', 'ok');
+      await loadList();
+    } else if (resp.status === 403) {
+      setReadOnly(true);
+      setStatus('Read-only — cannot delete', 'err');
+    } else if (resp.status === 404) {
+      setStatus('Note not found', 'err');
+      await loadList();
+    } else {
+      setStatus((resp.data && resp.data.error) || 'Delete failed', 'err');
+    }
+  }
+
+  els.editor.addEventListener('input', function () {
+    if (state.readOnly) return;
+    if (state.opening) return;
+    scheduleAutosave();
+  });
+
+  els.editor.addEventListener('keydown', function (ev) {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+      ev.preventDefault();
+      saveNote();
+    }
+    if (ev.key === 'Tab') {
+      ev.preventDefault();
+      var start = this.selectionStart;
+      var end = this.selectionEnd;
+      this.value = this.value.slice(0, start) + '  ' + this.value.slice(end);
+      this.selectionStart = this.selectionEnd = start + 2;
+      scheduleAutosave();
+    }
+  });
+
+  els.newBtn.addEventListener('click', createNote);
+  els.deleteBtn.addEventListener('click', deleteNote);
+  els.copyBtn.addEventListener('click', saveAsCopy);
+  els.reloadBtn.addEventListener('click', reloadRemote);
+
+  els.search.addEventListener('input', function () {
+    if (state.searchTimer) clearTimeout(state.searchTimer);
+    var q = els.search.value.trim();
+    state.searchTimer = setTimeout(function () {
+      state.searchTimer = null;
+      if (q === '') loadList();
+      else runSearch(q);
+    }, 250);
+  });
+
+  updateHeader();
+  loadList();
+})();
+</script>
+</body>
+</html>

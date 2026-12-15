@@ -295,6 +295,9 @@ exclude_patterns = [
     "**/*.swp",
     "**/*.swo",
     "**/*~",
+    # Notes app atomic-write temp files and editor lock files
+    "**/*.md.tmp",
+    "**/.~lock.*",
     "**/.Trash-*/**",
 
     # ── Logs & runtime artifacts ──────────────────────────────
@@ -313,6 +316,8 @@ exclude_regex = [
     '(^|/)\.pio/',
     '.*\.(tmp|bak|swp|swo)$',
     '.*~$',
+    '.*\.md\.tmp$',
+    '(^|/)\.~lock\..*',
     '(^|/)\.DS_Store$',
     '(^|/)Thumbs\.db$',
 ]
@@ -339,6 +344,21 @@ exclude_regex = [
 [apps.filebrowser]
 max_upload_mb = 200
 allow_delete  = false
+
+
+# -----------------------------------------------------------------------------
+# notes — markdown notes stored as `*.md` under `<share>/<folder>`
+#
+# share_id   Optional share id or name. Empty = first share accessible to the
+#            signed-in user (first configured share at startup).
+# folder     Folder inside the share (default "Notes").
+# max_note_bytes  Optional per-note size cap for writes (default 1,000,000).
+# -----------------------------------------------------------------------------
+
+[apps.notes]
+share_id = ""
+folder = "Notes"
+# max_note_bytes = 1000000
 
 [[filesync_known_clients]]
 node_id = "gui-18a782eb7111ab17"

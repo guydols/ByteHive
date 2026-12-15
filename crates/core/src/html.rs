@@ -20,6 +20,8 @@ pub const ADMIN_DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
 
 pub const FILEBROWSER_HTML: &str = include_str!("../assets/filebrowser.html");
 
+pub const NOTES_HTML: &str = include_str!("../assets/notes.html");
+
 pub const SHARE_ERROR: &str = include_str!("../assets/share_error.html");
 
 pub const PASSWORD_SHARE_ERROR: &str = r#"<p class="err">Incorrect password — try again.</p>"#;

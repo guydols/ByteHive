@@ -3,6 +3,7 @@ members = [
 "crates/core",
 "crates/filesync",
 "crates/filebrowser",
+"crates/notes",
 "bin/bytehive"
 ]
 resolver = "2"

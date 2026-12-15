@@ -4,6 +4,7 @@ use bytehive_core::config_store::ConfigStore;
 use bytehive_core::logging;
 use bytehive_core::{ApiServer, AppRegistry, MessageBus, ShareStore, UserStore};
 use bytehive_filebrowser::FileBrowserApp;
+use bytehive_notes::NotesApp;
 
 use clap::Parser;
 use std::path::{Path, PathBuf};
@@ -122,6 +123,7 @@ fn main() {
 
     register_filesync(&registry, &cfg);
     register_filebrowser(&registry, &cfg);
+    register_notes(&registry, &cfg);
 
     let api = ApiServer::new(
         cfg.framework.http_addr.clone(),
@@ -176,6 +178,23 @@ fn register_filebrowser(registry: &Arc<AppRegistry>, cfg: &FrameworkConfig) {
     match registry.register(FileBrowserApp::new(cfg)) {
         Ok(()) => log::info!("filebrowser registered"),
         Err(e) => log::error!("failed to register filebrowser: {e}"),
+    }
+}
+
+fn should_register_notes(cfg: &FrameworkConfig) -> bool {
+    // Notes has its own config section and reads AppContext.shares; it does
+    // not depend on [apps.filesync] or [apps.filebrowser].
+    cfg.apps.contains_key("notes")
+}
+
+fn register_notes(registry: &Arc<AppRegistry>, cfg: &FrameworkConfig) {
+    if !should_register_notes(cfg) {
+        log::debug!("no [apps.notes] config — skipping notes");
+        return;
+    }
+    match registry.register(NotesApp::new()) {
+        Ok(()) => log::info!("notes registered"),
+        Err(e) => log::error!("failed to register notes: {e}"),
     }
 }
 
@@ -273,6 +292,33 @@ mod tests {
         );
         assert!(should_register_filebrowser(&legacy));
         assert!(should_register_filesync(&legacy));
+    }
+
+    #[test]
+    fn notes_registration_is_independent_of_filesync() {
+        let mut cfg = FrameworkConfig::default();
+        assert!(!should_register_notes(&cfg));
+        cfg.apps.insert(
+            "notes".into(),
+            toml::Value::Table(toml::map::Map::new()),
+        );
+        assert!(should_register_notes(&cfg));
+        assert!(!should_register_filesync(&cfg));
+        assert!(!should_register_filebrowser(&cfg));
+
+        let cfg = Arc::new(cfg);
+        let shares = ShareStore::from_config(&cfg, None);
+        let registry = AppRegistry::new(
+            MessageBus::new(),
+            Arc::clone(&cfg),
+            UserStore::empty(),
+            PathBuf::from("config.toml"),
+            shares,
+        );
+        register_notes(&registry, &cfg);
+        let info = registry.app_info("notes").expect("notes registered");
+        assert_eq!(info.status, bytehive_core::AppStatus::Running);
+        registry.stop_all();
     }
 
     #[test]

@@ -1,0 +1,642 @@
+use crate::app::{share_accessible, NotesApp, NotesState};
+use crate::fs_util::{
+    full_base_rel, full_rel, hash_content, now_ms, parse_dir_rel, parse_note_rel, safe_kind,
+    walk_notes, WalkEntry,
+};
+use bytehive_core::safefs::{EntryKind, RelPath, SafeRoot};
+use bytehive_core::users::AuthContext;
+use bytehive_core::{HttpRequest, HttpResponse, ShareDef};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io;
+
+/// Maximum number of search results returned by `/api/notes/search`.
+pub const MAX_SEARCH_RESULTS: usize = 100;
+
+fn json_status(status: u16, value: Value) -> HttpResponse {
+    HttpResponse {
+        status,
+        content_type: "application/json; charset=utf-8".into(),
+        headers: HashMap::new(),
+        body: serde_json::to_vec(&value).unwrap_or_default(),
+    }
+}
+
+fn forbidden() -> HttpResponse {
+    json_status(403, json!({ "error": "forbidden" }))
+}
+
+fn conflict_note(current_content: String, current_hash: String) -> HttpResponse {
+    json_status(
+        409,
+        json!({
+            "error": "conflict",
+            "current_content": current_content,
+            "current_hash": current_hash,
+        }),
+    )
+}
+
+fn payload_too_large(msg: String) -> HttpResponse {
+    json_status(413, json!({ "error": msg }))
+}
+
+fn map_io(e: io::Error) -> HttpResponse {
+    match e.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+            HttpResponse::not_found("not found")
+        }
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => {
+            HttpResponse::bad_request(e.to_string())
+        }
+        io::ErrorKind::PermissionDenied => forbidden(),
+        _ if e.raw_os_error() == Some(40) /* ELOOP */ => HttpResponse::not_found("not found"),
+        _ => HttpResponse::internal_error(e.to_string()),
+    }
+}
+
+/// Query parameter decoding (shared style with filebrowser).
+pub fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        let k = parts.next().unwrap_or("");
+        if k == key {
+            return Some(percent_decode(parts.next().unwrap_or("")));
+        }
+    }
+    None
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+struct ReqCtx {
+    state: NotesState,
+    auth: AuthContext,
+    share: ShareDef,
+    safe: SafeRoot,
+}
+
+fn request_ctx(
+    app: &NotesApp,
+    _req: &HttpRequest,
+    auth: &AuthContext,
+) -> Result<ReqCtx, HttpResponse> {
+    let state = app.snapshot()?;
+    let share = NotesApp::resolve_share(&state, auth)?;
+    let safe = NotesApp::open_share_root(&share)?;
+    Ok(ReqCtx {
+        state,
+        auth: auth.clone(),
+        share,
+        safe,
+    })
+}
+
+/// True when the caller can read `base` directly or has a readable grant on
+/// some descendant of `base` (so containers leading to shared notes remain
+/// listable while every returned entry is still role-filtered).
+fn has_read_under(
+    state: &NotesState,
+    auth: &AuthContext,
+    share: &ShareDef,
+    base: Option<&RelPath>,
+) -> bool {
+    let store = &state.share_store;
+    let Some(base) = base else {
+        return share_accessible(store, auth, share);
+    };
+    if store.role_at(auth, &share.id, base).can_read() {
+        return true;
+    }
+    for (prefix, role) in store.regions_for(auth, &share.id) {
+        if !role.can_read() || prefix.is_empty() {
+            continue;
+        }
+        if let Ok(rp) = RelPath::parse(&prefix) {
+            if rp.starts_with(base) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn entry_json(entry: &WalkEntry) -> Value {
+    let name = entry.rel.file_name().to_string_lossy().into_owned();
+    let is_dir = entry.kind == EntryKind::Dir;
+    let title = if is_dir {
+        name.clone()
+    } else {
+        name.strip_suffix(".md").unwrap_or(&name).to_string()
+    };
+    let size = entry.meta.as_ref().map(|m| m.size).unwrap_or(0);
+    let modified_ms = entry.meta.as_ref().map(|m| m.modified_ms).unwrap_or(0);
+    json!({
+        "name": name,
+        "title": title,
+        "path": entry.rel.to_string_lossy(),
+        "is_dir": is_dir,
+        "size": size,
+        "mtime": modified_ms / 1000,
+        "modified_ms": modified_ms,
+    })
+}
+
+impl NotesApp {
+    pub fn handle_list(&self, req: &HttpRequest, auth: &AuthContext) -> HttpResponse {
+        let ctx = match request_ctx(self, req, auth) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        let prefix_raw = query_param(&req.query, "prefix").unwrap_or_default();
+        let prefix = match parse_dir_rel(&prefix_raw) {
+            Ok(p) => p,
+            Err(e) => return HttpResponse::bad_request(e.to_string()),
+        };
+        let base_full = full_base_rel(ctx.state.folder.as_ref(), prefix.as_ref());
+        if !has_read_under(&ctx.state, &ctx.auth, &ctx.share, base_full.as_ref()) {
+            return forbidden();
+        }
+
+        // Determine whether the prefix points at an existing directory; a
+        // non-existent/partial prefix acts as a string prefix filter over the
+        // (recursive) notes tree.
+        let prefix_is_dir = match (&prefix, &base_full) {
+            (Some(_), Some(full)) => match safe_kind(&ctx.safe, full) {
+                Ok(Some(EntryKind::Dir)) => true,
+                Ok(Some(EntryKind::Symlink)) => return HttpResponse::not_found("not found"),
+                Ok(_) => false,
+                Err(e) => return map_io(e),
+            },
+            _ => true,
+        };
+
+        let walked = match walk_notes(&ctx.safe, ctx.state.folder.as_ref()) {
+            Ok(w) => w,
+            Err(e) => return map_io(e),
+        };
+
+        let mut entries: Vec<Value> = Vec::new();
+        for entry in &walked {
+            if let Some(p) = &prefix {
+                if prefix_is_dir {
+                    if !(entry.rel.starts_with(p) && entry.rel != *p) {
+                        continue;
+                    }
+                } else if !entry.rel.starts_with(p) {
+                    continue;
+                }
+            }
+            let readable = match entry.kind {
+                EntryKind::Dir => {
+                    has_read_under(&ctx.state, &ctx.auth, &ctx.share, Some(&entry.full))
+                }
+                EntryKind::File => {
+                    NotesApp::role_at(&ctx.state, &ctx.auth, &ctx.share.id, &entry.full).can_read()
+                }
+                _ => false,
+            };
+            if !readable {
+                continue;
+            }
+            entries.push(entry_json(entry));
+        }
+
+        entries.sort_by(|a, b| {
+            let ad = a["is_dir"].as_bool().unwrap_or(false);
+            let bd = b["is_dir"].as_bool().unwrap_or(false);
+            bd.cmp(&ad).then_with(|| {
+                a["path"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["path"].as_str().unwrap_or(""))
+            })
+        });
+
+        let notes = entries.clone();
+        HttpResponse::ok_json(json!({
+            "prefix": prefix_raw,
+            "entries": entries,
+            "notes": notes,
+        }))
+    }
+
+    pub fn handle_read(&self, req: &HttpRequest, auth: &AuthContext) -> HttpResponse {
+        let ctx = match request_ctx(self, req, auth) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        let path_raw = match query_param(&req.query, "path") {
+            Some(p) => p,
+            None => return HttpResponse::bad_request("path required"),
+        };
+        let rel = match parse_note_rel(&path_raw) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::bad_request(e.to_string()),
+        };
+        let full = full_rel(ctx.state.folder.as_ref(), &rel);
+        let role = NotesApp::role_at(&ctx.state, &ctx.auth, &ctx.share.id, &full);
+        if !role.can_read() {
+            return forbidden();
+        }
+
+        let kind = match safe_kind(&ctx.safe, &full) {
+            Ok(k) => k,
+            Err(e) => return map_io(e),
+        };
+        match kind {
+            None | Some(EntryKind::Symlink) => {
+                return HttpResponse::not_found("note not found")
+            }
+            Some(EntryKind::Dir) => return HttpResponse::bad_request("not a file"),
+            Some(EntryKind::Other) => return HttpResponse::not_found("note not found"),
+            Some(EntryKind::File) => {}
+        }
+        let meta = match ctx.safe.metadata(&full) {
+            Ok(Some(m)) => m,
+            Ok(None) => return HttpResponse::not_found("note not found"),
+            Err(e) => return map_io(e),
+        };
+        let bytes = match ctx.safe.read(&full) {
+            Ok(b) => b,
+            Err(e) => return map_io(e),
+        };
+        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let hash = hash_content(&bytes);
+        HttpResponse::ok_json(json!({
+            "path": rel.to_string_lossy(),
+            "content": content,
+            "hash": hash,
+            "size": bytes.len() as u64,
+            "modified_ms": meta.modified_ms,
+            "editable": role.can_write(),
+            "role": role.as_str(),
+        }))
+    }
+
+    pub fn handle_write(&self, req: &HttpRequest, auth: &AuthContext) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct WriteBody {
+            path: String,
+            content: String,
+            #[serde(default)]
+            base_hash: Option<String>,
+            #[serde(default)]
+            action_ms: Option<u64>,
+        }
+        let body: WriteBody = match serde_json::from_slice(&req.body) {
+            Ok(b) => b,
+            Err(_) => {
+                return HttpResponse::bad_request(
+                    "expected JSON {path, content, base_hash?, action_ms?}",
+                )
+            }
+        };
+        let rel = match parse_note_rel(&body.path) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::bad_request(e.to_string()),
+        };
+        let ctx = match request_ctx(self, req, auth) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        let full = full_rel(ctx.state.folder.as_ref(), &rel);
+        let role = NotesApp::role_at(&ctx.state, &ctx.auth, &ctx.share.id, &full);
+        if !role.can_write() {
+            return forbidden();
+        }
+
+        let content_bytes = body.content.as_bytes();
+        let size = content_bytes.len() as u64;
+        if size > ctx.state.max_note_bytes {
+            return payload_too_large(format!(
+                "note exceeds maximum size of {} bytes",
+                ctx.state.max_note_bytes
+            ));
+        }
+
+        let action_ms = body.action_ms.unwrap_or_else(now_ms);
+        let base_hash = body
+            .base_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+
+        // Serialise concurrent writes to the same note path.
+        let path_lock = self.path_lock_for(&ctx.share.id, &full);
+        let _guard = path_lock.lock();
+
+        // Inspect the note's current state (never follow symlinks).
+        let kind = match safe_kind(&ctx.safe, &full) {
+            Ok(k) => k,
+            Err(e) => return map_io(e),
+        };
+        match kind {
+            Some(EntryKind::Symlink) => return HttpResponse::not_found("not found"),
+            Some(EntryKind::Dir) => return HttpResponse::bad_request("is a directory"),
+            Some(EntryKind::Other) => return HttpResponse::not_found("not found"),
+            _ => {}
+        }
+        let exists = matches!(kind, Some(EntryKind::File));
+
+        // Ensure the parent directory exists. Creating directories requires
+        // editor permission on the parent folder path.
+        if let Some(parent) = full.parent() {
+            let parent_kind = match safe_kind(&ctx.safe, &parent) {
+                Ok(k) => k,
+                Err(e) => return map_io(e),
+            };
+            match parent_kind {
+                Some(EntryKind::Dir) => {}
+                Some(EntryKind::Symlink) => return HttpResponse::not_found("not found"),
+                Some(_) => return HttpResponse::not_found("parent is not a directory"),
+                None => {
+                    let parent_role =
+                        NotesApp::role_at(&ctx.state, &ctx.auth, &ctx.share.id, &parent);
+                    if !parent_role.can_write() {
+                        return forbidden();
+                    }
+                    if let Err(e) = ctx.safe.create_dir_all(&parent) {
+                        return map_io(e);
+                    }
+                }
+            }
+        }
+
+        let path_str = rel.to_string_lossy();
+        if exists {
+            let current_bytes = match ctx.safe.read(&full) {
+                Ok(b) => b,
+                Err(e) => return map_io(e),
+            };
+            let current_hash = hash_content(&current_bytes);
+            let Some(base) = base_hash else {
+                return conflict_note(
+                    String::from_utf8_lossy(&current_bytes).into_owned(),
+                    current_hash,
+                );
+            };
+            if base != current_hash {
+                return conflict_note(
+                    String::from_utf8_lossy(&current_bytes).into_owned(),
+                    current_hash,
+                );
+            }
+            if let Err(e) = ctx.safe.write_atomic(&full, content_bytes) {
+                return map_io(e);
+            }
+            let hash = hash_content(content_bytes);
+            let payload = json!({
+                "share_id": ctx.share.id,
+                "path": path_str,
+                "hash": hash,
+                "size": size,
+                "action_ms": action_ms,
+                "user": ctx.auth.username,
+            });
+            NotesApp::publish_bus(&ctx.state, "notes.updated", payload);
+            HttpResponse::ok_json(json!({
+                "ok": true,
+                "path": path_str,
+                "hash": hash,
+                "size": size,
+                "action_ms": action_ms,
+                "created": false,
+            }))
+        } else {
+            if base_hash.is_some() {
+                // Base hash supplied but the note no longer exists: stale.
+                return conflict_note(String::new(), String::new());
+            }
+            match ctx.safe.create_new(&full, content_bytes) {
+                Ok(()) => {
+                    let hash = hash_content(content_bytes);
+                    let payload = json!({
+                        "share_id": ctx.share.id,
+                        "path": path_str,
+                        "hash": hash,
+                        "size": size,
+                        "action_ms": action_ms,
+                        "user": ctx.auth.username,
+                    });
+                    NotesApp::publish_bus(&ctx.state, "notes.created", payload);
+                    HttpResponse::ok_json(json!({
+                        "ok": true,
+                        "path": path_str,
+                        "hash": hash,
+                        "size": size,
+                        "action_ms": action_ms,
+                        "created": true,
+                    }))
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    // External racer created the file between our stat and
+                    // create_new: return the current state as a conflict.
+                    match ctx.safe.read(&full) {
+                        Ok(bytes) => {
+                            let current_hash = hash_content(&bytes);
+                            conflict_note(
+                                String::from_utf8_lossy(&bytes).into_owned(),
+                                current_hash,
+                            )
+                        }
+                        Err(_) => conflict_note(String::new(), String::new()),
+                    }
+                }
+                Err(e) => map_io(e),
+            }
+        }
+    }
+
+    pub fn handle_delete(&self, req: &HttpRequest, auth: &AuthContext) -> HttpResponse {
+        let ctx = match request_ctx(self, req, auth) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        let path_raw = match query_param(&req.query, "path") {
+            Some(p) => p,
+            None => return HttpResponse::bad_request("path required"),
+        };
+        let rel = match parse_note_rel(&path_raw) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::bad_request(e.to_string()),
+        };
+        let full = full_rel(ctx.state.folder.as_ref(), &rel);
+        let role = NotesApp::role_at(&ctx.state, &ctx.auth, &ctx.share.id, &full);
+        if !role.can_write() {
+            return forbidden();
+        }
+        let path_lock = self.path_lock_for(&ctx.share.id, &full);
+        let _guard = path_lock.lock();
+
+        match safe_kind(&ctx.safe, &full) {
+            Ok(Some(EntryKind::File)) => {}
+            Ok(Some(EntryKind::Symlink)) | Ok(None) => {
+                return HttpResponse::not_found("note not found")
+            }
+            Ok(Some(EntryKind::Dir)) => return HttpResponse::bad_request("is a directory"),
+            Ok(Some(EntryKind::Other)) => return HttpResponse::not_found("note not found"),
+            Err(e) => return map_io(e),
+        }
+        if let Err(e) = ctx.safe.remove_file(&full) {
+            return map_io(e);
+        }
+        let path_str = rel.to_string_lossy();
+        NotesApp::publish_bus(
+            &ctx.state,
+            "notes.deleted",
+            json!({
+                "share_id": ctx.share.id,
+                "path": path_str,
+                "user": ctx.auth.username,
+            }),
+        );
+        HttpResponse::ok_json(json!({ "ok": true, "path": path_str }))
+    }
+
+    pub fn handle_mkdir(&self, req: &HttpRequest, auth: &AuthContext) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct MkdirBody {
+            path: String,
+        }
+        let body: MkdirBody = match serde_json::from_slice(&req.body) {
+            Ok(b) => b,
+            Err(_) => return HttpResponse::bad_request("expected JSON {path}"),
+        };
+        let dir_rel = match parse_dir_rel(&body.path) {
+            Ok(Some(r)) => r,
+            Ok(None) => return HttpResponse::bad_request("path required"),
+            Err(e) => return HttpResponse::bad_request(e.to_string()),
+        };
+        let ctx = match request_ctx(self, req, auth) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        let target = full_rel(ctx.state.folder.as_ref(), &dir_rel);
+        let target_role = NotesApp::role_at(&ctx.state, &ctx.auth, &ctx.share.id, &target);
+        if !target_role.can_write() {
+            return forbidden();
+        }
+        if let Some(parent) = target.parent() {
+            let parent_role = NotesApp::role_at(&ctx.state, &ctx.auth, &ctx.share.id, &parent);
+            if !parent_role.can_write() {
+                return forbidden();
+            }
+        }
+        let path_lock = self.path_lock_for(&ctx.share.id, &target);
+        let _guard = path_lock.lock();
+        if let Err(e) = ctx.safe.create_dir_all(&target) {
+            return map_io(e);
+        }
+        HttpResponse::ok_json(json!({ "ok": true, "path": dir_rel.to_string_lossy() }))
+    }
+
+    pub fn handle_search(&self, req: &HttpRequest, auth: &AuthContext) -> HttpResponse {
+        let ctx = match request_ctx(self, req, auth) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        let query = match query_param(&req.query, "q") {
+            Some(q) if !q.trim().is_empty() => q,
+            _ => return HttpResponse::bad_request("q required"),
+        };
+        let folder_full = ctx.state.folder.clone();
+        if !has_read_under(&ctx.state, &ctx.auth, &ctx.share, folder_full.as_ref()) {
+            return forbidden();
+        }
+        let needle = query.to_lowercase();
+        let walked = match walk_notes(&ctx.safe, ctx.state.folder.as_ref()) {
+            Ok(w) => w,
+            Err(e) => return map_io(e),
+        };
+        let mut results: Vec<Value> = Vec::new();
+        let mut truncated = false;
+        for entry in &walked {
+            if entry.kind != EntryKind::File {
+                continue;
+            }
+            let role = NotesApp::role_at(&ctx.state, &ctx.auth, &ctx.share.id, &entry.full);
+            if !role.can_read() {
+                continue;
+            }
+            let rel_str = entry.rel.to_string_lossy();
+            let name_match = rel_str.to_lowercase().contains(&needle);
+            let mut matched = name_match;
+            if !matched {
+                if let Ok(bytes) = ctx.safe.read(&entry.full) {
+                    if String::from_utf8_lossy(&bytes)
+                        .to_lowercase()
+                        .contains(&needle)
+                    {
+                        matched = true;
+                    }
+                }
+            }
+            if !matched {
+                continue;
+            }
+            if results.len() >= MAX_SEARCH_RESULTS {
+                truncated = true;
+                break;
+            }
+            let mut value = entry_json(entry);
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "match".into(),
+                    Value::String(if name_match { "name" } else { "content" }.into()),
+                );
+            }
+            results.push(value);
+        }
+        results.sort_by(|a, b| {
+            a["path"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["path"].as_str().unwrap_or(""))
+        });
+        HttpResponse::ok_json(json!({
+            "query": query,
+            "results": results,
+            "truncated": truncated,
+        }))
+    }
+}
+
+
