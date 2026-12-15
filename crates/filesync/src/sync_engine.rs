@@ -464,6 +464,20 @@ impl SyncEngine {
     /// [`SyncEngine::scan`].
     pub fn scan_with_dirty(&self, dirty: &HashSet<PathBuf>) -> std::io::Result<Manifest> {
         let total = std::time::Instant::now();
+        // Offline guard: if the share root disappeared, was unmounted or is
+        // unreadable, fail the scan and keep the previous manifest. Never let
+        // an empty result diff into mass deletions.
+        match std::fs::symlink_metadata(&self.root) {
+            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("share root is not a directory: {:?}", self.root),
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+        std::fs::read_dir(&self.root)?;
         let cache = ManifestCache::load(&self.root);
         let (m, mut updated, stats) = manifest::build_manifest(
             &self.root,

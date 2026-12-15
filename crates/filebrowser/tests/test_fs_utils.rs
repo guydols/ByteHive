@@ -147,3 +147,31 @@ fn search_dir_recurses_into_subdirectories() {
     assert_eq!(results.len(), 1);
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn resolve_blocks_bh_filesync_components() {
+    let root = tmp_dir("resolve_bh");
+    fs::create_dir_all(root.join(".bh_filesync/trash")).unwrap();
+    fs::write(root.join(".bh_filesync/deletion-ledger.json"), b"[]").unwrap();
+    assert!(resolve(&root, ".bh_filesync").is_err());
+    assert!(resolve(&root, "./.bh_filesync/deletion-ledger.json").is_err());
+    assert!(resolve(&root, "a/./.bh_filesync/x").is_err());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn resolve_rejects_symlinks_and_keeps_backslash() {
+    use std::os::unix::fs::symlink;
+    let root = tmp_dir("resolve_symlink");
+    let out = tmp_dir("resolve_symlink_out");
+    fs::write(out.join("secret"), b"s").unwrap();
+    symlink(out.join("secret"), root.join("link")).unwrap();
+    symlink(&out, root.join("linkdir")).unwrap();
+    assert!(resolve(&root, "link").is_err());
+    assert!(resolve(&root, "linkdir/secret").is_err());
+    fs::write(root.join("a\\b.txt"), b"x").unwrap();
+    let p = resolve(&root, "a\\b.txt").unwrap();
+    assert_eq!(p, root.join("a\\b.txt"));
+    fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&out).unwrap();
+}

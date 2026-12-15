@@ -449,34 +449,31 @@ pub fn invalidate_dir_cache(cache: &DirSizeCache, path: &Path) {
 }
 
 pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
-    let rel = rel.trim_start_matches('/').replace('\\', "/");
+    // Leading '/' is tolerated for UI compatibility; backslash is a normal
+    // filename character on Linux and is NOT rewritten.
+    let rel = rel.trim_start_matches('/');
 
-    for component in Path::new(&rel).components() {
+    let mut abs = root.to_path_buf();
+    for component in Path::new(rel).components() {
         match component {
             Component::ParentDir => return Err("path traversal not allowed".into()),
             Component::Prefix(_) | Component::RootDir => {
                 return Err("absolute paths not allowed".into())
             }
-            _ => {}
-        }
-    }
-
-    let abs = root.join(&rel);
-
-    let root_canon = root.canonicalize().map_err(|e| e.to_string())?;
-    if abs.exists() {
-        let abs_canon = abs.canonicalize().map_err(|e| e.to_string())?;
-        if !abs_canon.starts_with(&root_canon) {
-            return Err("path escapes root".into());
-        }
-    } else {
-        if let Some(parent) = abs.parent() {
-            if parent.exists() {
-                let parent_canon = parent.canonicalize().map_err(|e| e.to_string())?;
-                if !parent_canon.starts_with(&root_canon) {
-                    return Err("path escapes root".into());
+            Component::Normal(part) => {
+                if part == ".bh_filesync" {
+                    return Err("not found".into());
+                }
+                abs.push(part);
+                // Never traverse through a symlink, and the leaf itself must
+                // not be a symlink (not found semantics).
+                if let Ok(md) = std::fs::symlink_metadata(&abs) {
+                    if md.file_type().is_symlink() {
+                        return Err("not found".into());
+                    }
                 }
             }
+            Component::CurDir => {}
         }
     }
 

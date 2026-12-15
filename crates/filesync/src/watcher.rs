@@ -84,21 +84,26 @@ pub fn start_watcher(
     root: PathBuf,
     tx: Sender<FsEvent>,
 ) -> std::io::Result<thread::JoinHandle<()>> {
-    let root = root.canonicalize().unwrap_or(root);
-
+    // Never canonicalize: the watcher works on the configured root and skips
+    // symlinks (WalkDir follow_links(false) + inotify DONT_FOLLOW mask).
     let watch_mask = WatchMask::CREATE
         | WatchMask::CLOSE_WRITE
         | WatchMask::DELETE
         | WatchMask::DELETE_SELF
         | WatchMask::MOVE_SELF
         | WatchMask::MOVED_FROM
-        | WatchMask::MOVED_TO;
+        | WatchMask::MOVED_TO
+        | WatchMask::DONT_FOLLOW;
 
     let mut inotify = Inotify::init()?;
     let mut wd_map: HashMap<WatchDescriptor, PathBuf> = HashMap::with_capacity(64);
 
-    for entry in WalkDir::new(&root).into_iter().filter_map(Result::ok) {
-        if entry.file_type().is_dir() {
+    for entry in WalkDir::new(&root)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if entry.file_type().is_dir() && !entry.file_type().is_symlink() {
             match inotify.watches().add(entry.path(), watch_mask) {
                 Ok(wd) => {
                     wd_map.insert(wd, entry.path().to_path_buf());

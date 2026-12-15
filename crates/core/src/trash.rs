@@ -36,11 +36,26 @@ fn validate_rel(rel: &Path) -> Result<(), &'static str> {
     }
     for component in rel.components() {
         match component {
-            Component::ParentDir | Component::Prefix(_) | Component::RootDir => {
+            Component::ParentDir
+            | Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir => {
                 return Err("unsafe path in trash entry");
             }
-            Component::Normal(_) | Component::CurDir => {}
+            Component::Normal(_) => {}
         }
+    }
+    Ok(())
+}
+
+/// Trash ids must be a single safe path component (no separators/dots).
+fn validate_id(id: &str) -> Result<(), &'static str> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("unsafe trash id");
     }
     Ok(())
 }
@@ -79,10 +94,26 @@ impl TrashManager {
         let Ok(data) = std::fs::read_to_string(&path) else {
             return Vec::new();
         };
-        serde_json::from_str::<Vec<TrashEntry>>(&data).unwrap_or_else(|e| {
+        let mut entries = serde_json::from_str::<Vec<TrashEntry>>(&data).unwrap_or_else(|e| {
             log::warn!("trash: failed to parse index: {e}; treating as empty");
             Vec::new()
-        })
+        });
+        // Skip entries with forged/unsafe ids or trash paths; never touch
+        // anything outside the trash directory.
+        entries.retain(|e| {
+            let ok = validate_id(&e.id).is_ok()
+                && validate_rel(&e.trash_rel_path).is_ok()
+                && e.trash_rel_path
+                    .components()
+                    .next()
+                    .map(|c| c.as_os_str() == e.id.as_str())
+                    .unwrap_or(false);
+            if !ok {
+                log::warn!("trash: skipping invalid index entry id={:?}", e.id);
+            }
+            ok
+        });
+        entries
     }
 
     fn save_index(&self, index: &[TrashEntry]) {
@@ -203,6 +234,7 @@ impl TrashManager {
         dest_override: Option<&Path>,
     ) -> Result<PathBuf, TrashRestoreError> {
         let _guard = self.lock.lock();
+        validate_id(id).map_err(|m| TrashRestoreError::UnsafePath(m.to_string()))?;
         let mut index = self.load_index();
 
         let pos = index
@@ -235,6 +267,17 @@ impl TrashManager {
             return Err(TrashRestoreError::NotFound(format!(
                 "trash data missing for id {id:?}"
             )));
+        }
+        let trash_canon = trash_dir.canonicalize().map_err(|e| {
+            TrashRestoreError::Io(format!("trash dir canonicalize: {e}"))
+        })?;
+        let trash_full_canon = trash_full.canonicalize().map_err(|e| {
+            TrashRestoreError::Io(format!("trash entry canonicalize: {e}"))
+        })?;
+        if !trash_full_canon.starts_with(&trash_canon) {
+            return Err(TrashRestoreError::UnsafePath(
+                "trash path escapes trash dir".into(),
+            ));
         }
         let dest_full = self.root.join(&dest_rel);
 
@@ -276,10 +319,12 @@ impl TrashManager {
         let _guard = self.lock.lock();
         let mut index = self.load_index();
 
+        validate_id(id)?;
         let pos = index
             .iter()
             .position(|e| e.id == id)
             .ok_or_else(|| format!("no trash entry with id {id:?}"))?;
+        validate_rel(&index[pos].trash_rel_path)?;
 
         let entry_dir = self.trash_dir().join(&index[pos].id);
         if let Err(e) = std::fs::remove_dir_all(&entry_dir) {

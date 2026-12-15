@@ -835,3 +835,18 @@ fn clear_tombstones_removes_on_recreate_win() {
     assert!(!DeletionLedger::load(&dir).contains(&PathBuf::from("back.txt")));
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn scan_missing_root_errors_and_keeps_old_manifest() {
+    let root = tmp_dir("missing_root_guard");
+    fs::write(root.join("keep.txt"), b"keep").unwrap();
+    let eng = make_engine(root.clone());
+    let m1 = eng.scan().unwrap();
+    assert!(m1.files.contains_key(Path::new("keep.txt")));
+    fs::remove_dir_all(&root).unwrap();
+    let err = eng.scan().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    let m2 = eng.get_manifest();
+    assert!(m2.files.contains_key(Path::new("keep.txt")));
+    assert_eq!(m2.files.len(), m1.files.len());
+}
