@@ -90,9 +90,11 @@ impl App for FileBrowserApp {
             ));
         };
 
-        if !root.exists() {
+        if bytehive_core::safefs::SafeRoot::open(&root).is_err() {
             std::fs::create_dir_all(&root).map_err(CoreError::Io)?;
         }
+        // Reject symlink roots / non-directories up front (no symlinks ever).
+        bytehive_core::safefs::SafeRoot::open(&root).map_err(CoreError::Io)?;
 
         let trash_manager =
             bytehive_core::TrashManager::new(root.clone(), self.filesync_trash_expiry_days);

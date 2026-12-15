@@ -1,9 +1,95 @@
+use bytehive_core::safefs::{EntryKind, RelPath, SafeRoot};
 use bytehive_core::HttpResponse;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Open a share root safely (no symlinks, absolute, normalized).
+pub fn open_safe_root(root: &Path) -> Result<SafeRoot, String> {
+    SafeRoot::open(root).map_err(|e| format!("not found: {e}"))
+}
+
+/// Parse a UI-supplied relative path into [`RelPath`]. Leading `/` is
+/// tolerated for UI compatibility; `.` segments are ignored; `\` is a normal
+/// filename character. Rejects `..`, absolute/prefix components, NUL and
+/// `.bh_filesync`. Returns `None` for the root (empty path).
+pub fn parse_rel(rel: &str) -> Result<Option<RelPath>, String> {
+    let raw = rel.trim_start_matches('/');
+    let mut parts: Vec<OsString> = Vec::new();
+    for part in raw.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err("path traversal not allowed".into());
+        }
+        if part == ".bh_filesync" {
+            return Err("not found".into());
+        }
+        if part.contains('\0') {
+            return Err("invalid path".into());
+        }
+        parts.push(OsString::from(part));
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    RelPath::from_os(parts)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+fn join_rel_path(base: Option<&RelPath>, name: &OsStr) -> Option<RelPath> {
+    let mut parts: Vec<OsString> = Vec::new();
+    if let Some(base) = base {
+        for c in base.as_path().components() {
+            if let Component::Normal(p) = c {
+                parts.push(p.to_os_string());
+            }
+        }
+    }
+    parts.push(name.to_os_string());
+    RelPath::from_os(parts).ok()
+}
+
+fn join_rel_buf(base: &Path, name: &OsStr) -> PathBuf {
+    let mut p = base.to_path_buf();
+    p.push(name);
+    p
+}
+
+/// Parse and verify a relative path against `safe`: every existing component
+/// must be non-symlink (intermediate components must be directories).
+/// Missing trailing components are allowed (for mkdir/upload/copy targets).
+pub fn resolve_rel(safe: &SafeRoot, rel: &str) -> Result<Option<RelPath>, String> {
+    let Some(rp) = parse_rel(rel)? else {
+        return Ok(None);
+    };
+    let comps: Vec<OsString> = rp
+        .as_path()
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(p) => Some(p.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    let mut prefix: Vec<OsString> = Vec::new();
+    for (i, part) in comps.iter().enumerate() {
+        prefix.push(part.clone());
+        let cur = RelPath::from_os(prefix.clone()).map_err(|e| e.to_string())?;
+        match safe.kind(&cur).map_err(|e| e.to_string())? {
+            Some(EntryKind::Symlink) => return Err("not found".into()),
+            Some(EntryKind::Dir) => {}
+            Some(_) if i + 1 < comps.len() => return Err("not found".into()),
+            Some(_) => {}
+            None => return Ok(Some(rp)),
+        }
+    }
+    Ok(Some(rp))
+}
 
 /// Guardrails for zip downloads. A 504 from a reverse proxy almost always
 /// means the request buffered for longer than the proxy's timeout, so fail
@@ -56,28 +142,23 @@ pub fn new_dir_size_cache() -> DirSizeCache {
 ///
 /// `None` when the directory can't be listed.
 fn fingerprint_dir(path: &Path) -> Option<(i64, usize)> {
-    let mut max_mtime: i64 = 0;
-    if let Ok(meta) = std::fs::metadata(path) {
-        if let Ok(m) = meta.modified() {
-            if let Ok(d) = m.duration_since(std::time::UNIX_EPOCH) {
-                max_mtime = d.as_secs() as i64;
-            }
-        }
-    }
-    let rd = std::fs::read_dir(path).ok()?;
+    let safe = SafeRoot::open(path).ok()?;
+    let mut max_mtime: i64 = safe.root_metadata().ok().map(|m| m.mtime_s).unwrap_or(0);
+    let entries = safe.read_dir_root().ok()?;
     let mut child_count: usize = 0;
-    for entry in rd.flatten() {
-        if entry.file_name().to_string_lossy() == ".bh_filesync" {
+    for entry in entries {
+        if entry.name.to_string_lossy() == ".bh_filesync" {
+            continue;
+        }
+        if entry.kind == EntryKind::Symlink {
             continue;
         }
         child_count += 1;
-        if let Ok(meta) = entry.metadata() {
-            if let Ok(m) = meta.modified() {
-                if let Ok(d) = m.duration_since(std::time::UNIX_EPOCH) {
-                    let s = d.as_secs() as i64;
-                    if s > max_mtime {
-                        max_mtime = s;
-                    }
+        if let Some(child) = join_rel_path(None, &entry.name) {
+            if let Ok(Some(meta)) = safe.metadata(&child) {
+                let s = meta.mtime_s;
+                if s > max_mtime {
+                    max_mtime = s;
                 }
             }
         }
@@ -262,9 +343,9 @@ pub fn scan_tree_into_cache(
     cache: &DirSizeCache,
     should_stop: Option<&dyn Fn() -> bool>,
 ) -> usize {
-    if !root.is_dir() {
+    let Ok(safe) = SafeRoot::open(root) else {
         return 0;
-    }
+    };
     let stopped = || should_stop.map(|f| f()).unwrap_or(false);
 
     struct Partial {
@@ -275,7 +356,9 @@ pub fn scan_tree_into_cache(
         child_dirs: Vec<PathBuf>,
     }
 
-    let mut stack: Vec<(PathBuf, bool)> = vec![(root.to_path_buf(), false)];
+    // Keys are root-relative paths (empty = root); cache keys are the
+    // canonical absolute paths built via SafeRoot::abs_path.
+    let mut stack: Vec<(PathBuf, bool)> = vec![(PathBuf::new(), false)];
     let mut partials: HashMap<PathBuf, Partial> = HashMap::new();
     let mut done: HashMap<PathBuf, (u64, u64)> = HashMap::new();
     let mut batch: Vec<(PathBuf, CachedDirSize)> = Vec::new();
@@ -301,8 +384,16 @@ pub fn scan_tree_into_cache(
                     }
                 }
                 done.insert(path.clone(), (bytes, count));
+                let abs_key = if path.as_os_str().is_empty() {
+                    safe.path().to_path_buf()
+                } else {
+                    match RelPath::new(&path) {
+                        Ok(rp) => safe.abs_path(&rp),
+                        Err(_) => continue,
+                    }
+                };
                 batch.push((
-                    path,
+                    abs_key,
                     CachedDirSize {
                         bytes,
                         count,
@@ -318,15 +409,33 @@ pub fn scan_tree_into_cache(
             log::info!("scan_tree_into_cache aborted by shutdown before {:?}", path);
             break;
         }
-        // Single read_dir per directory; the listing feeds both the
-        // fingerprint and the bottom-up totals (no second IO).
-        let dir_mtime: i64 = std::fs::metadata(&path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let Ok(rd) = std::fs::read_dir(&path) else {
+        let rel_rp = if path.as_os_str().is_empty() {
+            None
+        } else {
+            match RelPath::new(&path) {
+                Ok(rp) => Some(rp),
+                Err(_) => continue,
+            }
+        };
+        // Single SafeRoot listing per directory; feeds fingerprint + totals.
+        let dir_mtime: i64 = match &rel_rp {
+            Some(rp) => safe
+                .metadata(rp)
+                .ok()
+                .flatten()
+                .map(|m| m.mtime_s)
+                .unwrap_or(0),
+            None => safe
+                .root_metadata()
+                .ok()
+                .map(|m| m.mtime_s)
+                .unwrap_or(0),
+        };
+        let entries = match &rel_rp {
+            Some(rp) => safe.read_dir(rp),
+            None => safe.read_dir_root(),
+        };
+        let Ok(entries) = entries else {
             partials.insert(
                 path.clone(),
                 Partial {
@@ -346,7 +455,7 @@ pub fn scan_tree_into_cache(
         let mut fp_count: usize = 0;
         let mut child_dirs: Vec<PathBuf> = Vec::new();
         if !over_budget {
-            for entry in rd.flatten() {
+            for entry in entries {
                 seen += 1;
                 if seen > SCAN_TREE_MAX_ENTRIES {
                     over_budget = true;
@@ -358,32 +467,29 @@ pub fn scan_tree_into_cache(
                     );
                     break;
                 }
-                if entry.file_name().to_string_lossy() == ".bh_filesync" {
+                if entry.name.to_string_lossy() == ".bh_filesync"
+                    || entry.kind == EntryKind::Symlink
+                {
                     continue;
                 }
                 fp_count += 1;
-                // One metadata call per child, reused for type + len + mtime.
-                let meta = entry.metadata().ok();
+                let Some(child_rp) = join_rel_path(rel_rp.as_ref(), &entry.name) else {
+                    continue;
+                };
+                let meta = safe.metadata(&child_rp).ok().flatten();
                 if let Some(m) = &meta {
-                    if let Ok(t) = m.modified() {
-                        if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
-                            let s = d.as_secs() as i64;
-                            if s > fp_max {
-                                fp_max = s;
-                            }
-                        }
+                    if m.mtime_s > fp_max {
+                        fp_max = m.mtime_s;
                     }
                 }
-                let is_dir = meta
-                    .as_ref()
-                    .map(|m| m.is_dir())
-                    .unwrap_or_else(|| entry.path().is_dir());
-                if is_dir {
-                    child_dirs.push(entry.path());
-                } else {
-                    file_count += 1;
-                    file_bytes =
-                        file_bytes.saturating_add(meta.as_ref().map(|m| m.len()).unwrap_or(0));
+                match entry.kind {
+                    EntryKind::Dir => child_dirs.push(join_rel_buf(&path, &entry.name)),
+                    EntryKind::File => {
+                        file_count += 1;
+                        file_bytes =
+                            file_bytes.saturating_add(meta.map(|m| m.size).unwrap_or(0));
+                    }
+                    EntryKind::Symlink | EntryKind::Other => {}
                 }
             }
         }
@@ -449,100 +555,148 @@ pub fn invalidate_dir_cache(cache: &DirSizeCache, path: &Path) {
 }
 
 pub fn resolve(root: &Path, rel: &str) -> Result<PathBuf, String> {
-    // Leading '/' is tolerated for UI compatibility; backslash is a normal
-    // filename character on Linux and is NOT rewritten.
-    let rel = rel.trim_start_matches('/');
+    let safe = open_safe_root(root)?;
+    match resolve_rel(&safe, rel)? {
+        Some(rp) => Ok(safe.abs_path(&rp)),
+        None => Ok(safe.path().to_path_buf()),
+    }
+}
 
-    let mut abs = root.to_path_buf();
-    for component in Path::new(rel).components() {
-        match component {
-            Component::ParentDir => return Err("path traversal not allowed".into()),
-            Component::Prefix(_) | Component::RootDir => {
-                return Err("absolute paths not allowed".into())
-            }
-            Component::Normal(part) => {
-                if part == ".bh_filesync" {
-                    return Err("not found".into());
+fn copy_tree_rel(safe: &SafeRoot, from: &RelPath, to: &RelPath) -> Result<(), String> {
+    let meta = safe
+        .metadata(from)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("not found: {}", from))?;
+    match meta.kind {
+        EntryKind::Symlink => return Err("refusing to copy symlink".into()),
+        EntryKind::Dir => {
+            safe.create_dir_all(to).map_err(|e| e.to_string())?;
+            for entry in safe.read_dir(from).map_err(|e| e.to_string())? {
+                if entry.kind == EntryKind::Symlink {
+                    continue;
                 }
-                abs.push(part);
-                // Never traverse through a symlink, and the leaf itself must
-                // not be a symlink (not found semantics).
-                if let Ok(md) = std::fs::symlink_metadata(&abs) {
-                    if md.file_type().is_symlink() {
-                        return Err("not found".into());
-                    }
+                if entry.name.to_string_lossy() == ".bh_filesync" {
+                    continue;
                 }
+                let child_from = join_rel_path(Some(from), &entry.name)
+                    .ok_or_else(|| "unsafe child path".to_string())?;
+                let child_to = join_rel_path(Some(to), &entry.name)
+                    .ok_or_else(|| "unsafe child path".to_string())?;
+                copy_tree_rel(safe, &child_from, &child_to)?;
             }
-            Component::CurDir => {}
+            Ok(())
+        }
+        _ => {
+            if let Some(parent) = to.parent() {
+                safe.create_dir_all(&parent).map_err(|e| e.to_string())?;
+            }
+            let bytes = safe.read(from).map_err(|e| e.to_string())?;
+            safe.write_atomic(to, &bytes).map_err(|e| e.to_string())
         }
     }
+}
 
-    Ok(abs)
+/// Safe root-relative copy (files or directories; symlinks rejected/skipped).
+pub fn copy_rel(safe: &SafeRoot, from: &RelPath, to: &RelPath) -> Result<(), String> {
+    copy_tree_rel(safe, from, to)
 }
 
 pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
+    // Explicit paths (legacy signature): reject symlinks at every level and
+    // copy files without following them.
+    let src_md = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if src_md.file_type().is_symlink() {
+        return Err("refusing to copy symlink".into());
+    }
+    if !src_md.is_dir() {
+        return Err("source is not a directory".into());
+    }
     std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let ty = entry.file_type().map_err(|e| e.to_string())?;
-        let dst_path = dst.join(entry.file_name());
+        if ty.is_symlink() {
+            continue;
+        }
+        let src_path = entry.path();
+        let mut dst_path = dst.to_path_buf();
+        dst_path.push(entry.file_name());
         if ty.is_dir() {
-            copy_dir_all(&entry.path(), &dst_path)?;
+            copy_dir_all(&src_path, &dst_path)?;
         } else {
-            std::fs::copy(entry.path(), &dst_path).map_err(|e| e.to_string())?;
+            let f = std::fs::File::open(&src_path).map_err(|e| e.to_string())?;
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dst_path)
+                .map_err(|e| e.to_string())?;
+            std::io::copy(&mut &f, &mut out).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
 }
 
-/// Recursively sum a directory: `(total_bytes, file_count)`.
-///
-/// Walks with an explicit stack (no recursion depth risk), skips the internal
-/// `.bh_filesync` folder, and stops after `max_entries` filesystem entries so
-/// a huge tree can't stall `ls`. `size` of a directory entry itself is ignored;
-/// only file contents count. On error the partial totals are returned.
-pub fn dir_size(path: &Path, max_entries: usize) -> (u64, u64) {
+fn dir_size_rel(safe: &SafeRoot, root_rel: Option<&RelPath>, max_entries: usize) -> (u64, u64) {
     let mut total_bytes: u64 = 0;
     let mut file_count: u64 = 0;
     let mut seen: usize = 0;
-    let mut stack: Vec<PathBuf> = vec![path.to_path_buf()];
+    let mut stack: Vec<Option<RelPath>> = vec![root_rel.cloned()];
     while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
+        let entries = match &dir {
+            Some(rp) => safe.read_dir(rp),
+            None => safe.read_dir_root(),
+        };
+        let Ok(entries) = entries else {
             continue;
         };
-        for entry in rd.flatten() {
+        for entry in entries {
             seen += 1;
             if seen > max_entries {
                 log::warn!(
-                    "dir_size truncated: path={:?} cap={} bytes_so_far={} files_so_far={}",
-                    path,
+                    "dir_size truncated: cap={} bytes_so_far={} files_so_far={}",
                     max_entries,
                     total_bytes,
                     file_count
                 );
                 return (total_bytes, file_count);
             }
-            if entry.file_name().to_string_lossy() == ".bh_filesync" {
+            let name = entry.name.to_string_lossy();
+            if name == ".bh_filesync" || entry.kind == EntryKind::Symlink {
                 continue;
             }
-            let p = entry.path();
-            // Fast path: use dir-entry metadata when it already tells us the type.
-            let is_dir = entry
-                .file_type()
-                .map(|t| t.is_dir())
-                .unwrap_or_else(|_| p.is_dir());
-            if is_dir {
-                stack.push(p);
-            } else {
-                file_count += 1;
-                // Metadata len is cheaper than opening the file; fall back to 0
-                // when it cannot be read.
-                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                total_bytes = total_bytes.saturating_add(len);
+            let Some(child) = join_rel_path(dir.as_ref(), &entry.name) else {
+                continue;
+            };
+            match entry.kind {
+                EntryKind::Dir => stack.push(Some(child)),
+                EntryKind::File => {
+                    file_count += 1;
+                    let len = safe
+                        .metadata(&child)
+                        .ok()
+                        .flatten()
+                        .map(|m| m.size)
+                        .unwrap_or(0);
+                    total_bytes = total_bytes.saturating_add(len);
+                }
+                EntryKind::Symlink | EntryKind::Other => {}
             }
         }
     }
     (total_bytes, file_count)
+}
+
+/// Recursively sum a directory: `(total_bytes, file_count)`.
+///
+/// Walks with an explicit stack (no recursion depth risk), skips the internal
+/// `.bh_filesync` folder and symlinks, and stops after `max_entries`
+/// filesystem entries so a huge tree can't stall `ls`. `size` of a directory
+/// entry itself is ignored; only file contents count.
+pub fn dir_size(path: &Path, max_entries: usize) -> (u64, u64) {
+    let Ok(safe) = SafeRoot::open(path) else {
+        return (0, 0);
+    };
+    dir_size_rel(&safe, None, max_entries)
 }
 
 /// Extensions where deflate barely shrinks anything (already compressed
@@ -597,49 +751,59 @@ fn zip_options_for(name: &str) -> zip::write::SimpleFileOptions {
     }
 }
 
-pub fn search_dir(base: &Path, cur: &Path, query: &str, max: usize, results: &mut Vec<Value>) {
+fn search_dir_rel(
+    safe: &SafeRoot,
+    cur_rel: &Path,
+    query: &str,
+    max: usize,
+    results: &mut Vec<Value>,
+) {
     if results.len() >= max {
         return;
     }
-    // Pre-reserve for the caller's `max` budget so recursive pushes don't reallocate.
     results.reserve(max.saturating_sub(results.len()));
-    let Ok(rd) = std::fs::read_dir(cur) else {
+    let cur_rp = if cur_rel.as_os_str().is_empty() {
+        None
+    } else {
+        match RelPath::new(cur_rel) {
+            Ok(rp) => Some(rp),
+            Err(_) => return,
+        }
+    };
+    let entries = match &cur_rp {
+        Some(rp) => safe.read_dir(rp),
+        None => safe.read_dir_root(),
+    };
+    let Ok(entries) = entries else {
         return;
     };
-    for entry in rd.flatten() {
+    for entry in entries {
         if results.len() >= max {
             return;
         }
-        let name = entry.file_name().to_string_lossy().to_string();
-        // Never expose the internal .bh_filesync folder
-        if name == ".bh_filesync" {
+        let name = entry.name.to_string_lossy().to_string();
+        if name == ".bh_filesync" || entry.kind == EntryKind::Symlink {
             continue;
         }
-        let path = entry.path();
-        let rel = path
-            .strip_prefix(base)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let meta = entry.metadata().ok();
-        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let Some(child_rp) = join_rel_path(cur_rp.as_ref(), &entry.name) else {
+            continue;
+        };
+        let child_rel = join_rel_buf(cur_rel, &entry.name);
+        let rel = child_rel.to_string_lossy().to_string();
+        let meta = safe.metadata(&child_rp).ok().flatten();
+        let is_dir = entry.kind == EntryKind::Dir;
 
         if name.to_lowercase().contains(query) {
-            // Compat contract: `size` is the recursive total for dirs (see
-            // handle_ls), plus explicit `total_size`/`file_count` fields.
-            // A tight cap keeps search fast even with many dir hits.
             let (size, total_size, file_count) = if is_dir {
-                let (bytes, count) = dir_size(&path, 5_000);
+                let (bytes, count) = dir_size_rel(safe, Some(&child_rp), 5_000);
                 (bytes, bytes, count)
             } else {
-                let s = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let s = meta.as_ref().map(|m| m.size).unwrap_or(0);
                 (s, s, 1)
             };
             let mtime = meta
                 .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
+                .map(|m| m.mtime_s.max(0) as u64)
                 .unwrap_or(0);
             results.push(json!({
                 "name":       name,
@@ -653,10 +817,21 @@ pub fn search_dir(base: &Path, cur: &Path, query: &str, max: usize, results: &mu
             }));
         }
 
-        if is_dir && path.is_dir() {
-            search_dir(base, &path, query, max, results);
+        if is_dir {
+            search_dir_rel(safe, &child_rel, query, max, results);
         }
     }
+}
+
+pub fn search_dir(base: &Path, cur: &Path, query: &str, max: usize, results: &mut Vec<Value>) {
+    if results.len() >= max {
+        return;
+    }
+    let Ok(safe) = SafeRoot::open(base) else {
+        return;
+    };
+    let cur_rel = cur.strip_prefix(base).unwrap_or(Path::new("")).to_path_buf();
+    search_dir_rel(&safe, &cur_rel, query, max, results);
 }
 
 pub fn zip_directory(abs: &Path, _rel: &str) -> HttpResponse {
@@ -664,10 +839,17 @@ pub fn zip_directory(abs: &Path, _rel: &str) -> HttpResponse {
 
     let start = Instant::now();
     log::info!("zip_directory start path={:?}", abs);
+    let safe = match SafeRoot::open(abs) {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("zip_directory open {:?} failed: {e}", abs);
+            return HttpResponse::bad_request(format!("not a directory: {e}"));
+        }
+    };
 
     // Pre-scan so we can reject absurd selections with a clear 400 instead of
     // buffering gigabytes and tripping a reverse-proxy timeout (504).
-    let (total_bytes, file_count) = dir_size(abs, DIR_SIZE_MAX_ENTRIES);
+    let (total_bytes, file_count) = dir_size_rel(&safe, None, DIR_SIZE_MAX_ENTRIES);
     log::info!(
         "zip_directory scan path={:?} files={} uncompressed_bytes={}",
         abs,
@@ -706,25 +888,41 @@ pub fn zip_directory(abs: &Path, _rel: &str) -> HttpResponse {
 
         fn add_dir(
             zip: &mut zip::ZipWriter<&mut Cursor<Vec<u8>>>,
-            base: &Path,
-            cur: &Path,
+            safe: &SafeRoot,
+            cur_rel: &Path,
+            prefix: &Path,
             files_zipped: &mut u64,
             bytes_in: &mut u64,
         ) -> Result<(), String> {
-            let rd = std::fs::read_dir(cur).map_err(|e| {
-                let msg = format!("read_dir {}: {e}", cur.display());
+            let cur_rp = if cur_rel.as_os_str().is_empty() {
+                None
+            } else {
+                Some(RelPath::new(cur_rel).map_err(|e| e.to_string())?)
+            };
+            let entries = match &cur_rp {
+                Some(rp) => safe.read_dir(rp),
+                None => safe.read_dir_root(),
+            }
+            .map_err(|e| {
+                let msg = format!("read_dir {}: {e}", cur_rel.display());
                 log::error!("zip_directory {msg}");
                 msg
             })?;
-            for entry in rd.flatten() {
-                // Never bundle the internal sync folder.
-                if entry.file_name().to_string_lossy() == ".bh_filesync" {
+            for entry in entries {
+                // Never bundle the internal sync folder or symlinks.
+                if entry.name.to_string_lossy() == ".bh_filesync"
+                    || entry.kind == EntryKind::Symlink
+                {
                     continue;
                 }
-                let path = entry.path();
-                let rel = path.strip_prefix(base).unwrap_or(&path);
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if path.is_dir() {
+                let child_rp = match join_rel_path(cur_rp.as_ref(), &entry.name) {
+                    Some(rp) => rp,
+                    None => continue,
+                };
+                let child_rel = join_rel_buf(cur_rel, &entry.name);
+                let arc = join_rel_buf(prefix, &entry.name);
+                let rel_str = arc.to_string_lossy().to_string();
+                if entry.kind == EntryKind::Dir {
                     let opts = zip_options_for(&rel_str);
                     zip.add_directory(format!("{rel_str}/"), opts)
                         .map_err(|e| {
@@ -732,12 +930,11 @@ pub fn zip_directory(abs: &Path, _rel: &str) -> HttpResponse {
                             log::error!("zip_directory {msg}");
                             msg
                         })?;
-                    add_dir(zip, base, &path, files_zipped, bytes_in)?;
-                } else {
-                    // Stream from disk instead of read()-ing the whole file
-                    // into RAM, so large folders don't OOM the server.
-                    let mut f = std::fs::File::open(&path).map_err(|e| {
-                        let msg = format!("open {}: {e}", path.display());
+                    add_dir(zip, safe, &child_rel, &arc, files_zipped, bytes_in)?;
+                } else if entry.kind == EntryKind::File {
+                    // Stream from disk via SafeRoot (never follows symlinks).
+                    let mut f = safe.open_read(&child_rp).map_err(|e| {
+                        let msg = format!("open {}: {e}", rel_str);
                         log::warn!("zip_directory skip {msg}");
                         msg
                     })?;
@@ -760,7 +957,14 @@ pub fn zip_directory(abs: &Path, _rel: &str) -> HttpResponse {
             Ok(())
         }
 
-        add_dir(&mut zip, abs, abs, &mut files_zipped, &mut bytes_in)?;
+        add_dir(
+            &mut zip,
+            &safe,
+            Path::new(""),
+            Path::new(""),
+            &mut files_zipped,
+            &mut bytes_in,
+        )?;
         zip.finish().map_err(|e| {
             let msg = format!("zip finish: {e}");
             log::error!("zip_directory {msg} path={:?}", abs);
@@ -831,16 +1035,28 @@ pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
         return Err("too many paths selected (max 500)".into());
     }
 
-    let mut resolved: Vec<(PathBuf, String)> = Vec::with_capacity(rels.len());
+    let safe = SafeRoot::open(root).map_err(|e| format!("not found: {e}"))?;
+    let mut resolved: Vec<(RelPath, String)> = Vec::with_capacity(rels.len());
     for rel in rels {
-        let abs = resolve(root, rel)?;
-        if !abs.exists() {
-            return Err(format!("not found: {rel}"));
-        }
-        if rel == ".bh_filesync" || rel.starts_with(".bh_filesync/") {
+        let trimmed = rel.trim_start_matches('/');
+        if trimmed == ".bh_filesync" || trimmed.starts_with(".bh_filesync/") {
             return Err("cannot download the internal sync folder".into());
         }
-        resolved.push((abs, rel.clone()));
+        let rp = match resolve_rel(&safe, rel)? {
+            Some(rp) => rp,
+            None => return Err(format!("not found: {rel}")),
+        };
+        let meta = safe
+            .metadata(&rp)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("not found: {rel}"))?;
+        if meta.kind == EntryKind::Symlink {
+            return Err(format!("not found: {rel}"));
+        }
+        if meta.kind != EntryKind::Dir && meta.kind != EntryKind::File {
+            return Err(format!("not found: {rel}"));
+        }
+        resolved.push((rp, rel.clone()));
     }
 
     let mut buf = Cursor::new(Vec::new());
@@ -852,9 +1068,10 @@ pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
     {
         let mut est_bytes: u64 = 0;
         let mut est_files: u64 = 0;
-        for (abs, rel) in &resolved {
-            if abs.is_dir() {
-                let (b, c) = dir_size(abs, DIR_SIZE_MAX_ENTRIES);
+        for (rp, _rel) in &resolved {
+            let meta = safe.metadata(rp).ok().flatten();
+            if meta.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
+                let (b, c) = dir_size_rel(&safe, Some(rp), DIR_SIZE_MAX_ENTRIES);
                 est_bytes = est_bytes.saturating_add(b);
                 est_files = est_files.saturating_add(c);
                 // Empty dirs contribute nothing; count the dir marker itself
@@ -864,12 +1081,12 @@ pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
                 }
             } else {
                 est_files += 1;
-                est_bytes = est_bytes.saturating_add(abs.metadata().map(|m| m.len()).unwrap_or(0));
+                est_bytes = est_bytes
+                    .saturating_add(meta.as_ref().map(|m| m.size).unwrap_or(0));
             }
             if est_files as usize > MAX_ZIP_FILE_COUNT || est_bytes > MAX_ZIP_UNCOMPRESSED_BYTES {
                 break;
             }
-            let _ = rel;
         }
         log::info!(
             "zip_paths scan count={} est_files={} est_bytes={}",
@@ -908,14 +1125,15 @@ pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
 
         fn add_file(
             zip: &mut zip::ZipWriter<&mut Cursor<Vec<u8>>>,
-            abs: &Path,
+            safe: &SafeRoot,
+            rp: &RelPath,
             arcname: &str,
             files_zipped: &mut u64,
             bytes_in: &mut u64,
         ) -> Result<(), String> {
-            // Stream from disk instead of read()-ing the whole file into RAM.
-            let mut f = std::fs::File::open(abs).map_err(|e| {
-                let msg = format!("open {}: {e}", abs.display());
+            // Stream from disk via SafeRoot (never follows symlinks).
+            let mut f = safe.open_read(rp).map_err(|e| {
+                let msg = format!("open {arcname}: {e}");
                 log::warn!("zip_paths skip {msg}");
                 msg
             })?;
@@ -938,24 +1156,27 @@ pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
 
         fn add_dir_recursive(
             zip: &mut zip::ZipWriter<&mut Cursor<Vec<u8>>>,
-            abs_dir: &Path,
+            safe: &SafeRoot,
+            dir_rp: &RelPath,
             prefix: &str,
             files_zipped: &mut u64,
             bytes_in: &mut u64,
         ) -> Result<(), String> {
-            let rd = std::fs::read_dir(abs_dir).map_err(|e| {
-                let msg = format!("read_dir {}: {e}", abs_dir.display());
+            let entries = safe.read_dir(dir_rp).map_err(|e| {
+                let msg = format!("read_dir {prefix}: {e}");
                 log::error!("zip_paths {msg}");
                 msg
             })?;
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name == ".bh_filesync" {
+            for entry in entries {
+                let name = entry.name.to_string_lossy().to_string();
+                if name == ".bh_filesync" || entry.kind == EntryKind::Symlink {
                     continue;
                 }
-                let path = entry.path();
+                let Some(child_rp) = join_rel_path(Some(dir_rp), &entry.name) else {
+                    continue;
+                };
                 let arcname = format!("{prefix}/{name}");
-                if path.is_dir() {
+                if entry.kind == EntryKind::Dir {
                     let opts = zip_options_for(&arcname);
                     zip.add_directory(format!("{arcname}/"), opts)
                         .map_err(|e| {
@@ -963,17 +1184,18 @@ pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
                             log::error!("zip_paths {msg}");
                             msg
                         })?;
-                    add_dir_recursive(&mut *zip, &path, &arcname, files_zipped, bytes_in)?;
-                } else {
-                    add_file(&mut *zip, &path, &arcname, files_zipped, bytes_in)?;
+                    add_dir_recursive(&mut *zip, safe, &child_rp, &arcname, files_zipped, bytes_in)?;
+                } else if entry.kind == EntryKind::File {
+                    add_file(&mut *zip, safe, &child_rp, &arcname, files_zipped, bytes_in)?;
                 }
             }
             Ok(())
         }
 
-        for (abs, rel) in &resolved {
-            let arcname = rel.replace('\\', "/");
-            if abs.is_dir() {
+        for (rp, rel) in &resolved {
+            let arcname = rel.trim_start_matches('/').to_string();
+            let meta = safe.metadata(rp).map_err(|e| e.to_string())?;
+            if meta.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
                 let opts = zip_options_for(&arcname);
                 zip.add_directory(format!("{arcname}/"), opts)
                     .map_err(|e| {
@@ -981,9 +1203,9 @@ pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
                         log::error!("zip_paths {msg}");
                         msg
                     })?;
-                add_dir_recursive(&mut zip, abs, &arcname, &mut files_zipped, &mut bytes_in)?;
+                add_dir_recursive(&mut zip, &safe, rp, &arcname, &mut files_zipped, &mut bytes_in)?;
             } else {
-                add_file(&mut zip, abs, &arcname, &mut files_zipped, &mut bytes_in)?;
+                add_file(&mut zip, &safe, rp, &arcname, &mut files_zipped, &mut bytes_in)?;
             }
         }
         zip.finish().map_err(|e| {
@@ -1032,6 +1254,17 @@ pub fn zip_paths(root: &Path, rels: &[String]) -> Result<HttpResponse, String> {
         },
         body: out,
     })
+}
+
+/// Cache key for a root-relative path without touching the filesystem.
+pub fn cache_key(root: &Path, rel: &Path) -> PathBuf {
+    let mut p = root.to_path_buf();
+    for c in rel.components() {
+        if let Component::Normal(part) = c {
+            p.push(part);
+        }
+    }
+    p
 }
 
 pub fn extension(name: &str) -> &str {

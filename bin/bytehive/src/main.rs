@@ -1,5 +1,6 @@
 use bytehive_core::auth::Auth;
 use bytehive_core::config::FrameworkConfig;
+use bytehive_core::config_store::ConfigStore;
 use bytehive_core::logging;
 use bytehive_core::{ApiServer, AppRegistry, MessageBus, UserStore};
 use bytehive_filebrowser::FileBrowserApp;
@@ -15,39 +16,33 @@ struct Cli {
     config: PathBuf,
 }
 
-/// How the config file was obtained. The server starts in every case; only
-/// `Loaded`/`Absent` may be rewritten by the user store.
+/// How the config file was obtained. Only `Loaded`/`Absent` can reach the
+/// running server: corrupt/invalid configs fail closed at startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigState {
     Loaded,
     Absent,
-    Invalid,
 }
 
-/// Load the config without ever aborting. A missing file yields defaults
-/// (first-run setup can create it); an unreadable or invalid file yields
-/// defaults and is marked `Invalid` so it is never overwritten.
-fn load_config(path: &Path) -> (FrameworkConfig, ConfigState, Option<String>) {
+/// Load the config. A missing file yields defaults (first-run setup can create
+/// it, marked `Absent`); an unreadable, corrupt or invalid file is an error and
+/// the server refuses to start (fail-closed; nothing is rewritten).
+fn load_config(path: &Path) -> Result<(FrameworkConfig, ConfigState, Option<String>), String> {
     match std::fs::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((
             FrameworkConfig::default(),
             ConfigState::Absent,
             Some(format!(
                 "config file {} not found — starting with built-in defaults",
                 path.display()
             )),
-        ),
-        _ => match FrameworkConfig::load(path) {
-            Ok(c) => (c, ConfigState::Loaded, None),
-            Err(e) => (
-                FrameworkConfig::default(),
-                ConfigState::Invalid,
-                Some(format!(
-                    "config file {} is unusable ({e}) — starting with built-in defaults; \
-                     the file will not be rewritten",
-                    path.display()
-                )),
-            ),
+        )),
+        _ => match ConfigStore::new(path).load() {
+            Ok(c) => Ok((c, ConfigState::Loaded, None)),
+            Err(e) => Err(format!(
+                "config file {} is invalid ({e}) — refusing to start",
+                path.display()
+            )),
         },
     }
 }
@@ -55,12 +50,20 @@ fn load_config(path: &Path) -> (FrameworkConfig, ConfigState, Option<String>) {
 fn main() {
     let cli = Cli::parse();
 
-    let (cfg, config_state, config_notice) = load_config(&cli.config);
+    let (cfg, config_state, config_notice) = match load_config(&cli.config) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
     let cfg = Arc::new(cfg);
 
     // Raw text kept so UserStore can splice auth sections back on every
     // mutation without disturbing comments/formatting elsewhere.
-    let raw_toml = FrameworkConfig::load_raw(&cli.config);
+    let raw_toml = ConfigStore::new(&cli.config)
+        .read_raw()
+        .unwrap_or_default();
 
     std::env::set_var("RUST_LOG", &cfg.framework.log_level);
     let stderr_logger = env_logger::Builder::from_default_env().build();
@@ -89,9 +92,8 @@ fn main() {
         log::warn!("log cleanup not started: {e}");
     }
 
-    // Never let the user store rewrite a config file we could not parse.
+    // First-run (`Absent`) and loaded configs may be persisted via ConfigStore.
     let persist_path = match config_state {
-        ConfigState::Invalid => None,
         ConfigState::Loaded | ConfigState::Absent => Some(cli.config.clone()),
     };
 
@@ -114,6 +116,7 @@ fn main() {
     );
 
     register_filesync(&registry, &cfg);
+    register_filebrowser(&registry, &cfg);
 
     let api = ApiServer::new(
         cfg.framework.http_addr.clone(),
@@ -138,14 +141,31 @@ fn main() {
     }
 }
 
+fn should_register_filesync(cfg: &FrameworkConfig) -> bool {
+    cfg.apps.contains_key("filesync")
+}
+
+fn should_register_filebrowser(cfg: &FrameworkConfig) -> bool {
+    // Filebrowser registers on its own section, and stays registered for
+    // legacy configs that only define `[apps.filesync]` (its root fallback).
+    cfg.apps.contains_key("filebrowser") || cfg.apps.contains_key("filesync")
+}
+
 fn register_filesync(registry: &Arc<AppRegistry>, cfg: &FrameworkConfig) {
-    if !cfg.apps.contains_key("filesync") {
-        log::debug!("no [apps.filesync] config — skipping");
+    if !should_register_filesync(cfg) {
+        log::debug!("no [apps.filesync] config — skipping filesync");
         return;
     }
     match registry.register(bytehive_filesync::FileSyncApp::new()) {
         Ok(()) => log::info!("filesync registered"),
         Err(e) => log::error!("failed to register filesync: {e}"),
+    }
+}
+
+fn register_filebrowser(registry: &Arc<AppRegistry>, cfg: &FrameworkConfig) {
+    if !should_register_filebrowser(cfg) {
+        log::debug!("no [apps.filebrowser] or [apps.filesync] config — skipping filebrowser");
+        return;
     }
     match registry.register(FileBrowserApp::new(cfg)) {
         Ok(()) => log::info!("filebrowser registered"),
@@ -182,7 +202,7 @@ mod tests {
     #[test]
     fn missing_config_starts_with_defaults() {
         let (_d, path) = tmp_file("config.toml", None);
-        let (cfg, state, notice) = load_config(&path);
+        let (cfg, state, notice) = load_config(&path).unwrap();
         assert_eq!(state, ConfigState::Absent);
         assert!(notice.unwrap().contains("not found"));
         assert_eq!(cfg.framework.log_level, "info");
@@ -190,12 +210,21 @@ mod tests {
     }
 
     #[test]
-    fn invalid_config_starts_with_defaults_and_is_not_persisted() {
+    fn corrupt_config_fails_closed() {
         let (_d, path) = tmp_file("config.toml", Some("[framework\nnot toml"));
-        let (cfg, state, notice) = load_config(&path);
-        assert_eq!(state, ConfigState::Invalid);
-        assert!(notice.unwrap().contains("will not be rewritten"));
-        assert_eq!(cfg.framework.http_addr, "0.0.0.0:9000");
+        let err = load_config(&path).unwrap_err();
+        assert!(err.contains("invalid"), "err: {err}");
+        assert!(err.contains("refusing to start"), "err: {err}");
+    }
+
+    #[test]
+    fn config_with_empty_api_key_as_user_fails_closed() {
+        let (_d, path) = tmp_file(
+            "config.toml",
+            Some("[[api_keys]]\nname = \"k\"\nkey = \"x\"\nas_user = \"  \"\n"),
+        );
+        let err = load_config(&path).unwrap_err();
+        assert!(err.contains("as_user"), "err: {err}");
     }
 
     #[test]
@@ -204,7 +233,7 @@ mod tests {
             "config.toml",
             Some("[framework]\nhttp_addr = \"127.0.0.1:9100\"\n[logging]\nmax_files = 3\n"),
         );
-        let (cfg, state, notice) = load_config(&path);
+        let (cfg, state, notice) = load_config(&path).unwrap();
         assert_eq!(state, ConfigState::Loaded);
         assert!(notice.is_none());
         assert_eq!(cfg.framework.http_addr, "127.0.0.1:9100");
@@ -214,7 +243,58 @@ mod tests {
     #[test]
     fn repo_config_toml_still_parses() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.toml");
-        let (_cfg, state, _) = load_config(&path);
+        let (_cfg, state, _) = load_config(&path).unwrap();
         assert_eq!(state, ConfigState::Loaded);
+    }
+
+    #[test]
+    fn filebrowser_registration_is_independent_of_filesync() {
+        let mut cfg = FrameworkConfig::default();
+        assert!(!should_register_filebrowser(&cfg));
+        assert!(!should_register_filesync(&cfg));
+
+        cfg.apps.insert(
+            "filebrowser".into(),
+            toml::Value::Table(toml::map::Map::new()),
+        );
+        assert!(should_register_filebrowser(&cfg));
+        assert!(!should_register_filesync(&cfg));
+
+        let mut legacy = FrameworkConfig::default();
+        legacy.apps.insert(
+            "filesync".into(),
+            toml::Value::Table(toml::map::Map::new()),
+        );
+        assert!(should_register_filebrowser(&legacy));
+        assert!(should_register_filesync(&legacy));
+    }
+
+    #[test]
+    fn filebrowser_loads_without_filesync_section() {
+        let (_d, cfg_path) = tmp_file("config.toml", None);
+        let root = cfg_path.parent().unwrap().join("fb-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg: FrameworkConfig = toml::from_str(&format!(
+            "[apps.filebrowser]\nroot = {:?}\n",
+            root.display().to_string()
+        ))
+        .unwrap();
+        assert!(!cfg.apps.contains_key("filesync"));
+        let cfg = Arc::new(cfg);
+        let registry = AppRegistry::new(
+            MessageBus::new(),
+            Arc::clone(&cfg),
+            UserStore::empty(),
+            cfg_path.clone(),
+        );
+        register_filebrowser(&registry, &cfg);
+        let info = registry.app_info("filebrowser");
+        assert!(info.is_some(), "filebrowser registered without filesync");
+        assert_eq!(
+            info.unwrap().status,
+            bytehive_core::AppStatus::Running,
+            "filebrowser should start with its own config root"
+        );
+        registry.stop_all();
     }
 }

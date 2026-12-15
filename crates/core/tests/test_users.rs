@@ -474,3 +474,11 @@ fn persist_falls_back_to_snapshot_when_file_missing() {
     assert_eq!(v["framework"]["http_addr"].as_str(), Some("x:1"));
     assert_eq!(v["users"][0]["username"].as_str(), Some("erin"));
 }
+
+#[test]
+fn api_key_as_user_is_trimmed_on_create() {
+    let store = UserStore::empty();
+    store.create_api_key("trimmed", "  Carol  ", None).unwrap();
+    let keys = store.list_api_keys();
+    assert_eq!(keys[0].as_user, "Carol");
+}

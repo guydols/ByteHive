@@ -8,12 +8,12 @@ use crate::protocol::FILE_STABILITY_MS;
 use crate::protocol::*;
 use crate::transport::Connection;
 use crate::watcher::FsEvent;
+use bytehive_core::safefs::{read_marker, EntryKind, MarkerState, RelPath, SafeRoot, ShareMarker};
 use bytehive_core::TrashManager;
 use crossbeam_channel::bounded;
 use log::warn;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,12 +85,12 @@ pub struct ApplyResult {
 }
 
 struct LargeFileAssembly {
-    tmp_path: PathBuf,
+    tmp_path: RelPath,
     total_chunks: u32,
 
     received: HashSet<u32>,
     expected_hash: [u8; 32],
-    dst: PathBuf,
+    dst: RelPath,
     file_size: u64,
     modified_ms: u64,
     action_ms: Option<u64>,
@@ -120,6 +120,60 @@ pub struct SyncEngine {
     journal: Arc<ActionJournal>,
     ledger_dirty: AtomicBool,
     live_capture: Mutex<bool>,
+    expected_share_id: RwLock<Option<String>>,
+    scan_incomplete: AtomicBool,
+}
+
+/// Validate a share-relative path for engine use: normal components only,
+/// no `.bh_filesync` metadata access.
+fn engine_rel(p: &Path) -> Option<RelPath> {
+    let rp = RelPath::new(p).ok()?;
+    if rp.as_path().components().any(
+        |c| matches!(c, Component::Normal(part) if part == ".bh_filesync"),
+    ) {
+        return None;
+    }
+    Some(rp)
+}
+
+fn offline_err(msg: impl Into<String>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("share offline: {}", msg.into()),
+    )
+}
+
+fn mtime_from_ms(ms: u64) -> (i64, u32) {
+    (
+        (ms / 1000) as i64,
+        ((ms % 1000) * 1_000_000) as u32,
+    )
+}
+
+fn map_create_err(e: io::Error, what: &str) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::NotADirectory | io::ErrorKind::IsADirectory => {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{what}: symlink/non-directory in path: {e}"),
+            )
+        }
+        _ => e,
+    }
+}
+
+fn hash_safe_reader(mut file: std::fs::File) -> io::Result<[u8; 32]> {
+    use std::io::Read;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
 }
 
 pub fn conflict_copy_name(rel_path: &Path, node_id: &str, unix_secs: u64) -> PathBuf {
@@ -138,8 +192,8 @@ pub fn conflict_copy_name(rel_path: &Path, node_id: &str, unix_secs: u64) -> Pat
     }
 }
 
-fn hash_file(path: &Path) -> Option<[u8; 32]> {
-    crate::manifest::hash_file_tiered(path)
+fn hash_file_safe(root: &SafeRoot, rel: &RelPath) -> Option<[u8; 32]> {
+    crate::manifest::hash_file_safe(root, rel)
         .ok()
         .map(|(_, hash)| hash)
 }
@@ -166,8 +220,31 @@ pub fn staging_path(root: &Path, rel: &Path) -> PathBuf {
         }
     }
     let digest = hasher.finalize();
-    root.join(crate::protocol::TMP_DIR)
-        .join(format!("{}.part", digest.to_hex()))
+    let mut p = root.to_path_buf();
+    for comp in Path::new(crate::protocol::TMP_DIR).components() {
+        if let Component::Normal(s) = comp {
+            p.push(s);
+        }
+    }
+    p.push(format!("{}.part", digest.to_hex()));
+    p
+}
+
+fn staging_rel(rel: &RelPath) -> Option<RelPath> {
+    let mut hasher = blake3::Hasher::new();
+    for c in rel.as_path().components() {
+        if let Component::Normal(s) = c {
+            hasher.update(s.as_encoded_bytes());
+            hasher.update(b"/");
+        }
+    }
+    let digest = hasher.finalize();
+    RelPath::parse(&format!(
+        "{}/{}.part",
+        crate::protocol::TMP_DIR,
+        digest.to_hex()
+    ))
+    .ok()
 }
 
 impl SyncEngine {
@@ -224,6 +301,69 @@ impl SyncEngine {
             journal,
             ledger_dirty: AtomicBool::new(false),
             live_capture: Mutex::new(false),
+            expected_share_id: RwLock::new(None),
+            scan_incomplete: AtomicBool::new(false),
+        }
+    }
+
+    /// Configure the share id this engine expects in `<root>/.bh_filesync/share-id`.
+    /// When set, a missing/binding/mismatched marker makes scans fail offline.
+    pub fn set_expected_share_id(&self, share_id: impl Into<String>) {
+        *self.expected_share_id.write() = Some(share_id.into());
+    }
+
+    /// True when the last scan saw unreadable subdirectories (carried over).
+    pub fn scan_incomplete(&self) -> bool {
+        self.scan_incomplete.load(Ordering::Relaxed)
+    }
+
+    /// Strict marker check: missing, `binding`, corrupt or mismatched (when an
+    /// expected share id is configured) all return an offline error. The
+    /// engine never creates the marker.
+    pub fn check_marker(&self) -> io::Result<ShareMarker> {
+        let marker = read_marker(&self.root)
+            .map_err(|e| offline_err(format!("share marker unreadable: {e}")))?
+            .ok_or_else(|| offline_err("share marker missing"))?;
+        if marker.state != MarkerState::Bound {
+            return Err(offline_err("share marker is binding"));
+        }
+        if let Some(expected) = self.expected_share_id.read().clone() {
+            if marker.share_id != expected {
+                return Err(offline_err("share marker id mismatch"));
+            }
+        }
+        Ok(marker)
+    }
+
+    /// Scan-time marker policy: an existing marker must be `bound` and match
+    /// the configured share id; a missing marker is offline only when an
+    /// expected share id is configured (legacy single-root engines keep
+    /// scanning; 4a configures the id).
+    fn verify_marker_for_scan(&self) -> io::Result<()> {
+        let expected = self.expected_share_id.read().clone();
+        match read_marker(&self.root) {
+            Ok(Some(marker)) => {
+                if marker.state != MarkerState::Bound {
+                    return Err(offline_err("share marker is binding"));
+                }
+                if let Some(expected) = expected {
+                    if marker.share_id != expected {
+                        return Err(offline_err("share marker id mismatch"));
+                    }
+                }
+                Ok(())
+            }
+            Ok(None) => {
+                if expected.is_some() {
+                    Err(offline_err("share marker missing"))
+                } else {
+                    log::debug!(
+                        "filesync: scan without share marker (no expected share_id configured)"
+                    );
+                    Ok(())
+                }
+            }
+            Err(e) => Err(offline_err(format!("share marker unreadable: {e}"))),
         }
     }
 
@@ -247,25 +387,25 @@ impl SyncEngine {
     }
 
     pub fn is_file_stable(&self, rel: &Path) -> bool {
-        let full = self.root.join(rel);
-
-        let meta = match std::fs::metadata(&full) {
-            Ok(m) => m,
-            Err(_) => return false,
+        let Some(rp) = engine_rel(rel) else {
+            return false;
+        };
+        let Ok(safe) = SafeRoot::open(&self.root) else {
+            return false;
+        };
+        let meta = match safe.metadata(&rp) {
+            Ok(Some(m)) => m,
+            _ => return false,
         };
 
         if meta.is_dir() {
             return true;
         }
+        if !meta.is_file() {
+            return false;
+        }
 
-        let modified_ms = match meta.modified() {
-            Ok(t) => t
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-            Err(_) => return false,
-        };
-
+        let modified_ms = meta.modified_ms;
         let now_ms = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
@@ -277,6 +417,32 @@ impl SyncEngine {
             return true;
         }
         self.has_recent_rapid_changes(rel, modified_ms)
+    }
+
+    /// Root-relative existence check (regular file or directory, never a symlink).
+    pub fn path_exists(&self, rel: &Path) -> bool {
+        let Some(rp) = engine_rel(rel) else {
+            return false;
+        };
+        let Ok(safe) = SafeRoot::open(&self.root) else {
+            return false;
+        };
+        matches!(
+            safe.kind(&rp),
+            Ok(Some(EntryKind::File)) | Ok(Some(EntryKind::Dir))
+        )
+    }
+
+    /// File size for a root-relative regular file (None for missing/symlink/dir).
+    pub fn file_size(&self, rel: &Path) -> Option<u64> {
+        let rp = engine_rel(rel)?;
+        let safe = SafeRoot::open(&self.root).ok()?;
+        let meta = safe.metadata(&rp).ok()??;
+        if meta.is_file() {
+            Some(meta.size)
+        } else {
+            None
+        }
     }
 
     pub fn full_scan_interval_secs(&self) -> u64 {
@@ -332,6 +498,8 @@ impl SyncEngine {
             journal: self.journal.clone(),
             ledger_dirty: AtomicBool::new(false),
             live_capture: Mutex::new(false),
+            expected_share_id: RwLock::new(self.expected_share_id.read().clone()),
+            scan_incomplete: AtomicBool::new(self.scan_incomplete.load(Ordering::Relaxed)),
         }
     }
 
@@ -464,28 +632,50 @@ impl SyncEngine {
     /// [`SyncEngine::scan`].
     pub fn scan_with_dirty(&self, dirty: &HashSet<PathBuf>) -> std::io::Result<Manifest> {
         let total = std::time::Instant::now();
-        // Offline guard: if the share root disappeared, was unmounted or is
-        // unreadable, fail the scan and keep the previous manifest. Never let
-        // an empty result diff into mass deletions.
-        match std::fs::symlink_metadata(&self.root) {
-            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {}
-            Ok(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("share root is not a directory: {:?}", self.root),
-                ));
-            }
-            Err(e) => return Err(e),
-        }
-        std::fs::read_dir(&self.root)?;
+        // Offline guard: marker must be valid (binding/mismatch/corrupt, and
+        // missing when a share id is expected => Offline, keep manifest).
+        self.verify_marker_for_scan()?;
+        // Offline guard: if the share root disappeared, was unmounted, is a
+        // symlink or is unreadable, fail the scan and keep the previous
+        // manifest. Never let an empty result diff into mass deletions.
+        let safe = SafeRoot::open(&self.root)?;
+        safe.read_dir_root()?;
         let cache = ManifestCache::load(&self.root);
-        let (m, mut updated, stats) = manifest::build_manifest(
+        let (mut m, mut updated, stats) = manifest::build_manifest(
             &self.root,
             &self.node_id,
             &self.exclusions,
             Some(&cache),
             dirty,
         )?;
+        // Unreadable subdirectories: carry over previous manifest entries at
+        // or under those paths; never treat them as deleted. Never-seen paths
+        // stay absent.
+        let mut carried = 0usize;
+        if !stats.unreadable.is_empty() {
+            let prev = self.manifest.read().clone();
+            for (p, meta) in prev.files.iter() {
+                if m.files.contains_key(p) {
+                    continue;
+                }
+                if stats
+                    .unreadable
+                    .iter()
+                    .any(|u| p == u || p.starts_with(u))
+                {
+                    m.files.insert(p.clone(), meta.clone());
+                    carried += 1;
+                }
+            }
+            self.scan_incomplete.store(true, Ordering::Relaxed);
+            log::warn!(
+                "filesync: scan incomplete — {} unreadable dir(s), carried over {} prior manifest entr(ies)",
+                stats.unreadable.len(),
+                carried
+            );
+        } else {
+            self.scan_incomplete.store(false, Ordering::Relaxed);
+        }
         if let Err(e) = updated.save_atomic(&self.root) {
             log::warn!("filesync: manifest cache save failed: {e}");
         }
@@ -886,15 +1076,16 @@ impl SyncEngine {
 
     fn detect_conflict(
         &self,
+        safe: &SafeRoot,
         rel_path: &Path,
-        full_path: &Path,
+        rp: &RelPath,
         incoming_hash: &[u8; 32],
     ) -> Option<[u8; 32]> {
         let manifest_hash = self.manifest.read().files.get(rel_path).map(|m| m.hash)?;
         if incoming_hash == &manifest_hash {
             return None;
         }
-        let on_disk_hash = hash_file(full_path)?;
+        let on_disk_hash = hash_file_safe(safe, rp)?;
         if on_disk_hash == manifest_hash {
             return None;
         }
@@ -905,15 +1096,16 @@ impl SyncEngine {
     }
 
     pub fn apply_bundle(&self, bundle: &FileBundle) -> std::io::Result<ApplyResult> {
+        let safe = SafeRoot::open(&self.root)?;
         let mut written = Vec::new();
         let mut result = ApplyResult::default();
-        let mut dir_mtimes: Vec<(PathBuf, u64)> = Vec::new();
+        let mut dir_mtimes: Vec<(RelPath, u64)> = Vec::new();
 
         for fd in &bundle.files {
-            if !safe_relative(&fd.metadata.rel_path) {
+            let Some(rp) = engine_rel(&fd.metadata.rel_path) else {
                 warn!("rejected unsafe path: {:?}", fd.metadata.rel_path);
                 continue;
-            }
+            };
 
             // Resurrection guard: a covering tombstone strictly newer than
             // the comparand (live action stamp, or mtime for catch-up) vetoes
@@ -930,17 +1122,27 @@ impl SyncEngine {
                 );
                 continue;
             }
+
+            // Never write onto a symlink (inbound onto symlink => PermissionDenied).
+            let target_kind = safe
+                .kind(&rp)
+                .map_err(|e| map_create_err(e, "check target"))?;
+            if matches!(target_kind, Some(EntryKind::Symlink)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing to write onto symlink: {:?}", fd.metadata.rel_path),
+                ));
+            }
+
             self.admit_record(
                 &fd.metadata.rel_path,
                 fd.action_ms,
                 fd.metadata.modified_ms,
             );
 
-            let full = self.root.join(&fd.metadata.rel_path);
-
             if !fd.metadata.is_dir {
                 if let Some(_ancestor_hash) =
-                    self.detect_conflict(&fd.metadata.rel_path, &full, &fd.metadata.hash)
+                    self.detect_conflict(&safe, &fd.metadata.rel_path, &rp, &fd.metadata.hash)
                 {
                     let unix_secs = SystemTime::now()
                         .duration_since(SystemTime::UNIX_EPOCH)
@@ -948,24 +1150,41 @@ impl SyncEngine {
                         .as_secs();
                     let conflict_rel =
                         conflict_copy_name(&fd.metadata.rel_path, &self.node_id, unix_secs);
-                    let conflict_full = self.root.join(&conflict_rel);
-                    if let Some(p) = conflict_full.parent() {
-                        fs::create_dir_all(p)?;
-                    }
-                    match fs::copy(&full, &conflict_full) {
-                        Ok(_) => {
-                            log::info!(
-                                "conflict: {:?} diverged; local copy saved as {:?}",
-                                fd.metadata.rel_path,
-                                conflict_rel
-                            );
-                            result.conflicts.push(ConflictInfo {
-                                original_path: fd.metadata.rel_path.clone(),
-                                conflict_copy_path: conflict_rel,
-                            });
+                    match engine_rel(&conflict_rel) {
+                        Some(conflict_rp) => {
+                            if let Some(p) = conflict_rp.parent() {
+                                safe.create_dir_all(&p).map_err(|e| {
+                                    map_create_err(e, "conflict copy parent")
+                                })?;
+                            }
+                            match safe
+                                .read(&rp)
+                                .and_then(|bytes| safe.write_atomic(&conflict_rp, &bytes))
+                            {
+                                Ok(_) => {
+                                    log::info!(
+                                        "conflict: {:?} diverged; local copy saved as {:?}",
+                                        fd.metadata.rel_path,
+                                        conflict_rel
+                                    );
+                                    result.conflicts.push(ConflictInfo {
+                                        original_path: fd.metadata.rel_path.clone(),
+                                        conflict_copy_path: conflict_rel,
+                                    });
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "conflict copy failed for {:?}: {e}",
+                                        fd.metadata.rel_path
+                                    );
+                                }
+                            }
                         }
-                        Err(e) => {
-                            warn!("conflict copy failed for {:?}: {e}", fd.metadata.rel_path);
+                        None => {
+                            warn!(
+                                "conflict copy path rejected for {:?}",
+                                fd.metadata.rel_path
+                            );
                         }
                     }
                 }
@@ -975,19 +1194,17 @@ impl SyncEngine {
             written.push(fd.metadata.rel_path.clone());
 
             if fd.metadata.is_dir {
-                fs::create_dir_all(&full)?;
-                dir_mtimes.push((full.clone(), fd.metadata.modified_ms));
+                safe.create_dir_all(&rp).map_err(|e| map_create_err(e, "create dir"))?;
+                dir_mtimes.push((rp, fd.metadata.modified_ms));
             } else {
-                if let Some(parent) = full.parent() {
-                    fs::create_dir_all(parent)?;
+                if let Some(parent) = rp.parent() {
+                    safe.create_dir_all(&parent)
+                        .map_err(|e| map_create_err(e, "create parent"))?;
                 }
-                fs::write(&full, &fd.content)?;
-                let mtime = filetime::FileTime::from_unix_time(
-                    (fd.metadata.modified_ms / 1000) as i64,
-                    ((fd.metadata.modified_ms % 1000) * 1_000_000) as u32,
-                );
-                if let Err(e) = filetime::set_file_mtime(&full, mtime) {
-                    warn!("failed to set mtime on {:?}: {e}", full);
+                safe.write_atomic(&rp, &fd.content)?;
+                let (sec, nsec) = mtime_from_ms(fd.metadata.modified_ms);
+                if let Err(e) = safe.set_mtime(&rp, sec, nsec) {
+                    warn!("failed to set mtime on {:?}: {e}", fd.metadata.rel_path);
                 }
             }
 
@@ -1000,14 +1217,16 @@ impl SyncEngine {
 
         self.flush_ledger();
 
-        dir_mtimes.sort_by(|a, b| b.0.components().count().cmp(&a.0.components().count()));
-        for (path, modified_ms) in dir_mtimes {
-            let mtime = filetime::FileTime::from_unix_time(
-                (modified_ms / 1000) as i64,
-                ((modified_ms % 1000) * 1_000_000) as u32,
-            );
-            if let Err(e) = filetime::set_file_mtime(&path, mtime) {
-                warn!("failed to set mtime on dir {:?}: {e}", path);
+        dir_mtimes.sort_by(|a, b| {
+            b.0.as_path()
+                .components()
+                .count()
+                .cmp(&a.0.as_path().components().count())
+        });
+        for (rp, modified_ms) in dir_mtimes {
+            let (sec, nsec) = mtime_from_ms(modified_ms);
+            if let Err(e) = safe.set_mtime(&rp, sec, nsec) {
+                warn!("failed to set mtime on dir {:?}: {e}", rp);
             }
         }
 
@@ -1030,10 +1249,11 @@ impl SyncEngine {
         total_chunks: u32,
         action_ms: Option<u64>,
     ) -> std::io::Result<()> {
-        if !safe_relative(&metadata.rel_path) {
+        let Some(rp) = engine_rel(&metadata.rel_path) else {
             warn!("rejected unsafe large-file path: {:?}", metadata.rel_path);
             return Ok(());
-        }
+        };
+        let safe = SafeRoot::open(&self.root)?;
 
         // Resurrection guard (same policy as apply_bundle): veto the stream
         // setup when a covering tombstone beats the comparand.
@@ -1049,50 +1269,57 @@ impl SyncEngine {
             );
             return Ok(());
         }
+        if matches!(
+            safe.kind(&rp).map_err(|e| map_create_err(e, "check target"))?,
+            Some(EntryKind::Symlink)
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to write onto symlink: {:?}", metadata.rel_path),
+            ));
+        }
         self.admit_record(&metadata.rel_path, action_ms, metadata.modified_ms);
         self.flush_ledger();
 
-        let dst = self.root.join(&metadata.rel_path);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+        if let Some(parent) = rp.parent() {
+            safe.create_dir_all(&parent)
+                .map_err(|e| map_create_err(e, "create parent"))?;
         }
 
         // Per-path staging file (see `staging_path`). Never shared with a
         // sibling transfer, so this begin's truncate/set_len cannot touch
         // another transfer's bytes.
-        let tmp_path = staging_path(&self.root, &metadata.rel_path);
-        if let Some(p) = tmp_path.parent() {
-            fs::create_dir_all(p)?;
+        let Some(tmp_rel) = staging_rel(&rp) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid staging path",
+            ));
+        };
+        if let Some(p) = tmp_rel.parent() {
+            safe.create_dir_all(&p)
+                .map_err(|e| map_create_err(e, "create transfers dir"))?;
         }
 
         {
-            let f = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)?;
+            let f = safe.open_create_truncate(&tmp_rel)?;
             f.set_len(metadata.size)?;
         }
 
         {
-            let tmp_rel = tmp_path
-                .strip_prefix(&self.root)
-                .unwrap_or(&tmp_path)
-                .to_path_buf();
             let mut sup = self.suppressed.write();
             sup.insert(metadata.rel_path.clone());
-            sup.insert(tmp_rel);
+            sup.insert(tmp_rel.as_path().to_path_buf());
         }
 
         self.in_progress.write().insert(
             metadata.rel_path.clone(),
             LargeFileAssembly {
-                tmp_path,
+                tmp_path: tmp_rel,
                 total_chunks,
                 // Chunk indices are 0..total_chunks; exact final size.
                 received: HashSet::with_capacity(total_chunks as usize),
                 expected_hash: metadata.hash,
-                dst,
+                dst: rp,
                 file_size: metadata.size,
                 modified_ms: metadata.modified_ms,
                 action_ms,
@@ -1120,7 +1347,8 @@ impl SyncEngine {
         };
 
         let offset = chunk_index as u64 * FILE_CHUNK_SIZE as u64;
-        let mut f = fs::OpenOptions::new().write(true).open(&asm.tmp_path)?;
+        let safe = SafeRoot::open(&self.root)?;
+        let mut f = safe.open_write_existing(&asm.tmp_path)?;
         f.seek(SeekFrom::Start(offset))?;
         f.write_all(data)?;
 
@@ -1174,6 +1402,7 @@ impl SyncEngine {
                 return Ok(FinishResult::Committed);
             }
         };
+        let safe = SafeRoot::open(&self.root)?;
 
         // Re-check the resurrection guard at commit time: a tombstone may
         // have arrived between LargeFileStart and commit. Veto the write
@@ -1185,30 +1414,18 @@ impl SyncEngine {
                 asm.action_ms.unwrap_or(asm.modified_ms),
             );
             // Owns `asm.tmp_path` exclusively (per-path staging name).
-            let _ = fs::remove_file(&asm.tmp_path);
+            let _ = safe.remove_file(&asm.tmp_path);
             return Ok(FinishResult::Committed);
         }
         self.admit_record(path, asm.action_ms, asm.modified_ms);
         self.flush_ledger();
 
         {
-            use std::io::Read;
-            let mut hasher = blake3::Hasher::new();
-            let file = fs::File::open(&asm.tmp_path)?;
-            let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
-            let mut buf = [0u8; 64 * 1024];
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            let got: [u8; 32] = hasher.finalize().into();
+            let got = hash_safe_reader(safe.open_read(&asm.tmp_path)?)?;
             if got != final_hash {
                 // Only this transfer's own staging file is removed; siblings
                 // (e.g. pack-X.idx beside pack-X.pack) are untouched.
-                let _ = fs::remove_file(&asm.tmp_path);
+                let _ = safe.remove_file(&asm.tmp_path);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!("large file hash mismatch for {path:?}"),
@@ -1216,38 +1433,55 @@ impl SyncEngine {
             }
         }
 
+        if matches!(safe.kind(&asm.dst)?, Some(EntryKind::Symlink)) {
+            let _ = safe.remove_file(&asm.tmp_path);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to write onto symlink: {path:?}"),
+            ));
+        }
+
         let conflict = {
             let manifest_hash = self.manifest.read().files.get(path).map(|m| m.hash);
             if let Some(manifest_hash) = manifest_hash {
                 if final_hash != manifest_hash {
-                    if let Some(on_disk_hash) = hash_file(&asm.dst) {
+                    if let Some(on_disk_hash) = hash_file_safe(&safe, &asm.dst) {
                         if on_disk_hash != manifest_hash && on_disk_hash != final_hash {
                             let unix_secs = SystemTime::now()
                                 .duration_since(SystemTime::UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_secs();
                             let conflict_rel = conflict_copy_name(path, &self.node_id, unix_secs);
-                            let conflict_full = self.root.join(&conflict_rel);
-                            if let Some(p) = conflict_full.parent() {
-                                let _ = fs::create_dir_all(p);
-                            }
-                            match fs::copy(&asm.dst, &conflict_full) {
-                                Ok(_) => {
-                                    log::info!(
-                                        "conflict: large file {:?} diverged; \
-                                        local copy saved as {:?}",
-                                        path,
-                                        conflict_rel
-                                    );
-                                    Some(ConflictInfo {
-                                        original_path: path.clone(),
-                                        conflict_copy_path: conflict_rel,
-                                    })
+                            match engine_rel(&conflict_rel) {
+                                Some(conflict_rp) => {
+                                    if let Some(p) = conflict_rp.parent() {
+                                        let _ = safe.create_dir_all(&p);
+                                    }
+                                    match safe.read(&asm.dst).and_then(|bytes| {
+                                        safe.write_atomic(&conflict_rp, &bytes)
+                                    }) {
+                                        Ok(_) => {
+                                            log::info!(
+                                                "conflict: large file {:?} diverged; \
+                                                local copy saved as {:?}",
+                                                path,
+                                                conflict_rel
+                                            );
+                                            Some(ConflictInfo {
+                                                original_path: path.clone(),
+                                                conflict_copy_path: conflict_rel,
+                                            })
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                "conflict copy failed for large file {:?}: {e}",
+                                                path
+                                            );
+                                            None
+                                        }
+                                    }
                                 }
-                                Err(e) => {
-                                    warn!("conflict copy failed for large file {:?}: {e}", path);
-                                    None
-                                }
+                                None => None,
                             }
                         } else {
                             None
@@ -1263,17 +1497,19 @@ impl SyncEngine {
             }
         };
 
+        if let Some(parent) = asm.dst.parent() {
+            safe.create_dir_all(&parent)
+                .map_err(|e| map_create_err(e, "create parent"))?;
+        }
+
         // Moves only this transfer's staging file into place. The staging
         // directory is shared by all transfers and is intentionally never
         // removed here: removing it could race another transfer's
         // create_dir_all in begin_large_file and make its open() fail.
-        fs::rename(&asm.tmp_path, &asm.dst)?;
+        safe.rename(&asm.tmp_path, &asm.dst)?;
 
-        let mtime = filetime::FileTime::from_unix_time(
-            (asm.modified_ms / 1000) as i64,
-            ((asm.modified_ms % 1000) * 1_000_000) as u32,
-        );
-        if let Err(e) = filetime::set_file_mtime(&asm.dst, mtime) {
+        let (sec, nsec) = mtime_from_ms(asm.modified_ms);
+        if let Err(e) = safe.set_mtime(&asm.dst, sec, nsec) {
             warn!("failed to set mtime on large file {:?}: {e}", asm.dst);
         }
 
@@ -1287,11 +1523,7 @@ impl SyncEngine {
         };
         self.manifest.write().files.insert(path.clone(), file_meta);
 
-        let tmp_rel = asm
-            .tmp_path
-            .strip_prefix(&self.root)
-            .unwrap_or(&asm.tmp_path)
-            .to_path_buf();
+        let tmp_rel = asm.tmp_path.as_path().to_path_buf();
         self.schedule_unsuppress(vec![path.clone(), tmp_rel]);
         if let Some(ci) = conflict {
             Ok(FinishResult::CommittedWithConflict(ci))
@@ -1302,8 +1534,12 @@ impl SyncEngine {
 
     pub fn clear_in_progress(&self) {
         let mut map = self.in_progress.write();
+        let Ok(safe) = SafeRoot::open(&self.root) else {
+            map.clear();
+            return;
+        };
         for (path, asm) in map.drain() {
-            if let Err(e) = std::fs::remove_file(&asm.tmp_path) {
+            if let Err(e) = safe.remove_file(&asm.tmp_path) {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     warn!("clear_in_progress: removing tmp for {path:?}: {e}");
                 }
@@ -1327,10 +1563,15 @@ impl SyncEngine {
         action_ms: u64,
         deleter: &str,
     ) -> std::io::Result<()> {
-        if !safe_relative(from) || !safe_relative(to) {
-            warn!("apply_rename: rejected unsafe path(s): {from:?} → {to:?}");
+        let Some(from_rp) = engine_rel(from) else {
+            warn!("apply_rename: rejected unsafe path: {from:?} → {to:?}");
             return Ok(());
-        }
+        };
+        let Some(to_rp) = engine_rel(to) else {
+            warn!("apply_rename: rejected unsafe path: {from:?} → {to:?}");
+            return Ok(());
+        };
+        let safe = SafeRoot::open(&self.root)?;
 
         if let Some(tomb_path) = self.veto_for(to, Some(action_ms), 0) {
             log::warn!(
@@ -1342,14 +1583,33 @@ impl SyncEngine {
         self.admit_record(to, Some(action_ms), 0);
         self.flush_ledger();
 
-        let src = self.root.join(from);
-        let dst = self.root.join(to);
+        let kind_meta = |p: &Path| -> Option<u64> {
+            let rp = engine_rel(p)?;
+            safe.metadata(&rp).ok().flatten().map(|m| m.modified_ms)
+        };
 
-        if !src.exists() {
+        let src_kind = safe
+            .kind(&from_rp)
+            .map_err(|e| map_create_err(e, "check rename source"))?;
+        let dst_kind = safe
+            .kind(&to_rp)
+            .map_err(|e| map_create_err(e, "check rename target"))?;
+        if matches!(dst_kind, Some(EntryKind::Symlink)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing to rename onto symlink: {to:?}"),
+            ));
+        }
+        if matches!(src_kind, Some(EntryKind::Symlink)) {
+            warn!("apply_rename: refusing symlink source {from:?}");
+            return Ok(());
+        }
+
+        if src_kind.is_none() {
             // Idempotent retransmit: source gone. If manifest still holds
             // stale `from`-prefixed keys but `to` already exists on disk,
             // converge the manifest without touching the filesystem.
-            if dst.exists() {
+            if dst_kind.is_some() {
                 let pairs: Vec<(PathBuf, PathBuf)> = {
                     let m = self.manifest.read();
                     let mut v = Vec::new();
@@ -1370,17 +1630,8 @@ impl SyncEngine {
                             if let Some(mut meta) = m.files.remove(&old) {
                                 meta.rel_path = new.clone();
                                 if meta.is_dir {
-                                    if let Ok(fs_meta) =
-                                        fs::metadata(self.root.join(&new))
-                                    {
-                                        if let Ok(modified) = fs_meta.modified() {
-                                            if let Ok(dur) = modified.duration_since(
-                                                std::time::SystemTime::UNIX_EPOCH,
-                                            ) {
-                                                meta.modified_ms =
-                                                    dur.as_millis() as u64;
-                                            }
-                                        }
+                                    if let Some(modified_ms) = kind_meta(&new) {
+                                        meta.modified_ms = modified_ms;
                                     }
                                 }
                                 m.files.insert(new.clone(), meta);
@@ -1429,16 +1680,17 @@ impl SyncEngine {
             }
         }
 
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+        if let Some(parent) = to_rp.parent() {
+            safe.create_dir_all(&parent)
+                .map_err(|e| map_create_err(e, "rename parent"))?;
         }
 
         // Idempotent when `dst` already exists (retransmit/race): files
         // overwrite via rename; a failing dir-onto-dir rename still
         // converges via the manifest remap below instead of erroring.
-        let rename_result = fs::rename(&src, &dst);
+        let rename_result = safe.rename(&from_rp, &to_rp);
         if let Err(e) = rename_result {
-            if dst.exists() {
+            if dst_kind.is_some() || safe.kind(&to_rp)?.is_some() {
                 log::warn!("apply_rename: {from:?} → {to:?} rename failed but dst exists, converging manifest: {e}");
             } else {
                 return Err(e);
@@ -1454,26 +1706,9 @@ impl SyncEngine {
                 for (old, new) in pairs {
                     if let Some(mut meta) = m.files.remove(&old) {
                         meta.rel_path = new.clone();
-                        // Refresh dir mtime from disk after the move; files
-                        // keep the incoming manifest mtime via watcher/scan.
-                        if meta.is_dir {
-                            if let Ok(fs_meta) = fs::metadata(self.root.join(&new)) {
-                                if let Ok(modified) = fs_meta.modified() {
-                                    if let Ok(dur) = modified.duration_since(
-                                        std::time::SystemTime::UNIX_EPOCH,
-                                    ) {
-                                        meta.modified_ms = dur.as_millis() as u64;
-                                    }
-                                }
-                            }
-                        } else if let Ok(fs_meta) = fs::metadata(self.root.join(&new)) {
-                            if let Ok(modified) = fs_meta.modified() {
-                                if let Ok(dur) = modified.duration_since(
-                                    std::time::SystemTime::UNIX_EPOCH,
-                                ) {
-                                    meta.modified_ms = dur.as_millis() as u64;
-                                }
-                            }
+                        // Refresh dir/file mtime from disk after the move.
+                        if let Some(modified_ms) = kind_meta(&new) {
+                            meta.modified_ms = modified_ms;
                         }
                         m.files.insert(new.clone(), meta);
                     }
@@ -1497,6 +1732,7 @@ impl SyncEngine {
         deleted_at_ms: u64,
         deleter: &str,
     ) -> std::io::Result<usize> {
+        let safe = SafeRoot::open(&self.root)?;
         let mut removed = Vec::with_capacity(paths.len() * 2);
         let mut count = 0usize;
         // Stage tombstone data in memory; persist once at the end.
@@ -1505,7 +1741,16 @@ impl SyncEngine {
             Vec::with_capacity(paths.len());
 
         for rel in paths {
-            if !safe_relative(rel) {
+            let Some(rel_rp) = engine_rel(rel) else {
+                continue;
+            };
+            if matches!(
+                safe.kind(&rel_rp)?,
+                Some(EntryKind::Symlink)
+            ) {
+                // Engine never follows/trashes symlinks; remove the link itself
+                // without tombstoning its target.
+                let _ = safe.remove_file(&rel_rp);
                 continue;
             }
 
@@ -1553,7 +1798,7 @@ impl SyncEngine {
                 .map(|m| (Some(crate::hex(&m.hash)), Some(m.modified_ms)))
                 .unwrap_or((None, None));
 
-            let full = self.root.join(rel);
+            let kind = safe.kind(&rel_rp)?;
             if protected.is_empty() {
                 {
                     let mut sup = self.suppressed_deletes.write();
@@ -1562,14 +1807,14 @@ impl SyncEngine {
                         removed.push(p.clone());
                     }
                 }
-                if full.is_dir() {
-                    self.trash_manager.move_to_trash(&full, rel, &self.node_id);
+                if kind == Some(EntryKind::Dir) {
+                    self.trash_manager.move_to_trash_rel(rel, &self.node_id);
                     let mut m = self.manifest.write();
                     for child in &subtree {
                         m.files.remove(child);
                     }
                 } else {
-                    self.trash_manager.move_to_trash(&full, rel, &self.node_id);
+                    self.trash_manager.move_to_trash_rel(rel, &self.node_id);
                     self.manifest.write().files.remove(rel);
                 }
             } else {
@@ -1590,8 +1835,11 @@ impl SyncEngine {
                     if gone.iter().any(|g| target.starts_with(g)) {
                         continue;
                     }
-                    let target_full = self.root.join(&target);
-                    if target_full.is_dir()
+                    let target_is_dir = match engine_rel(&target) {
+                        Some(rp) => safe.kind(&rp)? == Some(EntryKind::Dir),
+                        None => false,
+                    };
+                    if target_is_dir
                         && protected.iter().any(|q| q != &target && q.starts_with(&target))
                     {
                         continue;
@@ -1599,7 +1847,7 @@ impl SyncEngine {
                     self.suppressed_deletes.write().insert(target.clone());
                     removed.push(target.clone());
                     self.trash_manager
-                        .move_to_trash(&target_full, &target, &self.node_id);
+                        .move_to_trash_rel(&target, &self.node_id);
                     self.manifest
                         .write()
                         .files

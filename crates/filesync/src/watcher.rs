@@ -1,11 +1,11 @@
+use bytehive_core::safefs::{EntryKind, RelPath, SafeRoot};
 use crossbeam_channel::Sender;
 use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
 use log::{debug, info, warn};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
-use walkdir::WalkDir;
 
 #[derive(Debug, Clone)]
 pub enum FsEvent {
@@ -15,24 +15,62 @@ pub enum FsEvent {
     Renamed(PathBuf, PathBuf),
 }
 
-/// Add inotify watches for `path` and every directory below it.
-///
-/// A freshly created / moved-in directory may already contain a populated
-/// subtree (e.g. `mv outside/ new/`), so watching only the top level would
-/// leave the new children unwatched.
+fn is_internal(rp: &RelPath) -> bool {
+    rp.as_path()
+        .components()
+        .any(|c| matches!(c, Component::Normal(p) if p == ".bh_filesync"))
+}
+
+fn rel_from_path(p: &std::path::Path) -> Option<RelPath> {
+    RelPath::new(p).ok()
+}
+
+fn join_rel(rel: &RelPath, name: &std::ffi::OsStr) -> Option<RelPath> {
+    let mut parts = Vec::new();
+    for c in rel.as_path().components() {
+        if let Component::Normal(part) = c {
+            parts.push(part.to_os_string());
+        }
+    }
+    parts.push(name.to_os_string());
+    RelPath::from_os(parts).ok()
+}
+
+/// Add inotify watches for `rel` (a directory) and every safe subdirectory
+/// below it. Symlinks are never watched or traversed; `.bh_filesync` is skipped.
 fn add_watch_recursive(
     inotify: &mut Inotify,
     wd_map: &mut HashMap<WatchDescriptor, PathBuf>,
-    path: &PathBuf,
+    safe: &SafeRoot,
+    rel: &RelPath,
     mask: WatchMask,
 ) {
-    for entry in WalkDir::new(path).into_iter().filter_map(Result::ok) {
-        if entry.file_type().is_dir() {
-            match inotify.watches().add(entry.path(), mask) {
-                Ok(new_wd) => {
-                    wd_map.insert(new_wd, entry.path().to_path_buf());
-                }
-                Err(e) => warn!("failed to watch {:?}: {e}", entry.path()),
+    let mut stack: Vec<RelPath> = vec![rel.clone()];
+    while let Some(dir_rel) = stack.pop() {
+        if is_internal(&dir_rel) {
+            continue;
+        }
+        let abs = safe.abs_path(&dir_rel);
+        match inotify.watches().add(&abs, mask) {
+            Ok(new_wd) => {
+                wd_map.insert(new_wd, dir_rel.as_path().to_path_buf());
+            }
+            Err(e) => warn!("failed to watch {:?}: {e}", abs),
+        }
+        let entries = match safe.read_dir(&dir_rel) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries {
+            if entry.kind != EntryKind::Dir {
+                continue;
+            }
+            let name = entry.name.to_string_lossy();
+            if name == ".bh_filesync" {
+                continue;
+            }
+            if let Some(child) = join_rel(&dir_rel, &entry.name) {
+                stack.push(child);
             }
         }
     }
@@ -63,16 +101,13 @@ fn remap_path_for_rename(
 /// under the old (phantom) path.
 fn rewrite_wd_map_for_rename(
     wd_map: &mut HashMap<WatchDescriptor, PathBuf>,
-    root: &std::path::Path,
     from_rel: &std::path::Path,
     to_rel: &std::path::Path,
 ) {
-    let from_abs = root.join(from_rel);
-    let to_abs = root.join(to_rel);
     let updates: Vec<(WatchDescriptor, PathBuf)> = wd_map
         .iter()
         .filter_map(|(wd, path)| {
-            remap_path_for_rename(path, &from_abs, &to_abs).map(|p| (wd.clone(), p))
+            remap_path_for_rename(path, from_rel, to_rel).map(|p| (wd.clone(), p))
         })
         .collect();
     for (wd, new_path) in updates {
@@ -97,19 +132,26 @@ pub fn start_watcher(
 
     let mut inotify = Inotify::init()?;
     let mut wd_map: HashMap<WatchDescriptor, PathBuf> = HashMap::with_capacity(64);
+    let safe = SafeRoot::open(&root)?;
 
-    for entry in WalkDir::new(&root)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(Result::ok)
-    {
-        if entry.file_type().is_dir() && !entry.file_type().is_symlink() {
-            match inotify.watches().add(entry.path(), watch_mask) {
-                Ok(wd) => {
-                    wd_map.insert(wd, entry.path().to_path_buf());
-                }
-                Err(e) => warn!("failed to watch {:?}: {e}", entry.path()),
+    // Watch the root itself (wd_map value is the root-relative empty path).
+    match inotify.watches().add(safe.path(), watch_mask) {
+        Ok(wd) => {
+            wd_map.insert(wd, PathBuf::new());
+        }
+        Err(e) => warn!("failed to watch root {:?}: {e}", safe.path()),
+    }
+    let (walk_entries, _unreadable) = safe.walk();
+    for (rp, kind) in walk_entries {
+        if kind != EntryKind::Dir || is_internal(&rp) {
+            continue;
+        }
+        let abs = safe.abs_path(&rp);
+        match inotify.watches().add(&abs, watch_mask) {
+            Ok(wd) => {
+                wd_map.insert(wd, rp.as_path().to_path_buf());
             }
+            Err(e) => warn!("failed to watch {:?}: {e}", abs),
         }
     }
 
@@ -184,32 +226,49 @@ pub fn start_watcher(
                         None => continue,
                     };
 
-                    let full = dir.join(&name);
-                    let rel = match full.strip_prefix(&root) {
-                        Ok(r) if !r.as_os_str().is_empty() => r.to_path_buf(),
-                        _ => continue,
+                    // Rebuild the root-relative path with normal components
+                    // only and re-validate through SafeRoot.
+                    let mut rel_path = dir;
+                    rel_path.push(&name);
+                    let Some(rel_rp) = rel_from_path(&rel_path) else {
+                        continue;
                     };
+                    if is_internal(&rel_rp) {
+                        continue;
+                    }
+                    // Re-check the event target: symlinks are never reported
+                    // and never watched.
+                    let kind = safe.kind(&rel_rp).ok().flatten();
+                    if kind == Some(EntryKind::Symlink) {
+                        debug!("inotify skip symlink event rel={:?}", rel_path);
+                        continue;
+                    }
+                    let rel = rel_rp.as_path().to_path_buf();
 
                     debug!("inotify mask={:?} rel={:?}", mask, rel);
 
                     if mask.contains(EventMask::MOVED_FROM) {
                         pending_moves.insert(cookie, (rel, Instant::now()));
                     } else if mask.contains(EventMask::MOVED_TO) {
-                        let is_dir = mask.contains(EventMask::ISDIR);
+                        let is_dir = mask.contains(EventMask::ISDIR)
+                            && kind == Some(EntryKind::Dir);
                         if let Some((from_rel, _)) = pending_moves.remove(&cookie) {
                             debug!("inotify RENAME {:?} → {:?}", from_rel, rel);
                             // Fix stale bookkeeping: watches followed the
                             // inode, so point them at the new location.
-                            rewrite_wd_map_for_rename(&mut wd_map, &root, &from_rel, &rel);
+                            rewrite_wd_map_for_rename(&mut wd_map, &from_rel, &rel);
                             // Drop the kernel watch if the source path somehow
                             // survived (e.g. cross-device move leaving an
                             // empty dir); ignore errors — it is usually gone.
-                            let from_abs = root.join(&from_rel);
-                            if !from_abs.exists() {
+                            let from_exists = RelPath::new(&from_rel)
+                                .ok()
+                                .and_then(|rp| safe.kind(&rp).ok().flatten())
+                                .is_some();
+                            if !from_exists {
                                 let stale: Vec<WatchDescriptor> = wd_map
                                     .iter()
                                     .filter_map(|(w, p)| {
-                                        if p == &from_abs {
+                                        if p == &from_rel {
                                             Some(w.clone())
                                         } else {
                                             None
@@ -225,7 +284,13 @@ pub fn start_watcher(
                                 // Re-watch the new subtree: covers entries
                                 // dropped by an early MOVE_SELF as well as
                                 // children created mid-move.
-                                add_watch_recursive(&mut inotify, &mut wd_map, &full, watch_mask);
+                                add_watch_recursive(
+                                    &mut inotify,
+                                    &mut wd_map,
+                                    &safe,
+                                    &rel_rp,
+                                    watch_mask,
+                                );
                             }
                             let _ = tx.send(FsEvent::Renamed(from_rel, rel));
                         } else {
@@ -233,7 +298,13 @@ pub fn start_watcher(
                             // orphaned MOVED_TO): treat as a new path, and
                             // watch the whole subtree if it is a directory.
                             if is_dir {
-                                add_watch_recursive(&mut inotify, &mut wd_map, &full, watch_mask);
+                                add_watch_recursive(
+                                    &mut inotify,
+                                    &mut wd_map,
+                                    &safe,
+                                    &rel_rp,
+                                    watch_mask,
+                                );
                             }
                             let _ = tx.send(FsEvent::WriteComplete(rel));
                         }
@@ -245,9 +316,20 @@ pub fn start_watcher(
                         // Watch the whole new subtree, not just the top dir:
                         // it may already contain files created before the
                         // watch was added.
-                        add_watch_recursive(&mut inotify, &mut wd_map, &full, watch_mask);
+                        if kind == Some(EntryKind::Dir) {
+                            add_watch_recursive(
+                                &mut inotify,
+                                &mut wd_map,
+                                &safe,
+                                &rel_rp,
+                                watch_mask,
+                            );
+                        }
                         let _ = tx.send(FsEvent::Changed(rel));
                     } else if mask.contains(EventMask::CLOSE_WRITE) {
+                        if kind == Some(EntryKind::Symlink) {
+                            continue;
+                        }
                         let _ = tx.send(FsEvent::WriteComplete(rel));
                     } else if mask.contains(EventMask::CREATE) {
                         debug!("inotify CREATE (awaiting CLOSE_WRITE) rel={:?}", rel);
@@ -275,7 +357,64 @@ pub fn start_watcher(
 #[cfg(test)]
 mod tests {
     use super::remap_path_for_rename;
+    use super::*;
     use std::path::Path;
+
+    #[test]
+    fn watcher_skips_bh_filesync_and_symlink_events() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"secret").unwrap();
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let _handle = start_watcher(root.path().to_path_buf(), tx).unwrap();
+
+        std::fs::create_dir_all(root.path().join(".bh_filesync")).unwrap();
+        std::fs::write(root.path().join(".bh_filesync/x.txt"), b"x").unwrap();
+        symlink(
+            outside.path().join("secret.txt"),
+            root.path().join("link.txt"),
+        )
+        .unwrap();
+        // Sentinel: events are ordered; once after.txt is seen, everything
+        // before it has been processed.
+        std::fs::write(root.path().join("after.txt"), b"ok").unwrap();
+
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_after = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(ev) => {
+                    let paths: Vec<PathBuf> = match &ev {
+                        FsEvent::Changed(p)
+                        | FsEvent::WriteComplete(p)
+                        | FsEvent::Deleted(p) => vec![p.clone()],
+                        FsEvent::Renamed(a, b) => vec![a.clone(), b.clone()],
+                    };
+                    if paths.iter().any(|p| p == &PathBuf::from("after.txt")) {
+                        got_after = true;
+                        break;
+                    }
+                    seen.extend(paths);
+                }
+                Err(_) => {
+                    if got_after {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(got_after, "watcher must deliver normal file events; seen={seen:?}");
+        for p in &seen {
+            let s = p.to_string_lossy();
+            assert!(
+                !p.components().any(|c| c.as_os_str() == ".bh_filesync"),
+                "watcher leaked .bh_filesync event: {s}"
+            );
+            assert!(p != Path::new("link.txt"), "watcher leaked symlink event: {s}");
+        }
+    }
 
     #[test]
     fn remap_dir_rename_prefix() {

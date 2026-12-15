@@ -45,6 +45,9 @@ fn app_config_empty_returns_default() {
         api_keys: vec![],
         apps: HashMap::new(),
         logging: Default::default(),
+        spaces: Default::default(),
+        shares: vec![],
+        grants: vec![],
     };
     let app_cfg = config.app_config("nonexistent");
     assert_eq!(app_cfg.raw().as_table().unwrap().len(), 0);
@@ -99,4 +102,90 @@ fn app_config_get_returns_error_on_type_mismatch() {
     let cfg = AppConfig::empty();
     let result: Result<Typed, _> = cfg.get();
     assert!(result.is_err());
+}
+
+#[test]
+fn shares_grants_and_spaces_parse_with_defaults() {
+    let content = r#"
+        [spaces]
+        base_dirs = ["/srv/data", "/mnt/cloud"]
+
+        [[shares]]
+        id = "s1"
+        name = "Docs"
+        path = "/srv/data/docs"
+        owner = "admin"
+
+        [[grants]]
+        share_id = "s1"
+        principal_type = "user"
+        principal = "alice"
+        role = "editor"
+        prefix = "team/"
+    "#;
+    let cfg: FrameworkConfig = toml::from_str(content).unwrap();
+    assert_eq!(cfg.spaces.base_dirs, vec!["/srv/data", "/mnt/cloud"]);
+    assert_eq!(
+        cfg.shares,
+        vec![bytehive_core::ShareDef {
+            id: "s1".into(),
+            name: "Docs".into(),
+            path: "/srv/data/docs".into(),
+            owner: "admin".into(),
+        }]
+    );
+    assert_eq!(cfg.grants.len(), 1);
+    let g = &cfg.grants[0];
+    assert_eq!(g.share_id, "s1");
+    assert_eq!(g.principal_type, "user");
+    assert_eq!(g.principal, "alice");
+    assert_eq!(g.role, "editor");
+    assert_eq!(g.prefix, "team/");
+    assert_eq!(g.normalized_prefix(), "team");
+}
+
+#[test]
+fn omitted_shares_grants_spaces_are_empty() {
+    let cfg: FrameworkConfig = toml::from_str("[framework]\n").unwrap();
+    assert!(cfg.shares.is_empty());
+    assert!(cfg.grants.is_empty());
+    assert!(cfg.spaces.base_dirs.is_empty());
+    let g = bytehive_core::GrantDef {
+        share_id: "s".into(),
+        principal_type: "user".into(),
+        principal: "bob".into(),
+        role: "viewer".into(),
+        prefix: String::new(),
+    };
+    assert_eq!(g.prefix, "");
+    assert_eq!(g.normalized_prefix(), "");
+}
+
+#[test]
+fn spaces_accepts_shares_settings_alias() {
+    let cfg: FrameworkConfig =
+        toml::from_str("[shares_settings]\nbase_dirs = [\"/srv\"]\n").unwrap();
+    assert_eq!(cfg.spaces.base_dirs, vec!["/srv"]);
+}
+
+#[test]
+fn api_keys_as_user_is_trimmed_and_must_be_non_empty() {
+    let cfg = FrameworkConfig::from_toml(
+        "[[api_keys]]\nname = \"k\"\nkey = \"secret\"\nas_user = \"  alice  \"\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.api_keys[0].as_user, "alice");
+
+    let empty = FrameworkConfig::from_toml(
+        "[[api_keys]]\nname = \"k\"\nkey = \"secret\"\nas_user = \"\"\n",
+    )
+    .unwrap_err();
+    assert!(matches!(empty, CoreError::Config(_)));
+    assert!(empty.to_string().contains("as_user"));
+
+    let spaces = FrameworkConfig::from_toml(
+        "[[api_keys]]\nname = \"k\"\nkey = \"secret\"\nas_user = \"   \"\n",
+    )
+    .unwrap_err();
+    assert!(matches!(spaces, CoreError::Config(_)));
 }

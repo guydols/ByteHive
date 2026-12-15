@@ -154,7 +154,7 @@ members = ["admin"]
 [[api_keys]]
 name = "fssync"
 key = "e4796477-bb6b-4250-a8a2-2d757dacbceb"
-as_user = ""
+as_user = "admin"
 created_at = 1773176839540
 
 # Custom groups (optional):

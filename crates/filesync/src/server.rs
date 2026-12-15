@@ -1180,11 +1180,18 @@ fn client_recv_loop(
 
 /// Validate a `RequestChunks` path before touching the filesystem: safe
 /// relative path, listed as a non-directory manifest entry, and a regular
-/// file on disk (symlinks rejected).
-fn chunk_request_allowed(engine: &SyncEngine, path: &PathBuf) -> bool {
+/// non-symlink file opened through a `SafeRoot`. Returns the open handle so
+/// the caller does not repeat a path-based open (no TOCTOU swap).
+fn chunk_request_open(
+    engine: &SyncEngine,
+    path: &PathBuf,
+) -> Option<std::fs::File> {
+    use bytehive_core::safefs::{reject_bh_component, EntryKind, RelPath, SafeRoot};
     if !crate::sync_engine::safe_relative(path) {
-        return false;
+        return None;
     }
+    let rp = RelPath::new(path).ok()?;
+    reject_bh_component(&rp).ok()?;
     let manifest = engine.get_manifest();
     let is_listed_file = manifest
         .files
@@ -1192,10 +1199,19 @@ fn chunk_request_allowed(engine: &SyncEngine, path: &PathBuf) -> bool {
         .map(|m| !m.is_dir)
         .unwrap_or(false);
     if !is_listed_file {
-        return false;
+        return None;
     }
-    let full = engine.root().join(path);
-    matches!(std::fs::symlink_metadata(&full), Ok(md) if md.file_type().is_file())
+    let safe = SafeRoot::open(engine.root()).ok()?;
+    match safe.metadata(&rp).ok().flatten() {
+        Some(m) if m.kind == EntryKind::File => {}
+        _ => return None,
+    }
+    safe.open_read(&rp).ok()
+}
+
+#[cfg(test)]
+fn chunk_request_allowed(engine: &SyncEngine, path: &PathBuf) -> bool {
+    chunk_request_open(engine, path).is_some()
 }
 
 fn handle_request_chunks(
@@ -1211,50 +1227,47 @@ fn handle_request_chunks(
         chunk_indices.len()
     );
     // Only serve regular files that are safe relative paths and present in
-    // the manifest. Never follow symlinks.
-    if !chunk_request_allowed(engine, path) {
-        warn!("filesync: rejecting unsafe/unlisted chunk request for {path:?}");
-        return;
-    }
-    let full = engine.root().join(path);
-    match std::fs::File::open(&full) {
-        Ok(mut file) => {
-            for &idx in chunk_indices {
-                let offset = idx as u64 * FILE_CHUNK_SIZE as u64;
-                if file.seek(SeekFrom::Start(offset)).is_err() {
-                    continue;
-                }
-                let mut data = vec![0u8; FILE_CHUNK_SIZE];
-                let mut filled = 0;
-                let mut io_err = false;
-                while filled < FILE_CHUNK_SIZE {
-                    match file.read(&mut data[filled..]) {
-                        Ok(0) => break,
-                        Ok(n) => filled += n,
-                        Err(e) => {
-                            error!("filesync: retransmit read chunk {idx} of {path:?}: {e}");
-                            io_err = true;
-                            break;
-                        }
-                    }
-                }
-                if filled == 0 || io_err {
-                    continue;
-                }
-                data.truncate(filled);
-                match conn.send_with_heartbeat(&Message::LargeFileChunk {
-                    path: path.clone(),
-                    chunk_index: idx,
-                    data,
-                }) {
-                    Ok(_) => {
-                        debug!("filesync: retransmitted chunk {idx} for {path:?} ({filled} B)");
-                    }
-                    Err(_) => break,
+    // the manifest. Never follow symlinks; open once via SafeRoot.
+    let mut file = match chunk_request_open(engine, path) {
+        Some(f) => f,
+        None => {
+            warn!("filesync: rejecting unsafe/unlisted chunk request for {path:?}");
+            return;
+        }
+    };
+    for &idx in chunk_indices {
+        let offset = idx as u64 * FILE_CHUNK_SIZE as u64;
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            continue;
+        }
+        let mut data = vec![0u8; FILE_CHUNK_SIZE];
+        let mut filled = 0;
+        let mut io_err = false;
+        while filled < FILE_CHUNK_SIZE {
+            match file.read(&mut data[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => {
+                    error!("filesync: retransmit read chunk {idx} of {path:?}: {e}");
+                    io_err = true;
+                    break;
                 }
             }
         }
-        Err(e) => error!("filesync: RequestChunks open {path:?}: {e}"),
+        if filled == 0 || io_err {
+            continue;
+        }
+        data.truncate(filled);
+        match conn.send_with_heartbeat(&Message::LargeFileChunk {
+            path: path.clone(),
+            chunk_index: idx,
+            data,
+        }) {
+            Ok(_) => {
+                debug!("filesync: retransmitted chunk {idx} for {path:?} ({filled} B)");
+            }
+            Err(_) => break,
+        }
     }
 }
 

@@ -295,7 +295,23 @@ impl PendingChanges {
 }
 
 pub fn expand_deleted_ancestors(root: &Path, paths: &mut Vec<PathBuf>) {
+    use bytehive_core::safefs::{RelPath, SafeRoot};
     // Each path contributes at most its ancestor depth (typically < 8).
+    let safe = SafeRoot::open(root).ok();
+    let exists = |parent: &Path| -> bool {
+        let Some(rp) = RelPath::new(parent).ok() else {
+            return true; // treat unsafe parent as existing (never expand into it)
+        };
+        match &safe {
+            Some(s) => matches!(
+                s.kind(&rp),
+                Ok(Some(bytehive_core::safefs::EntryKind::Dir))
+                    | Ok(Some(bytehive_core::safefs::EntryKind::File))
+            ),
+            // Root unavailable: conservatively keep ancestors (don't invent deletes)
+            None => true,
+        }
+    };
     let mut extra = HashSet::with_capacity(paths.len() * 4);
     for p in paths.iter() {
         let mut cur: &Path = p.as_ref();
@@ -303,7 +319,7 @@ pub fn expand_deleted_ancestors(root: &Path, paths: &mut Vec<PathBuf>) {
             if parent.as_os_str().is_empty() {
                 break;
             }
-            if !extra.contains(parent) && !root.join(parent).exists() {
+            if !extra.contains(parent) && !exists(parent) {
                 extra.insert(parent.to_path_buf());
             }
             cur = parent;

@@ -6,6 +6,7 @@
 //!   (`RESOLVE_BENEATH|NO_SYMLINKS|NO_MAGICLINKS`) with an `openat` +
 //!   `O_NOFOLLOW` component-wise fallback. Symlinks are never followed.
 
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
@@ -13,6 +14,9 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{self as rfs, AtFlags, Mode, OFlags, ResolveFlags};
+
+pub const BH_DIR: &str = ".bh_filesync";
+pub const MARKER_FILE: &str = "share-id";
 
 /// A validated relative path inside a root: normal components only.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -192,9 +196,35 @@ fn fallback_open_nofollow(
     Ok(fd)
 }
 
+/// Metadata snapshot without following symlinks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SafeMetadata {
+    pub kind: EntryKind,
+    pub size: u64,
+    pub modified_ms: u64,
+    pub mtime_s: i64,
+    pub mtime_ns: u32,
+    pub inode: u64,
+}
+
+impl SafeMetadata {
+    pub fn is_dir(&self) -> bool {
+        self.kind == EntryKind::Dir
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.kind == EntryKind::File
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        self.kind == EntryKind::Symlink
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SafeRoot {
     dir: std::sync::Arc<cap_std::fs::Dir>,
+    path: PathBuf,
 }
 
 impl SafeRoot {
@@ -235,11 +265,36 @@ impl SafeRoot {
         let file: File = fd.into();
         Ok(Self {
             dir: std::sync::Arc::new(cap_std::fs::Dir::from_std_file(file)),
+            path: path.to_path_buf(),
         })
     }
 
     pub fn fd(&self) -> impl AsFd + '_ {
         self.dir.as_ref()
+    }
+
+    /// The configured root path (normalized as passed to [`SafeRoot::open`]).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Absolute path for a validated relative path (display / cache keys).
+    pub fn abs_path(&self, rel: &RelPath) -> PathBuf {
+        self.path.join(rel.as_path())
+    }
+
+    /// Stat a path without following symlinks.
+    pub fn metadata(&self, rel: &RelPath) -> io::Result<Option<SafeMetadata>> {
+        let Some(st) = self.symlink_metadata(rel)? else {
+            return Ok(None);
+        };
+        Ok(Some(meta_from_stat(&st)))
+    }
+
+    /// Stat the root directory itself.
+    pub fn root_metadata(&self) -> io::Result<SafeMetadata> {
+        let st = rfs::fstat(self.dir.as_fd()).map_err(io::Error::from)?;
+        Ok(meta_from_stat(&st))
     }
 
     fn open_at(
@@ -272,9 +327,24 @@ impl SafeRoot {
         Ok(cap_std::fs::Dir::from_std_file(fd.into()))
     }
 
-    /// Stat without following symlinks. `None` if missing.
+    /// Stat without following symlinks (neither the leaf nor any parent
+    /// component). `None` if missing; Err on a symlink in an ancestor.
     pub fn symlink_metadata(&self, rel: &RelPath) -> io::Result<Option<rfs::Stat>> {
-        match rfs::statat(self.fd(), rel.as_path(), AtFlags::SYMLINK_NOFOLLOW) {
+        // Open the parent directory strictly (no symlink components), then
+        // stat the single leaf component with SYMLINK_NOFOLLOW.
+        let res = match rel.parent() {
+            Some(parent) => match self.open_dir_no_follow_fd(&parent) {
+                Ok(parent_fd) => {
+                    rfs::statat(&parent_fd, rel.file_name(), AtFlags::SYMLINK_NOFOLLOW)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            },
+            None => rfs::statat(self.fd(), rel.file_name(), AtFlags::SYMLINK_NOFOLLOW),
+        };
+        match res {
             Ok(st) => Ok(Some(st)),
             Err(rustix::io::Errno::NOENT) | Err(rustix::io::Errno::NOTDIR) => Ok(None),
             Err(e) => Err(e.into()),
@@ -323,18 +393,7 @@ impl SafeRoot {
     pub fn write_atomic(&self, rel: &RelPath, data: &[u8]) -> io::Result<()> {
         let parent = rel.parent();
         let parent_fd: OwnedFd = match &parent {
-            Some(p) => rfs::openat(
-                self.fd(),
-                p.as_path(),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| {
-                // fall back to safe nested open for deeper paths
-                let _ = e;
-                io::Error::from(io::ErrorKind::NotFound)
-            })
-            .or_else(|_| self.open_dir_no_follow_fd(p))?,
+            Some(p) => self.open_dir_no_follow_fd(p)?,
             None => self
                 .dir
                 .as_fd()
@@ -386,6 +445,51 @@ impl SafeRoot {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
             Mode::empty(),
         )
+    }
+
+    /// Open an existing regular file for writing without truncating or following symlinks.
+    pub fn open_write_existing(&self, rel: &RelPath) -> io::Result<File> {
+        let fd = self.open_at(rel, OFlags::WRONLY | OFlags::NOFOLLOW, Mode::empty())?;
+        let md = rfs::fstat(&fd).map_err(io::Error::from)?;
+        if !rfs::FileType::from_raw_mode(md.st_mode).is_file() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "not a file"));
+        }
+        Ok(fd.into())
+    }
+
+    /// Create or truncate a regular file (never follows symlinks).
+    pub fn open_create_truncate(&self, rel: &RelPath) -> io::Result<File> {
+        let fd = self.open_at(
+            rel,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW,
+            Mode::from_raw_mode(0o644),
+        )?;
+        Ok(fd.into())
+    }
+
+    /// Open a file for append, creating it if needed (never follows symlinks).
+    pub fn open_append_create(&self, rel: &RelPath) -> io::Result<File> {
+        let fd = self.open_at(
+            rel,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND | OFlags::NOFOLLOW,
+            Mode::from_raw_mode(0o644),
+        )?;
+        Ok(fd.into())
+    }
+
+    /// Set mtime on an existing path without following symlinks.
+    pub fn set_mtime(&self, rel: &RelPath, mtime_s: i64, mtime_ns: u32) -> io::Result<()> {
+        let parent = self.open_parent_fd(rel)?;
+        let ts = rfs::Timespec {
+            tv_sec: mtime_s as _,
+            tv_nsec: mtime_ns as _,
+        };
+        let times = rfs::Timestamps {
+            last_access: ts,
+            last_modification: ts,
+        };
+        rfs::utimensat(&parent, rel.file_name(), &times, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(io::Error::from)
     }
 
     /// Create directories component-wise without following symlinks.
@@ -510,6 +614,20 @@ impl SafeRoot {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
             Mode::empty(),
         )?;
+        self.read_dir_from_fd(fd)
+    }
+
+    /// List the root directory itself.
+    pub fn read_dir_root(&self) -> io::Result<Vec<DirEntryInfo>> {
+        let fd = self
+            .dir
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(io::Error::from)?;
+        self.read_dir_from_fd(fd)
+    }
+
+    fn read_dir_from_fd(&self, fd: OwnedFd) -> io::Result<Vec<DirEntryInfo>> {
         let file: File = fd.into();
         let capdir = cap_std::fs::Dir::from_std_file(file);
         let mut out = Vec::new();
@@ -626,6 +744,31 @@ impl OpenDirNoFollow for cap_std::fs::Dir {
     }
 }
 
+fn meta_from_stat(st: &rfs::Stat) -> SafeMetadata {
+    let mtime_s = st.st_mtime as i64;
+    let mtime_ns = st.st_mtime_nsec as u32;
+    let modified_ms = if mtime_s >= 0 {
+        (mtime_s as u64)
+            .saturating_mul(1000)
+            .saturating_add(mtime_ns as u64 / 1_000_000)
+    } else {
+        0
+    };
+    let kind = kind_of(st.st_mode);
+    SafeMetadata {
+        kind,
+        size: if kind == EntryKind::File {
+            st.st_size.max(0) as u64
+        } else {
+            0
+        },
+        modified_ms,
+        mtime_s,
+        mtime_ns,
+        inode: st.st_ino as u64,
+    }
+}
+
 fn kind_of(mode: u32) -> EntryKind {
     let ft = rfs::FileType::from_raw_mode(mode);
     if ft.is_symlink() {
@@ -642,6 +785,70 @@ fn kind_of(mode: u32) -> EntryKind {
 /// True when a path has no symlink component (strict open via `SafeRoot`).
 pub fn open_strict_dir(path: &Path) -> io::Result<SafeRoot> {
     SafeRoot::open(path)
+}
+
+/// Share marker state (`<root>/.bh_filesync/share-id`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkerState {
+    Binding,
+    Bound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareMarker {
+    pub share_id: String,
+    pub state: MarkerState,
+}
+
+fn marker_rel() -> RelPath {
+    RelPath(PathBuf::from(BH_DIR).join(MARKER_FILE))
+}
+
+fn bh_dir_rel() -> RelPath {
+    RelPath(PathBuf::from(BH_DIR))
+}
+
+/// Read the share marker. `Ok(None)` when the marker file is missing.
+/// Errors on unreadable/corrupt markers or symlinked paths.
+pub fn read_marker(root: &Path) -> io::Result<Option<ShareMarker>> {
+    let safe = SafeRoot::open(root)?;
+    let rel = marker_rel();
+    match safe.read(&rel) {
+        Ok(bytes) => {
+            let marker: ShareMarker = serde_json::from_slice(&bytes).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid share marker: {e}"),
+                )
+            })?;
+            if marker.share_id.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "share marker has empty share_id",
+                ));
+            }
+            Ok(Some(marker))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write the share marker atomically (bootstrap tmp + rename + fsync).
+/// Never creates a share id; callers own marker lifecycle.
+pub fn write_marker(root: &Path, marker: &ShareMarker) -> io::Result<()> {
+    let safe = SafeRoot::open(root)?;
+    safe.create_dir_all(&bh_dir_rel())?;
+    if matches!(safe.kind(&marker_rel())?, Some(EntryKind::Symlink)) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to write marker over a symlink",
+        ));
+    }
+    let raw = serde_json::to_vec_pretty(marker)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    safe.write_atomic(&marker_rel(), &raw)
 }
 
 #[cfg(test)]

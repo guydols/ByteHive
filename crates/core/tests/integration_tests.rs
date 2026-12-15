@@ -81,6 +81,9 @@ fn create_test_server() -> (TestHttpServer, Arc<UserStore>) {
         api_keys: vec![],
         apps: HashMap::new(),
         logging: Default::default(),
+        spaces: Default::default(),
+        shares: vec![],
+        grants: vec![],
     });
     let users = UserStore::empty();
     let registry = AppRegistry::new(bus.clone(), config, users.clone(), std::env::temp_dir());

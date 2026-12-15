@@ -2,6 +2,7 @@ pub mod app;
 pub mod auth;
 pub mod bus;
 pub mod config;
+pub mod config_store;
 pub mod error;
 pub mod html;
 pub mod http;
@@ -14,7 +15,10 @@ pub mod users;
 pub use app::{App, AppContext, AppManifest};
 pub use auth::Auth;
 pub use bus::{BusMessage, MessageBus};
-pub use config::{AppConfig, FrameworkConfig};
+pub use config::{
+    AppConfig, FrameworkConfig, GrantDef, ShareDef, SpacesConfig,
+};
+pub use config_store::ConfigStore;
 pub use error::CoreError;
 pub use http::{ApiServer, HttpRequest, HttpResponse};
 pub use registry::{AppInfo, AppRegistry, AppStatus};

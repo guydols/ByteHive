@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 pub use crate::common::count_manifest;
 
@@ -1342,9 +1342,7 @@ pub fn drain_action_journal(
         while i < pending.len() && count < DRAIN_CHUNK_MAX_ENTRIES {
             let entry = &pending[i];
             let size = match entry.op {
-                JournalOp::Upsert => std::fs::metadata(engine.root().join(&entry.path))
-                    .map(|m| m.len())
-                    .unwrap_or(0),
+                JournalOp::Upsert => engine.file_size(&entry.path).unwrap_or(0),
                 _ => 0,
             };
             if count > 0 && bytes + size > BUNDLE_MAX_BYTES as u64 {
@@ -1446,7 +1444,7 @@ pub fn drain_action_journal(
 fn decide(engine: &Arc<SyncEngine>, node: &str, entry: &JournalEntry, size: u64) -> Decision {
     match &entry.op {
         JournalOp::Upsert => {
-            if !engine.root().join(&entry.path).exists() {
+            if !engine.path_exists(&entry.path) {
                 // Gone before delivery; a delete entry carries the removal.
                 return Decision::Settled;
             }
@@ -1483,7 +1481,7 @@ fn decide(engine: &Arc<SyncEngine>, node: &str, entry: &JournalEntry, size: u64)
                 {
                     warn!("filesync: rejecting rename target {to:?}: {e}");
                 }
-                if engine.root().join(&entry.path).exists() {
+                if engine.path_exists(&entry.path) {
                     // Source was recreated locally since the rename: keep it.
                     return Decision::Settled;
                 }
@@ -1503,7 +1501,7 @@ fn decide(engine: &Arc<SyncEngine>, node: &str, entry: &JournalEntry, size: u64)
             })
         }
         JournalOp::Delete => {
-            if engine.root().join(&entry.path).exists() {
+            if engine.path_exists(&entry.path) {
                 // Recreated locally since the delete (a later upsert was not
                 // captured, e.g. a remote apply): keep the content.
                 return Decision::Settled;
@@ -1816,13 +1814,20 @@ fn push_gui_conflicts(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| ci.original_path.to_string_lossy().into_owned());
-        let folder_path = root
-            .join(&ci.original_path)
+        let parent = ci
+            .original_path
             .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| root.to_string_lossy().into_owned());
-        let remote_modified = format_modified(&root.join(&ci.original_path));
-        let local_modified = format_modified(&root.join(&ci.conflict_copy_path));
+            .filter(|p| !p.as_os_str().is_empty());
+        let folder_path = match parent {
+            Some(p) => {
+                let mut folder = root.to_path_buf();
+                folder.extend(p.components());
+                folder.to_string_lossy().into_owned()
+            }
+            None => root.to_string_lossy().into_owned(),
+        };
+        let remote_modified = format_modified_safe(engine, &ci.original_path);
+        let local_modified = format_modified_safe(engine, &ci.conflict_copy_path);
 
         s.push_conflict(
             filename,
@@ -1838,14 +1843,19 @@ fn push_gui_conflicts(
     }
 }
 
-fn format_modified(path: &Path) -> String {
-    match std::fs::metadata(path).and_then(|m| m.modified()) {
-        Ok(t) => format_unix_secs(
-            t.duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-        ),
-        Err(_) => "unknown".to_string(),
+fn format_modified_safe(engine: &SyncEngine, rel: &Path) -> String {
+    use bytehive_core::safefs::{RelPath, SafeRoot};
+    let rp = match RelPath::new(rel) {
+        Ok(r) => r,
+        Err(_) => return "unknown".to_string(),
+    };
+    let safe = match SafeRoot::open(engine.root()) {
+        Ok(s) => s,
+        Err(_) => return "unknown".to_string(),
+    };
+    match safe.metadata(&rp) {
+        Ok(Some(m)) if m.mtime_s >= 0 => format_unix_secs(m.mtime_s as u64),
+        _ => "unknown".to_string(),
     }
 }
 

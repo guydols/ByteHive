@@ -25,6 +25,63 @@ pub struct FrameworkConfig {
     /// every field has a default.
     #[serde(default)]
     pub logging: LoggingConfig,
+
+    /// `[spaces] base_dirs = [...]` — roots under which shares may be
+    /// created. Named `spaces` (NOT `[shares]`) because `[[shares]]` is
+    /// already an array-of-tables in this schema; a `[shares]` table and
+    /// `[[shares]]` array cannot coexist in TOML. `shares_settings` is
+    /// accepted as a deserialization alias.
+    #[serde(default, alias = "shares_settings")]
+    pub spaces: SpacesConfig,
+
+    /// `[[shares]]` — configured sync roots.
+    #[serde(default)]
+    pub shares: Vec<ShareDef>,
+
+    /// `[[grants]]` — ACL grants for shares.
+    #[serde(default)]
+    pub grants: Vec<GrantDef>,
+}
+
+/// `[spaces]` section: allowed base directories for share creation.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct SpacesConfig {
+    pub base_dirs: Vec<String>,
+}
+
+/// One `[[shares]]` entry.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ShareDef {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub owner: String,
+}
+
+/// One `[[grants]]` entry.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct GrantDef {
+    pub share_id: String,
+    pub principal_type: String,
+    pub principal: String,
+    pub role: String,
+    #[serde(default)]
+    pub prefix: String,
+}
+
+impl GrantDef {
+    /// Normalised prefix: trim surrounding whitespace and leading/trailing
+    /// `/`, while preserving a single separator between components.
+    pub fn normalized_prefix(&self) -> String {
+        self.prefix
+            .trim()
+            .trim_matches('/')
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect::<Vec<_>>()
+            .join("/")
+    }
 }
 
 /// `[logging]` section. See config.toml for documentation of each knob.
@@ -93,10 +150,40 @@ fn default_log_level() -> String {
 }
 
 impl FrameworkConfig {
+    /// Parse + validate TOML text. Trims `api_keys[*].as_user` and rejects any
+    /// key whose `as_user` is empty after trimming (decision 8 / §3.11).
+    pub fn from_toml(raw: &str) -> Result<Self, CoreError> {
+        let mut cfg: FrameworkConfig =
+            toml::from_str(raw).map_err(|e| CoreError::Config(format!("TOML parse error: {e}")))?;
+        cfg.normalize_and_validate()?;
+        Ok(cfg)
+    }
+
+    /// Normalise in-memory values and run [`Self::validate`].
+    pub fn normalize_and_validate(&mut self) -> Result<(), CoreError> {
+        for key in &mut self.api_keys {
+            key.as_user = key.as_user.trim().to_string();
+        }
+        self.validate()
+    }
+
+    /// Structural validation of config invariants.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        for key in &self.api_keys {
+            if key.as_user.trim().is_empty() {
+                return Err(CoreError::Config(format!(
+                    "api_keys entry '{}' has an empty as_user (must be a non-empty user label)",
+                    key.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path) -> Result<Self, CoreError> {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| CoreError::Config(format!("cannot read {path:?}: {e}")))?;
-        toml::from_str(&raw).map_err(|e| CoreError::Config(format!("TOML parse error: {e}")))
+        Self::from_toml(&raw)
     }
 
     pub fn load_raw(path: &Path) -> String {

@@ -63,6 +63,9 @@ fn test_setup() -> (Arc<AppRegistry>, Arc<MockApp>) {
         api_keys: vec![],
         apps: HashMap::new(),
         logging: Default::default(),
+        spaces: Default::default(),
+        shares: vec![],
+        grants: vec![],
     });
     let user_store = UserStore::empty();
     let reg = AppRegistry::new(bus, config, user_store, std::path::PathBuf::from("."));
@@ -174,6 +177,9 @@ fn responder_setup() -> Arc<AppRegistry> {
         api_keys: vec![],
         apps: HashMap::new(),
         logging: Default::default(),
+        spaces: Default::default(),
+        shares: vec![],
+        grants: vec![],
     });
     let user_store = UserStore::empty();
     AppRegistry::new(bus, config, user_store, std::path::PathBuf::from("."))

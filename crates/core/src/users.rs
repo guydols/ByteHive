@@ -49,10 +49,11 @@ impl ApiKey {
         self.expires_ms.map(|e| now_ms() > e).unwrap_or(false)
     }
     pub fn effective_username(&self) -> String {
-        if self.as_user.is_empty() {
+        let user = self.as_user.trim();
+        if user.is_empty() {
             format!("api-{}", self.name)
         } else {
-            self.as_user.clone()
+            user.to_string()
         }
     }
 }
@@ -493,6 +494,17 @@ impl UserStore {
         self.api_keys.read().iter().map(ApiKeyInfo::from).collect()
     }
 
+    /// Raw config snapshot (current file if configured, else the startup
+    /// snapshot). Used by config export to include non-auth sections.
+    pub fn raw_config_snapshot(&self) -> String {
+        if let Some(path) = &self.config_path {
+            if let Ok(raw) = crate::config_store::ConfigStore::new(path).read_raw() {
+                return raw;
+            }
+        }
+        self.raw_config.read().clone()
+    }
+
     pub fn create_api_key(
         &self,
         name: impl Into<String>,
@@ -500,6 +512,8 @@ impl UserStore {
         expires_ms: Option<u64>,
     ) -> Result<String, String> {
         let name = name.into();
+        let as_user = as_user.into();
+        let as_user = as_user.trim().to_string();
         {
             let mut keys = self.api_keys.write();
             if keys.iter().any(|k| k.name == name) {
@@ -509,7 +523,7 @@ impl UserStore {
             keys.push(ApiKey {
                 name,
                 key: raw.clone(),
-                as_user: as_user.into(),
+                as_user,
                 expires_ms,
                 created_at: now_ms(),
             });
@@ -553,8 +567,6 @@ impl UserStore {
             return;
         };
 
-        let _config_guard = CONFIG_FILE_LOCK.lock();
-
         let users = self.users.read().clone();
         let groups = self.groups.read().clone();
         let api_keys = self.api_keys.read().clone();
@@ -565,38 +577,31 @@ impl UserStore {
         // `raw_config`. Other writers (e.g. filesync's [[filesync_known_clients]]
         // block) update the file independently; basing the write on a stale
         // snapshot would silently revert their changes. Only fall back to the
-        // snapshot when the file does not exist yet.
-        let base = match std::fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.raw_config.read().clone(),
-            Err(e) => {
-                log::error!("persist: cannot read {path:?} before write, not saving: {e}");
-                return;
-            }
-        };
+        // snapshot when the file does not exist yet. ConfigStore holds the
+        // process-wide lock and writes atomically (tmp + fsync + rename).
+        let snapshot = self.raw_config.read().clone();
+        let store = crate::config_store::ConfigStore::new(path);
+        let result = store.with_locked_mut_or(&snapshot, |base| {
+            let output = splice_auth_sections(base, &fresh_auth);
+            Ok((output.clone(), output))
+        });
 
-        let output = splice_auth_sections(&base, &fresh_auth);
-
-        match std::fs::write(path, &output) {
-            Ok(()) => {
+        match result {
+            Ok(output) => {
                 *self.raw_config.write() = output;
                 log::debug!("config persisted to {:?}", path);
             }
-            Err(e) => log::error!("persist: write {:?}: {e}", path),
+            Err(e) => log::error!("persist: {:?}: {e}", path),
         }
     }
 }
 
-/// Process-wide lock serialising read-modify-write cycles on the framework
-/// config file. Every component that rewrites a section of the config file
-/// (UserStore for auth sections, filesync for `[[filesync_known_clients]]`)
-/// must hold this across its read and write, otherwise one writer can clobber
-/// the other's section.
-static CONFIG_FILE_LOCK: Mutex<()> = Mutex::new(());
-
-/// Shared lock for config-file read-modify-write cycles. See [`CONFIG_FILE_LOCK`].
+/// Shared lock for config-file read-modify-write cycles.
+///
+/// Kept for compatibility; new code should use
+/// [`crate::config_store::ConfigStore`] directly.
 pub fn config_file_lock() -> &'static Mutex<()> {
-    &CONFIG_FILE_LOCK
+    crate::config_store::config_file_lock()
 }
 
 #[derive(serde::Serialize)]
@@ -653,99 +658,11 @@ fn serialize_auth_sections(users: &[UserEntry], groups: &[Group], keys: &[ApiKey
 }
 
 fn splice_auth_sections(original: &str, fresh_auth: &str) -> String {
-    const AUTH_NAMES: &[&str] = &["users", "groups", "api_keys"];
-
-    let mut before: Vec<&str> = Vec::new();
-    let mut after: Vec<&str> = Vec::new();
-    let mut found_first_auth = false;
-    let mut in_auth = false;
-
-    let mut pending: Vec<&str> = Vec::new();
-
-    for line in original.lines() {
-        let trimmed = line.trim();
-
-        let is_array_hdr =
-            trimmed.starts_with("[[") && trimmed.ends_with("]]") && !trimmed.starts_with('#');
-        let is_table_hdr =
-            trimmed.starts_with('[') && !trimmed.starts_with("[[") && !trimmed.starts_with('#');
-
-        if is_array_hdr {
-            let inner = &trimmed[2..trimmed.len() - 2];
-            let name = inner.trim().to_ascii_lowercase();
-            if AUTH_NAMES.contains(&name.as_str()) {
-                pending.clear();
-                in_auth = true;
-                found_first_auth = true;
-                continue;
-            } else {
-                in_auth = false;
-                let target = if found_first_auth {
-                    &mut after
-                } else {
-                    &mut before
-                };
-                target.extend(pending.drain(..));
-                target.push(line);
-                continue;
-            }
-        }
-
-        if is_table_hdr {
-            in_auth = false;
-            let target = if found_first_auth {
-                &mut after
-            } else {
-                &mut before
-            };
-            target.extend(pending.drain(..));
-            target.push(line);
-            continue;
-        }
-
-        if in_auth {
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                pending.push(line);
-            } else {
-                pending.clear();
-            }
-        } else {
-            let target = if found_first_auth {
-                &mut after
-            } else {
-                &mut before
-            };
-            target.extend(pending.drain(..));
-            target.push(line);
-        }
-    }
-
-    let before_str = before.join("\n");
-    let after_str = after.join("\n");
-
-    let mut out = before_str.trim_end().to_string();
-
-    if !fresh_auth.trim().is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push('\n');
-        out.push_str(fresh_auth.trim_end());
-        out.push('\n');
-    }
-
-    let after_trimmed = after_str.trim_start();
-    if !after_trimmed.is_empty() {
-        out.push('\n');
-        out.push_str(after_trimmed);
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-    } else if !out.ends_with('\n') {
-        out.push('\n');
-    }
-
-    out
+    crate::config_store::splice_sections(
+        original,
+        &["users", "groups", "api_keys"],
+        fresh_auth,
+    )
 }
 
 pub enum VerifyError {

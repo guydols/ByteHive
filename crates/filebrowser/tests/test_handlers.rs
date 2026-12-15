@@ -13,6 +13,9 @@ fn make_fw_config() -> FrameworkConfig {
         api_keys: vec![],
         apps: HashMap::new(),
         logging: Default::default(),
+        spaces: Default::default(),
+        shares: vec![],
+        grants: vec![],
     }
 }
 
@@ -1287,4 +1290,177 @@ fn detect_binary_file() {
     assert_eq!(j["by_extension"].as_bool().unwrap(), false);
     assert_eq!(j["by_content"].as_bool().unwrap(), false);
     assert_eq!(j["is_text"].as_bool().unwrap(), false);
+}
+
+// ---- Step 1b SafeRoot hardening ----
+
+#[test]
+fn bh_filesync_blocked_on_handlers() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".bh_filesync/trash")).unwrap();
+    write_file(&tmp, ".bh_filesync/deletion-ledger.json", b"{\"entries\":{}}");
+    write_file(&tmp, ".bh_filesync/trash/secret.txt", b"secret");
+    write_file(&tmp, "ok.txt", b"ok");
+    let app = make_app(&tmp, true);
+
+    // ls / search
+    assert!(is_400(&app.handle_ls(&req("GET", "path=.bh_filesync"))));
+    assert!(is_400(&app.handle_ls(&req("GET", "path=sub/../.bh_filesync"))));
+    assert!(is_400(&app.handle_search(&req("GET", "path=.bh_filesync&q=secret"))));
+    // download / preview / read / detect
+    assert!(is_400(&app.handle_download(&req(
+        "GET",
+        "path=.bh_filesync/deletion-ledger.json"
+    ))));
+    assert!(is_400(&app.handle_preview(&req(
+        "GET",
+        "path=.bh_filesync/trash/secret.txt"
+    ))));
+    assert!(is_400(&app.handle_read(&req(
+        "GET",
+        "path=.bh_filesync/trash/secret.txt"
+    ))));
+    assert!(is_400(&app.handle_detect(&req(
+        "GET",
+        "path=.bh_filesync/deletion-ledger.json"
+    ))));
+    // mutations
+    assert!(is_400(&app.handle_upload(&req_body(
+        "POST",
+        "dir=.bh_filesync&name=x.txt",
+        b"x".to_vec()
+    ))));
+    let r = req_body(
+        "POST",
+        "",
+        json_body(serde_json::json!({"path": ".bh_filesync/action-journal.jsonl", "content": "x", "force": true})),
+    );
+    assert!(is_400(&app.handle_write(&r)));
+    assert!(is_400(&app.handle_delete(&req(
+        "DELETE",
+        "path=.bh_filesync/trash/secret.txt"
+    ))));
+    let r = req_body(
+        "POST",
+        "",
+        json_body(serde_json::json!({"path": ".bh_filesync/newdir"})),
+    );
+    assert!(is_400(&app.handle_mkdir(&r)));
+    // normal access still works
+    let resp = app.handle_download(&req("GET", "path=ok.txt"));
+    assert!(is_ok(&resp));
+    assert_eq!(resp.body, b"ok");
+}
+
+#[test]
+fn backslash_is_regular_filename_in_handlers() {
+    let tmp = TempDir::new().unwrap();
+    write_file(&tmp, "a\\b.txt", b"weird");
+    let app = make_app(&tmp, true);
+
+    let j = body_json(&app.handle_ls(&req("GET", "")));
+    let names: Vec<&str> = j["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert!(names.contains(&"a\\b.txt"), "names: {names:?}");
+
+    let resp = app.handle_download(&req("GET", "path=a\\b.txt"));
+    assert!(is_ok(&resp));
+    assert_eq!(resp.body, b"weird");
+
+    let resp = app.handle_read(&req("GET", "path=a\\b.txt"));
+    assert!(is_ok(&resp));
+    assert_eq!(body_json(&resp)["content"].as_str().unwrap(), "weird");
+
+    let resp = app.handle_upload(&req_body(
+        "POST",
+        "name=c\\d.txt",
+        b"uploaded".to_vec(),
+    ));
+    assert!(is_ok(&resp), "status={}", resp.status);
+    assert_eq!(std::fs::read(tmp.path().join("c\\d.txt")).unwrap(), b"uploaded");
+
+    let r = req_body(
+        "POST",
+        "",
+        json_body(serde_json::json!({"path": "e\\f.txt", "content": "written"})),
+    );
+    let resp = app.handle_write(&r);
+    assert!(is_ok(&resp), "status={}", resp.status);
+    assert_eq!(std::fs::read(tmp.path().join("e\\f.txt")).unwrap(), b"written");
+}
+
+#[test]
+fn symlinks_omitted_and_rejected_in_handlers() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    write_file(&outside, "secret.txt", b"SECRET");
+    std::fs::create_dir_all(outside.path().join("outdir")).unwrap();
+    std::fs::write(outside.path().join("outdir/x.txt"), b"SECRET").unwrap();
+    write_file(&tmp, "real.txt", b"real");
+    symlink(
+        outside.path().join("secret.txt"),
+        tmp.path().join("link.txt"),
+    )
+    .unwrap();
+    symlink(outside.path(), tmp.path().join("linkdir")).unwrap();
+
+    let app = make_app(&tmp, true);
+
+    // Listing omits symlinks entirely.
+    let j = body_json(&app.handle_ls(&req("GET", "")));
+    let names: Vec<&str> = j["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["real.txt"]);
+
+    // Direct access to symlink paths is rejected (400) without leaking data.
+    for query in [
+        "path=link.txt",
+        "path=linkdir",
+        "path=linkdir/secret.txt",
+        "path=linkdir/x.txt",
+    ] {
+        assert!(is_400(&app.handle_download(&req("GET", query))), "{query}");
+        assert!(is_400(&app.handle_read(&req("GET", query))), "{query}");
+        assert!(is_400(&app.handle_preview(&req("GET", query))), "{query}");
+        assert!(is_400(&app.handle_detect(&req("GET", query))), "{query}");
+        assert!(is_400(&app.handle_ls(&req("GET", query))), "{query}");
+    }
+
+    // Search never descends through symlinks.
+    let j = body_json(&app.handle_search(&req("GET", "q=secret")));
+    assert_eq!(j["results"].as_array().unwrap().len(), 0);
+
+    // Share creation via symlink path is rejected.
+    let r = req_body(
+        "POST",
+        "",
+        json_body(serde_json::json!({"path": "link.txt"})),
+    );
+    assert!(is_400(&app.handle_create_share(&r, "alice")));
+}
+
+#[test]
+fn symlink_share_root_rejected_by_handlers() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new().unwrap();
+    let root_link = tmp.path().join("rootlink");
+    symlink(tmp.path(), &root_link).unwrap();
+    let app = FileBrowserApp::new(&make_fw_config());
+    *app.inner.write() = Some(Inner {
+        root: root_link,
+        max_upload_bytes: 10 * 1024 * 1024,
+        allow_delete: true,
+        trash_manager: bytehive_core::TrashManager::new(tmp.path().to_path_buf(), None),
+    });
+    assert!(is_400(&app.handle_ls(&req("GET", ""))));
+    assert!(is_400(&app.handle_download(&req("GET", "path=f.txt"))));
 }

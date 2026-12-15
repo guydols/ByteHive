@@ -13,6 +13,9 @@ fn make_fw_config() -> FrameworkConfig {
         api_keys: vec![],
         apps: HashMap::new(),
         logging: Default::default(),
+        spaces: Default::default(),
+        shares: vec![],
+        grants: vec![],
     }
 }
 

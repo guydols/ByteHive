@@ -10,6 +10,7 @@
 //! - Never panics on corrupt / missing files: corrupt JSON is backed up
 //!   to `deletion-ledger.corrupt-<ts>.json` and an empty ledger is returned.
 
+use bytehive_core::safefs::{RelPath, SafeRoot};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
@@ -64,8 +65,12 @@ pub struct DeletionLedger {
     pub alive: HashMap<PathBuf, u64>,
 }
 
-fn ledger_path(root: &Path) -> PathBuf {
-    root.join(LEDGER_DIR_NAME).join(LEDGER_FILE_NAME)
+fn ledger_rel() -> RelPath {
+    RelPath::parse(&format!("{LEDGER_DIR_NAME}/{LEDGER_FILE_NAME}")).expect("static ledger path")
+}
+
+fn bh_dir_rel() -> RelPath {
+    RelPath::parse(LEDGER_DIR_NAME).expect("static bh dir")
 }
 
 /// Wall-clock milliseconds since the Unix epoch. Never panics: on clock
@@ -90,8 +95,10 @@ impl DeletionLedger {
     /// `deletion-ledger.corrupt-<ts>.json` (best effort) and return empty.
     /// Never panics.
     pub fn load(root: &Path) -> Self {
-        let path = ledger_path(root);
-        let raw = match std::fs::read_to_string(&path) {
+        let Ok(safe) = SafeRoot::open(root) else {
+            return Self::new();
+        };
+        let raw = match safe.read_to_string(&ledger_rel()) {
             Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Self::new(),
             Err(_) => return Self::new(),
@@ -108,23 +115,21 @@ impl DeletionLedger {
             };
         }
         // Corrupt: back up best-effort, then start empty.
-        let backup = path.with_extension(format!("corrupt-{}.json", now_ms()));
-        let _ = std::fs::copy(&path, &backup);
+        let backup_name = format!("deletion-ledger.corrupt-{}.json", now_ms());
+        if let Ok(backup_rel) = RelPath::parse(&format!("{LEDGER_DIR_NAME}/{backup_name}")) {
+            let _ = safe.write_atomic(&backup_rel, raw.as_bytes());
+        }
         Self::new()
     }
 
     /// Persist atomically: write `<file>.tmp` then rename. Creates
     /// `<root>/.bh_filesync` if needed.
     pub fn save_atomic(&self, root: &Path) -> io::Result<()> {
-        let dir = root.join(LEDGER_DIR_NAME);
-        std::fs::create_dir_all(&dir)?;
-        let dest = dir.join(LEDGER_FILE_NAME);
-        let tmp = dest.with_extension("json.tmp");
+        let safe = SafeRoot::open(root)?;
+        safe.create_dir_all(&bh_dir_rel())?;
         let raw = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        std::fs::write(&tmp, raw)?;
-        std::fs::rename(&tmp, &dest)?;
-        Ok(())
+        safe.write_atomic(&ledger_rel(), raw.as_bytes())
     }
 
     /// Last live-action stamp for `path` (0 when none recorded).

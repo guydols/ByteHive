@@ -1,19 +1,71 @@
 use crate::app::FileBrowserApp;
 use crate::crypto::now_ms;
-use crate::file_type::{is_text_file, monaco_language, sniff_is_text};
+use crate::file_type::{is_text_file, monaco_language, sniff_is_text_bytes};
 use crate::fs_util::{
-    cached_dir_size_fast, copy_dir_all, dir_size_cache_is_stale, invalidate_dir_cache,
-    mime_for_file, resolve, scan_tree_into_cache, search_dir, zip_directory, zip_paths,
+    cache_key, cached_dir_size_fast, copy_rel, dir_size_cache_is_stale, invalidate_dir_cache,
+    mime_for_file, open_safe_root, resolve_rel, scan_tree_into_cache, search_dir, zip_directory,
+    zip_paths,
 };
 use crate::http_util::{query_param, share_error_page, share_password_page};
 use crate::share::Share;
+use bytehive_core::safefs::{EntryKind, RelPath, SafeRoot};
 use bytehive_core::{HttpRequest, HttpResponse};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
 use uuid::Uuid;
+
+/// Read up to 8 KiB through SafeRoot and sniff for text.
+fn sniff_safe(safe: &SafeRoot, rp: &RelPath) -> bool {
+    use std::io::Read;
+    let Ok(file) = safe.open_read(rp) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    let _ = file.take(8 * 1024).read_to_end(&mut buf);
+    sniff_is_text_bytes(&buf)
+}
+
+fn valid_upload_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\0')
+}
+
+fn join_child(base: Option<&RelPath>, name: &str) -> Option<RelPath> {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(b) = base {
+        for c in b.as_path().components() {
+            if let std::path::Component::Normal(p) = c {
+                parts.push(p.to_os_string());
+            }
+        }
+    }
+    if !valid_upload_name(name) {
+        return None;
+    }
+    parts.push(std::ffi::OsString::from(name));
+    RelPath::from_os(parts).ok()
+}
+
+fn copy_entry_rel(safe: &SafeRoot, from: &RelPath, to: &RelPath) -> Result<(), String> {
+    let meta = safe
+        .metadata(from)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "not found".to_string())?;
+    if meta.is_dir() {
+        copy_rel(safe, from, to)
+    } else {
+        if let Some(parent) = to.parent() {
+            safe.create_dir_all(&parent).map_err(|e| e.to_string())?;
+        }
+        let bytes = safe.read(from).map_err(|e| e.to_string())?;
+        safe.write_atomic(to, &bytes).map_err(|e| e.to_string())
+    }
+}
 
 impl FileBrowserApp {
     pub fn handle_status(&self) -> HttpResponse {
@@ -44,13 +96,20 @@ impl FileBrowserApp {
         };
 
         let rel = query_param(&req.query, "path").unwrap_or_default();
-        let abs = match resolve(&root, &rel) {
+        let safe = match open_safe_root(&root) {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let dir_rp = match resolve_rel(&safe, &rel) {
             Ok(p) => p,
             Err(e) => return HttpResponse::bad_request(e),
         };
-
-        if !abs.is_dir() {
-            return HttpResponse::bad_request(format!("not a directory: {rel}"));
+        if let Some(rp) = &dir_rp {
+            match safe.metadata(rp) {
+                Ok(Some(m)) if m.is_dir() => {}
+                Ok(_) => return HttpResponse::bad_request(format!("not a directory: {rel}")),
+                Err(e) => return HttpResponse::internal_error(e.to_string()),
+            }
         }
 
         let mut entries: Vec<Value> = Vec::with_capacity(32);
@@ -67,22 +126,27 @@ impl FileBrowserApp {
         // `size`; new clients prefer `total_size` + `file_count`).
         let mut pending_fill: Vec<PathBuf> = Vec::new();
         let mut stale_refresh: Vec<PathBuf> = Vec::new();
-        match std::fs::read_dir(&abs) {
+        let listing = match &dir_rp {
+            Some(rp) => safe.read_dir(rp),
+            None => safe.read_dir_root(),
+        };
+        match listing {
             Err(e) => return HttpResponse::internal_error(e.to_string()),
             Ok(rd) => {
-                for entry in rd.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    // Hide the internal .bh_filesync folder from directory listings
-                    if name == ".bh_filesync" {
+                for entry in rd {
+                    let name = entry.name.to_string_lossy().to_string();
+                    // Hide internal sync dir and symlinks from listings.
+                    if name == ".bh_filesync" || entry.kind == EntryKind::Symlink {
                         continue;
                     }
-                    let meta = entry.metadata().ok();
-                    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                    let Some(child_rp) = join_child(dir_rp.as_ref(), &name) else {
+                        continue;
+                    };
+                    let meta = safe.metadata(&child_rp).ok().flatten();
+                    let is_dir = entry.kind == EntryKind::Dir;
                     let mtime = meta
                         .as_ref()
-                        .and_then(|m| m.modified().ok())
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
+                        .map(|m| m.mtime_s.max(0) as u64)
                         .unwrap_or(0);
                     let path = if rel.is_empty() {
                         name.clone()
@@ -90,13 +154,9 @@ impl FileBrowserApp {
                         format!("{rel}/{name}")
                     };
                     let (size, total_size, file_count, size_pending) = if is_dir {
-                        let abs_child = abs.join(&name);
+                        let abs_child = safe.abs_path(&child_rp);
                         match cached_dir_size_fast(&abs_child, &self.dir_size_cache) {
                             Some((bytes, count)) => {
-                                // Fingerprint hit: serve immediately even if
-                                // stale; queue an async refresh so external
-                                // changes that preserve the fingerprint are
-                                // eventually picked up.
                                 if dir_size_cache_is_stale(&abs_child, &self.dir_size_cache) {
                                     stale_refresh.push(abs_child);
                                 }
@@ -108,7 +168,7 @@ impl FileBrowserApp {
                             }
                         }
                     } else {
-                        let s = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                        let s = meta.as_ref().map(|m| m.size).unwrap_or(0);
                         (s, s, 1, false)
                     };
                     entries.push(json!({
@@ -187,14 +247,31 @@ impl FileBrowserApp {
             None => return HttpResponse::bad_request("path required"),
         };
 
-        let abs = match resolve(&root, &rel) {
-            Ok(p) => p,
+        let safe = match open_safe_root(&root) {
+            Ok(s) => s,
             Err(e) => return HttpResponse::bad_request(e),
         };
+        let rp = match resolve_rel(&safe, &rel) {
+            Ok(Some(rp)) => rp,
+            Ok(None) => {
+                let abs = safe.path().to_path_buf();
+                let resp = zip_directory(&abs, &rel);
+                return resp;
+            }
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let meta = match safe.metadata(&rp) {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                return HttpResponse::internal_error(format!("not found: {rel}"));
+            }
+            Err(e) => return HttpResponse::internal_error(e.to_string()),
+        };
 
-        if abs.is_dir() {
+        if meta.is_dir() {
             log::info!("handle_download zip dir start path={rel}");
             let start = std::time::Instant::now();
+            let abs = safe.abs_path(&rp);
             let resp = zip_directory(&abs, &rel);
             log::info!(
                 "handle_download zip dir done path={rel} status={} bytes_out={} elapsed_ms={}",
@@ -214,7 +291,7 @@ impl FileBrowserApp {
 
         log::info!("handle_download file start path={rel}");
         let start = std::time::Instant::now();
-        match std::fs::read(&abs) {
+        match safe.read(&rp) {
             Err(e) => {
                 log::error!(
                     "handle_download file failed path={rel} error={e} elapsed_ms={}",
@@ -229,10 +306,7 @@ impl FileBrowserApp {
                     start.elapsed().as_millis()
                 );
                 let ct = mime_for_file(&rel);
-                let name = abs
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "file".to_string());
+                let name = rp.file_name().to_string_lossy().to_string();
                 HttpResponse {
                     status: 200,
                     content_type: ct.to_string(),
@@ -270,23 +344,42 @@ impl FileBrowserApp {
             None => return HttpResponse::bad_request("name required"),
         };
 
-        if name.contains('/') || name.contains('\\') || name == ".." {
+        if !valid_upload_name(&name) {
             return HttpResponse::bad_request("invalid filename");
         }
 
-        let target_dir = match resolve(&inner.root, &dir) {
+        let safe = match open_safe_root(&inner.root) {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let target_dir = match resolve_rel(&safe, &dir) {
             Ok(p) => p,
             Err(e) => return HttpResponse::bad_request(e),
         };
 
-        if !target_dir.is_dir() {
-            if let Err(e) = std::fs::create_dir_all(&target_dir) {
-                return HttpResponse::internal_error(e.to_string());
+        if let Some(rp) = &target_dir {
+            match safe.metadata(rp) {
+                Ok(Some(m)) if m.is_dir() => {}
+                Ok(None) => {
+                    if let Err(e) = safe.create_dir_all(rp) {
+                        return HttpResponse::internal_error(e.to_string());
+                    }
+                }
+                Ok(Some(_)) => {
+                    return HttpResponse::internal_error("target is not a directory")
+                }
+                Err(e) => return HttpResponse::internal_error(e.to_string()),
             }
         }
 
-        let dest = target_dir.join(&name);
-        match std::fs::write(&dest, &req.body) {
+        let Some(dest_rp) = join_child(target_dir.as_ref(), &name) else {
+            return HttpResponse::bad_request("invalid filename");
+        };
+        if matches!(safe.kind(&dest_rp), Ok(Some(EntryKind::Symlink))) {
+            return HttpResponse::bad_request("not found");
+        }
+        let dest = safe.abs_path(&dest_rp);
+        match safe.write_atomic(&dest_rp, &req.body) {
             Ok(()) => {
                 // New/overwritten file changes this dir and all ancestors.
                 invalidate_dir_cache(&self.dir_size_cache, &dest);
@@ -316,19 +409,29 @@ impl FileBrowserApp {
             None => return HttpResponse::bad_request("path required"),
         };
 
-        let abs = match resolve(&root, &rel) {
-            Ok(p) => p,
+        let safe = match open_safe_root(&root) {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let rp = match resolve_rel(&safe, &rel) {
+            Ok(Some(rp)) => rp,
+            Ok(None) => {
+                return HttpResponse::ok_json(json!({"ok": true, "path": rel}));
+            }
             Err(e) => return HttpResponse::bad_request(e),
         };
 
-        match std::fs::create_dir_all(&abs) {
+        match safe.create_dir_all(&rp) {
             Ok(()) => {
                 // New dir changes parent + ancestors; purge both the new
                 // path (stale/empty entry, if any) and its parent chain.
+                let abs = safe.abs_path(&rp);
                 invalidate_dir_cache(&self.dir_size_cache, &abs);
-                if let Some(parent) = abs.parent() {
-                    invalidate_dir_cache(&self.dir_size_cache, parent);
-                }
+                let parent = match rp.parent() {
+                    Some(p) => safe.abs_path(&p),
+                    None => safe.path().to_path_buf(),
+                };
+                invalidate_dir_cache(&self.dir_size_cache, &parent);
                 HttpResponse::ok_json(json!({"ok": true, "path": rel}))
             }
             Err(e) => HttpResponse::internal_error(e.to_string()),
@@ -351,14 +454,20 @@ impl FileBrowserApp {
             None => return HttpResponse::bad_request("path required"),
         };
 
-        let abs = match resolve(&inner.root, &rel) {
-            Ok(p) => p,
+        let safe = match open_safe_root(&inner.root) {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let rp = match resolve_rel(&safe, &rel) {
+            Ok(Some(rp)) => rp,
+            Ok(None) => return HttpResponse::bad_request("cannot delete root"),
             Err(e) => return HttpResponse::bad_request(e),
         };
 
-        let rel = abs.strip_prefix(&inner.root).unwrap_or(&abs).to_path_buf();
-        inner.trash_manager.move_to_trash(&abs, &rel, "filebrowser");
+        let rel_path = rp.as_path().to_path_buf();
+        inner.trash_manager.move_to_trash_rel(&rel_path, "filebrowser");
         // Removal changes parent + ancestors (purge covers both directions).
+        let abs = safe.abs_path(&rp);
         invalidate_dir_cache(&self.dir_size_cache, &abs);
         HttpResponse::ok_json(json!({"ok": true}))
     }
@@ -457,17 +566,30 @@ impl FileBrowserApp {
         };
         let mut deleted = 0usize;
         let mut failed: Vec<Value> = Vec::new();
+        let safe = match open_safe_root(&inner.root) {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::bad_request(e),
+        };
         for rel in &paths {
-            match resolve(&inner.root, rel) {
+            match resolve_rel(&safe, rel) {
                 Err(e) => failed.push(json!({"path": rel, "error": e})),
-                Ok(abs) => {
-                    if !abs.exists() {
+                Ok(None) => failed.push(json!({"path": rel, "error": "cannot delete root"})),
+                Ok(Some(rp)) => {
+                    let kind = match safe.kind(&rp) {
+                        Ok(k) => k,
+                        Err(e) => {
+                            failed.push(json!({"path": rel, "error": e.to_string()}));
+                            continue;
+                        }
+                    };
+                    if kind.is_none() {
                         failed.push(json!({"path": rel, "error": "not found"}));
                         continue;
                     }
-                    let rel_path = abs.strip_prefix(&inner.root).unwrap_or(&abs).to_path_buf();
-                    inner.trash_manager.move_to_trash(&abs, &rel_path, who);
-                    if abs.exists() {
+                    let abs = safe.abs_path(&rp);
+                    let rel_path = rp.as_path().to_path_buf();
+                    inner.trash_manager.move_to_trash_rel(&rel_path, who);
+                    if matches!(safe.kind(&rp), Ok(Some(_))) {
                         failed.push(json!({"path": rel, "error": "could not move to trash"}));
                     } else {
                         deleted += 1;
@@ -505,16 +627,24 @@ impl FileBrowserApp {
             None => return HttpResponse::bad_request("to required"),
         };
 
-        let abs_from = match resolve(&root, &from) {
-            Ok(p) => p,
+        let safe = match open_safe_root(&root) {
+            Ok(s) => s,
             Err(e) => return HttpResponse::bad_request(e),
         };
-        let abs_to = match resolve(&root, &to) {
-            Ok(p) => p,
+        let rp_from = match resolve_rel(&safe, &from) {
+            Ok(Some(p)) => p,
+            Ok(None) => return HttpResponse::bad_request("cannot rename root"),
             Err(e) => return HttpResponse::bad_request(e),
         };
+        let rp_to = match resolve_rel(&safe, &to) {
+            Ok(Some(p)) => p,
+            Ok(None) => return HttpResponse::bad_request("cannot rename to root"),
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let abs_from = safe.abs_path(&rp_from);
+        let abs_to = safe.abs_path(&rp_to);
 
-        match std::fs::rename(&abs_from, &abs_to) {
+        match safe.rename(&rp_from, &rp_to) {
             Ok(()) => {
                 // Both source and destination parent chains changed.
                 invalidate_dir_cache(&self.dir_size_cache, &abs_from);
@@ -541,14 +671,20 @@ impl FileBrowserApp {
             None => return HttpResponse::bad_request("path required"),
         };
 
-        let abs = match resolve(&root, &rel) {
-            Ok(p) => p,
+        let safe = match open_safe_root(&root) {
+            Ok(s) => s,
             Err(e) => return HttpResponse::bad_request(e),
         };
-
-        if !abs.exists() {
-            return HttpResponse::not_found(format!("{rel} not found"));
-        }
+        let rp = match resolve_rel(&safe, &rel) {
+            Ok(Some(rp)) => rp,
+            Ok(None) => return HttpResponse::not_found(format!("{rel} not found")),
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let meta = match safe.metadata(&rp) {
+            Ok(Some(m)) => m,
+            Ok(None) => return HttpResponse::not_found(format!("{rel} not found")),
+            Err(e) => return HttpResponse::internal_error(e.to_string()),
+        };
 
         let password = body["password"]
             .as_str()
@@ -557,15 +693,12 @@ impl FileBrowserApp {
         let expires_hours = body["expires_hours"].as_u64();
 
         let token = Uuid::new_v4().to_string().replace('-', "");
-        let name = abs
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| rel.clone());
+        let name = rp.file_name().to_string_lossy().to_string();
 
         let share = Share {
             token: token.clone(),
             path: rel,
-            is_dir: abs.is_dir(),
+            is_dir: meta.is_dir(),
             name,
             password_protected: password.is_some(),
             password_hash: password.as_deref().map(crate::crypto::hash_password),
@@ -619,27 +752,39 @@ impl FileBrowserApp {
 
         let mut shares_out: Vec<Value> = Vec::new();
         let mut failed: Vec<Value> = Vec::new();
+        let safe = match open_safe_root(&root) {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::bad_request(e),
+        };
         for rel in paths {
-            let abs = match resolve(&root, &rel) {
-                Ok(p) => p,
+            let rp = match resolve_rel(&safe, &rel) {
+                Ok(Some(rp)) => rp,
+                Ok(None) => {
+                    failed.push(json!({"path": rel, "error": "not found"}));
+                    continue;
+                }
                 Err(e) => {
                     failed.push(json!({"path": rel, "error": e}));
                     continue;
                 }
             };
-            if !abs.exists() {
-                failed.push(json!({"path": rel, "error": "not found"}));
-                continue;
-            }
+            let meta = match safe.metadata(&rp) {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    failed.push(json!({"path": rel, "error": "not found"}));
+                    continue;
+                }
+                Err(e) => {
+                    failed.push(json!({"path": rel, "error": e.to_string()}));
+                    continue;
+                }
+            };
             let token = Uuid::new_v4().to_string().replace('-', "");
-            let name = abs
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| rel.clone());
+            let name = rp.file_name().to_string_lossy().to_string();
             let share = Share {
                 token: token.clone(),
                 path: rel.clone(),
-                is_dir: abs.is_dir(),
+                is_dir: meta.is_dir(),
                 name,
                 password_protected: password.is_some(),
                 password_hash: password.as_deref().map(crate::crypto::hash_password),
@@ -714,26 +859,33 @@ impl FileBrowserApp {
             }
         }
 
-        let abs = match resolve(&root, &share.path) {
-            Ok(p) => p,
+        let safe = match open_safe_root(&root) {
+            Ok(s) => s,
             Err(e) => return share_error_page(&e),
         };
-
-        if !abs.exists() {
-            return share_error_page("The shared file no longer exists.");
-        }
+        let rp = match resolve_rel(&safe, &share.path) {
+            Ok(Some(rp)) => rp,
+            Ok(None) => return share_error_page("The shared file no longer exists."),
+            Err(e) => return share_error_page(&e),
+        };
+        let meta = match safe.metadata(&rp) {
+            Ok(Some(m)) => m,
+            Ok(None) => return share_error_page("The shared file no longer exists."),
+            Err(e) => return share_error_page(&e.to_string()),
+        };
 
         if let Some(s) = self.shares.write().get_mut(token) {
             s.download_count += 1;
         }
 
-        if abs.is_dir() {
+        if meta.is_dir() {
             log::info!(
                 "handle_share_access zip dir start token={} path={}",
                 token,
                 share.path
             );
             let start = std::time::Instant::now();
+            let abs = safe.abs_path(&rp);
             let resp = zip_directory(&abs, &share.path);
             log::info!(
                 "handle_share_access zip dir done token={} status={} bytes_out={} elapsed_ms={}",
@@ -752,14 +904,11 @@ impl FileBrowserApp {
             }
             resp
         } else {
-            match std::fs::read(&abs) {
+            match safe.read(&rp) {
                 Err(e) => HttpResponse::internal_error(e.to_string()),
                 Ok(bytes) => {
                     let ct = mime_for_file(&share.path);
-                    let name = abs
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| share.name.clone());
+                    let name = rp.file_name().to_string_lossy().to_string();
                     HttpResponse {
                         status: 200,
                         content_type: ct.to_string(),
@@ -789,23 +938,27 @@ impl FileBrowserApp {
             None => return HttpResponse::bad_request("path required"),
         };
 
-        let abs = match resolve(&root, &rel) {
-            Ok(p) => p,
+        let safe = match open_safe_root(&root) {
+            Ok(s) => s,
             Err(e) => return HttpResponse::bad_request(e),
         };
-
-        if abs.is_dir() {
-            return HttpResponse::bad_request("cannot preview a directory");
+        let rp = match resolve_rel(&safe, &rel) {
+            Ok(Some(rp)) => rp,
+            Ok(None) => return HttpResponse::bad_request("cannot preview the root"),
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        match safe.metadata(&rp) {
+            Ok(Some(m)) if m.is_dir() => {
+                return HttpResponse::bad_request("cannot preview a directory")
+            }
+            _ => {}
         }
 
-        match std::fs::read(&abs) {
+        match safe.read(&rp) {
             Err(e) => HttpResponse::internal_error(e.to_string()),
             Ok(bytes) => {
                 let ct = mime_for_file(&rel);
-                let name = abs
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "file".to_string());
+                let name = rp.file_name().to_string_lossy().to_string();
                 HttpResponse {
                     status: 200,
                     content_type: ct.to_string(),
@@ -839,35 +992,40 @@ impl FileBrowserApp {
             .map(|v| v == "1" || v == "true")
             .unwrap_or(false);
 
-        let abs = match resolve(&root, &rel) {
-            Ok(p) => p,
+        let safe = match open_safe_root(&root) {
+            Ok(s) => s,
             Err(e) => return HttpResponse::bad_request(e),
         };
-
-        if abs.is_dir() {
-            return HttpResponse::bad_request("cannot read a directory");
-        }
-
-        let meta = match std::fs::metadata(&abs) {
-            Ok(m) => m,
+        let rp = match resolve_rel(&safe, &rel) {
+            Ok(Some(rp)) => rp,
+            Ok(None) => return HttpResponse::bad_request("cannot read the root"),
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let meta = match safe.metadata(&rp) {
+            Ok(Some(m)) => m,
+            Ok(None) => return HttpResponse::internal_error(format!("not found: {rel}")),
             Err(e) => return HttpResponse::internal_error(e.to_string()),
         };
 
+        if meta.is_dir() {
+            return HttpResponse::bad_request("cannot read a directory");
+        }
+
         const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
-        if meta.len() > MAX_READ_BYTES {
+        if meta.size > MAX_READ_BYTES {
             return HttpResponse::bad_request(format!(
                 "file too large to edit ({} MB > 2 MB limit)",
-                meta.len() / (1024 * 1024)
+                meta.size / (1024 * 1024)
             ));
         }
 
-        if !force && !is_text_file(&rel) && !sniff_is_text(&abs) {
+        if !force && !is_text_file(&rel) && !sniff_safe(&safe, &rp) {
             return HttpResponse::bad_request(
                 "file does not appear to be text. Use force=1 to open anyway.",
             );
         }
 
-        match std::fs::read(&abs) {
+        match safe.read(&rp) {
             Err(e) => HttpResponse::internal_error(e.to_string()),
             Ok(bytes) => {
                 let content = String::from_utf8(bytes)
@@ -875,7 +1033,7 @@ impl FileBrowserApp {
                 let lang = monaco_language(&rel);
                 HttpResponse::ok_json(json!({
                     "content":  content,
-                    "size":     meta.len(),
+                    "size":     meta.size,
                     "language": lang,
                     "path":     rel,
                     "forced":   force,
@@ -914,21 +1072,30 @@ impl FileBrowserApp {
 
         let force = body["force"].as_bool().unwrap_or(false);
 
-        let abs = match resolve(&inner.root, &rel) {
-            Ok(p) => p,
+        let safe = match open_safe_root(&inner.root) {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let rp = match resolve_rel(&safe, &rel) {
+            Ok(Some(rp)) => rp,
+            Ok(None) => return HttpResponse::bad_request("cannot write the root"),
             Err(e) => return HttpResponse::bad_request(e),
         };
 
         if !force && !is_text_file(&rel) {
-            let ok_by_content = abs.exists() && sniff_is_text(&abs);
+            let ok_by_content = matches!(safe.kind(&rp), Ok(Some(EntryKind::File)))
+                && sniff_safe(&safe, &rp);
             if !ok_by_content {
                 return HttpResponse::bad_request(
                     "file type not writable via editor. Pass \"force\": true to override.",
                 );
             }
         }
-
-        match std::fs::write(&abs, content.as_bytes()) {
+        if matches!(safe.kind(&rp), Ok(Some(EntryKind::Symlink))) {
+            return HttpResponse::bad_request("not found");
+        }
+        let abs = safe.abs_path(&rp);
+        match safe.write_atomic(&rp, content.as_bytes()) {
             Ok(()) => {
                 invalidate_dir_cache(&self.dir_size_cache, &abs);
                 HttpResponse::ok_json(json!({
@@ -961,31 +1128,37 @@ impl FileBrowserApp {
             None => return HttpResponse::bad_request("to required"),
         };
 
-        let abs_from = match resolve(&root, &from) {
-            Ok(p) => p,
+        let safe = match open_safe_root(&root) {
+            Ok(s) => s,
             Err(e) => return HttpResponse::bad_request(e),
         };
-        let abs_to = match resolve(&root, &to) {
-            Ok(p) => p,
+        let rp_from = match resolve_rel(&safe, &from) {
+            Ok(Some(p)) => p,
+            Ok(None) => return HttpResponse::bad_request("cannot copy root"),
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let rp_to = match resolve_rel(&safe, &to) {
+            Ok(Some(p)) => p,
+            Ok(None) => return HttpResponse::bad_request("cannot copy to root"),
             Err(e) => return HttpResponse::bad_request(e),
         };
 
-        if !abs_from.exists() {
+        let from_meta = match safe.metadata(&rp_from) {
+            Ok(Some(m)) => m,
+            Ok(None) => return HttpResponse::not_found(format!("{from} not found")),
+            Err(e) => return HttpResponse::internal_error(e.to_string()),
+        };
+        if from_meta.is_dir() {
+            // ok
+        } else if !from_meta.is_file() {
             return HttpResponse::not_found(format!("{from} not found"));
         }
-        if abs_to.exists() {
+        if matches!(safe.kind(&rp_to), Ok(Some(_))) {
             return HttpResponse::bad_request(format!("destination {to} already exists"));
         }
 
-        let result = if abs_from.is_dir() {
-            copy_dir_all(&abs_from, &abs_to)
-        } else {
-            std::fs::copy(&abs_from, &abs_to)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        };
-
-        match result {
+        let abs_to = safe.abs_path(&rp_to);
+        match copy_entry_rel(&safe, &rp_from, &rp_to) {
             Ok(()) => {
                 invalidate_dir_cache(&self.dir_size_cache, &abs_to);
                 HttpResponse::ok_json(json!({"ok": true, "from": from, "to": to}))
@@ -1043,17 +1216,25 @@ impl FileBrowserApp {
             let dest_dir = body.get("dest_dir").and_then(|v| v.as_str()).unwrap_or("");
             // Validate the destination folder early so traversal is rejected
             // before anything is copied.
-            let abs_dest_dir = match resolve(&root, dest_dir) {
-                Ok(p) => p,
+            let safe = match open_safe_root(&root) {
+                Ok(s) => s,
                 Err(e) => return HttpResponse::bad_request(e),
             };
-            if abs_dest_dir.exists() && !abs_dest_dir.is_dir() {
-                return HttpResponse::bad_request("destination is not a folder");
-            }
-            if !abs_dest_dir.exists() {
-                if let Err(e) = std::fs::create_dir_all(&abs_dest_dir) {
-                    return HttpResponse::internal_error(e.to_string());
-                }
+            match resolve_rel(&safe, dest_dir) {
+                Ok(Some(rp)) => match safe.metadata(&rp) {
+                    Ok(Some(m)) if m.is_dir() => {}
+                    Ok(Some(_)) => {
+                        return HttpResponse::bad_request("destination is not a folder")
+                    }
+                    Ok(None) => {
+                        if let Err(e) = safe.create_dir_all(&rp) {
+                            return HttpResponse::internal_error(e.to_string());
+                        }
+                    }
+                    Err(e) => return HttpResponse::internal_error(e.to_string()),
+                },
+                Ok(None) => {}
+                Err(e) => return HttpResponse::bad_request(e),
             }
             jobs.reserve(paths.len());
             for p in paths {
@@ -1076,45 +1257,56 @@ impl FileBrowserApp {
 
         let mut copied: Vec<Value> = Vec::new();
         let mut failed: Vec<Value> = Vec::new();
+        let safe = match open_safe_root(&root) {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::bad_request(e),
+        };
         for (from, to) in jobs {
-            let abs_from = match resolve(&root, &from) {
-                Ok(p) => p,
+            let rp_from = match resolve_rel(&safe, &from) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    failed.push(json!({"path": from, "error": "cannot copy root"}));
+                    continue;
+                }
                 Err(e) => {
                     failed.push(json!({"path": from, "error": e}));
                     continue;
                 }
             };
-            let abs_to = match resolve(&root, &to) {
-                Ok(p) => p,
+            let rp_to = match resolve_rel(&safe, &to) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    failed.push(json!({"path": from, "error": "cannot copy to root"}));
+                    continue;
+                }
                 Err(e) => {
                     failed.push(json!({"path": from, "error": e}));
                     continue;
                 }
             };
-            if !abs_from.exists() {
-                failed.push(json!({"path": from, "error": "not found"}));
-                continue;
+            match safe.metadata(&rp_from) {
+                Ok(Some(m)) if m.kind == EntryKind::Dir || m.kind == EntryKind::File => {}
+                Ok(_) => {
+                    failed.push(json!({"path": from, "error": "not found"}));
+                    continue;
+                }
+                Err(e) => {
+                    failed.push(json!({"path": from, "error": e.to_string()}));
+                    continue;
+                }
             }
-            if abs_to.exists() {
+            if matches!(safe.kind(&rp_to), Ok(Some(_))) {
                 failed.push(json!({"path": from, "to": to, "error": "destination already exists"}));
                 continue;
             }
-            if let Some(parent) = abs_to.parent() {
-                if !parent.exists() {
-                    if let Err(e) = std::fs::create_dir_all(parent) {
-                        failed.push(json!({"path": from, "error": e.to_string()}));
-                        continue;
-                    }
+            if let Some(parent) = rp_to.parent() {
+                if let Err(e) = safe.create_dir_all(&parent) {
+                    failed.push(json!({"path": from, "error": e.to_string()}));
+                    continue;
                 }
             }
-            let result = if abs_from.is_dir() {
-                copy_dir_all(&abs_from, &abs_to)
-            } else {
-                std::fs::copy(&abs_from, &abs_to)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            };
-            match result {
+            let abs_to = safe.abs_path(&rp_to);
+            match copy_entry_rel(&safe, &rp_from, &rp_to) {
                 Ok(()) => {
                     invalidate_dir_cache(&self.dir_size_cache, &abs_to);
                     copied.push(json!({"from": from, "to": to}))
@@ -1146,14 +1338,25 @@ impl FileBrowserApp {
             .unwrap_or(200)
             .min(500);
 
-        let base = match resolve(&root, &rel) {
+        let safe = match open_safe_root(&root) {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let base_rp = match resolve_rel(&safe, &rel) {
             Ok(p) => p,
             Err(e) => return HttpResponse::bad_request(e),
         };
-
-        if !base.is_dir() {
-            return HttpResponse::bad_request("path must be a directory");
+        if let Some(rp) = &base_rp {
+            match safe.metadata(rp) {
+                Ok(Some(m)) if m.is_dir() => {}
+                Ok(_) => return HttpResponse::bad_request("path must be a directory"),
+                Err(e) => return HttpResponse::internal_error(e.to_string()),
+            }
         }
+        let base = match &base_rp {
+            Some(rp) => safe.abs_path(rp),
+            None => safe.path().to_path_buf(),
+        };
 
         let mut results: Vec<Value> = Vec::with_capacity(max_results);
         search_dir(&base, &base, &query, max_results, &mut results);
@@ -1181,16 +1384,23 @@ impl FileBrowserApp {
             None => return HttpResponse::bad_request("path required"),
         };
 
-        let abs = match resolve(&root, &rel) {
-            Ok(p) => p,
+        let safe = match open_safe_root(&root) {
+            Ok(s) => s,
             Err(e) => return HttpResponse::bad_request(e),
         };
+        let rp = match resolve_rel(&safe, &rel) {
+            Ok(Some(rp)) => rp,
+            Ok(None) => return HttpResponse::not_found(format!("{rel} not found")),
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let meta = match safe.metadata(&rp) {
+            Ok(Some(m)) => m,
+            Ok(None) => return HttpResponse::not_found(format!("{rel} not found")),
+            Err(e) => return HttpResponse::internal_error(e.to_string()),
+        };
+        let abs = safe.abs_path(&rp);
 
-        if !abs.exists() {
-            return HttpResponse::not_found(format!("{rel} not found"));
-        }
-
-        let is_dir = abs.is_dir();
+        let is_dir = meta.is_dir();
         // Non-blocking: for dirs `size`/`total_size` come from the fast
         // cache-hit path only (fingerprint match, any age — never
         // `size_pending` on a matching entry). On miss report zeros +
@@ -1234,11 +1444,11 @@ impl FileBrowserApp {
                 }
             }
         } else {
-            let s = abs.metadata().map(|m| m.len()).unwrap_or(0);
+            let s = meta.size;
             (s, s, 1, false)
         };
         let by_extension = is_text_file(&rel);
-        let by_content = if is_dir { false } else { sniff_is_text(&abs) };
+        let by_content = if is_dir { false } else { sniff_safe(&safe, &rp) };
         let is_text = by_extension || by_content;
         let language = monaco_language(&rel);
 
@@ -1306,7 +1516,7 @@ impl FileBrowserApp {
                     bytehive_core::clear_ledger_covering(&inner.root, &[prefix]);
                 }
                 // Restored file/dir changes its parent + ancestors.
-                invalidate_dir_cache(&self.dir_size_cache, &inner.root.join(&restored));
+                invalidate_dir_cache(&self.dir_size_cache, &cache_key(&inner.root, &restored));
                 HttpResponse::ok_json(json!({ "ok": true, "path": restored }))
             }
             Err(bytehive_core::TrashRestoreError::DestinationExists(p)) => {
