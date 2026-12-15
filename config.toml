@@ -138,7 +138,7 @@ log_level = "info"
 
 [[users]]
 username = "admin"
-password_hash = "$argon2id$v=19$m=19456,t=2,p=1$Ly2cYeb0zPpAd3N0NzqI6A$nDRmVOpRVIUwqKEDJ6s2pH8V7wQNwo6nCwt/HGHcSYM"
+password_hash = "REPLACE_WITH_ARGON2_PASSWORD_HASH"
 display_name = "Administrator"
 
 [[groups]]
@@ -153,7 +153,7 @@ members = ["admin"]
 
 [[api_keys]]
 name = "fssync"
-key = "e4796477-bb6b-4250-a8a2-2d757dacbceb"
+key = "REPLACE_WITH_API_KEY"
 as_user = "admin"
 created_at = 1773176839540
 
