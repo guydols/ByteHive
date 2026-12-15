@@ -7,6 +7,7 @@ pub mod html;
 pub mod http;
 pub mod logging;
 pub mod registry;
+pub mod safefs;
 pub mod trash;
 pub mod users;
 
