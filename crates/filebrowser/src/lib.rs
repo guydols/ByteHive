@@ -9,4 +9,4 @@ pub mod share;
 
 pub use app::{FileBrowserApp, Inner};
 pub use crypto::{hash_password, now_ms};
-pub use share::Share;
+pub use share::PublicLink;

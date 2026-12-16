@@ -4,6 +4,8 @@ use crate::html::{
     ADMIN_DASHBOARD_HTML, BYTEHIVE_ICON_32_PNG, BYTEHIVE_ICON_64_PNG, PORTAL_HTML, SETUP_HTML,
 };
 use crate::registry::AppRegistry;
+use crate::settings::{SettingsError, SettingsStore, UserSettingsPatch};
+use crate::shares::ShareStore;
 use crate::users::{AuthContext, AuthMethod, Group, UserEntry, UserStore};
 
 use axum::{
@@ -16,7 +18,7 @@ use axum::{
         IntoResponse, Response,
     },
     routing::{delete, get, post, put},
-    Json, Router,
+    Extension, Json, Router,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -145,6 +147,8 @@ pub struct ApiState {
     pub bus: Arc<MessageBus>,
     pub auth: Arc<Auth>,
     pub users: Arc<UserStore>,
+    pub shares: Arc<ShareStore>,
+    pub settings: SettingsStore,
     pub web_root: String,
 }
 
@@ -154,6 +158,8 @@ pub struct ApiServer {
     bus: Arc<MessageBus>,
     auth: Arc<Auth>,
     users: Arc<UserStore>,
+    shares: Arc<ShareStore>,
+    settings: SettingsStore,
     web_root: String,
 }
 
@@ -164,14 +170,20 @@ impl ApiServer {
         bus: Arc<MessageBus>,
         auth: Arc<Auth>,
         users: Arc<UserStore>,
+        shares: Arc<ShareStore>,
         web_root: impl Into<String>,
     ) -> Self {
+        // The registry carries the framework config path; per-user settings
+        // live in `<config_dir>/users/<username>.toml`.
+        let settings = SettingsStore::from_config_path(registry.config_path());
         Self {
             addr: addr.into(),
             registry,
             bus,
             auth,
             users,
+            shares,
+            settings,
             web_root: web_root.into(),
         }
     }
@@ -183,6 +195,8 @@ impl ApiServer {
             bus,
             auth,
             users,
+            shares,
+            settings,
             web_root,
         } = self;
         let state = ApiState {
@@ -190,6 +204,8 @@ impl ApiServer {
             bus,
             auth,
             users,
+            shares,
+            settings,
             web_root,
         };
         std::thread::Builder::new()
@@ -262,6 +278,10 @@ fn build_router(state: ApiState) -> Router {
 
     let authenticated_auth = Router::new()
         .route("/me", get(me_handler))
+        .route(
+            "/me/settings",
+            get(me_settings_get_handler).patch(me_settings_patch_handler),
+        )
         .route("/logout", post(logout_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -579,6 +599,63 @@ async fn me_handler(State(s): State<ApiState>, headers: HeaderMap) -> Response {
     }
 }
 
+fn settings_error_response(err: SettingsError) -> Response {
+    match err {
+        SettingsError::Invalid(m) | SettingsError::InvalidUser(m) => {
+            (StatusCode::BAD_REQUEST, Json(json!({"error": m}))).into_response()
+        }
+        SettingsError::Io(m) => {
+            log::error!("settings: {m}");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": m}))).into_response()
+        }
+    }
+}
+
+async fn me_settings_get_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Response {
+    let store = s.settings.clone();
+    let username = ctx.username;
+    match tokio::task::spawn_blocking(move || store.get(&username)).await {
+        Ok(Ok(settings)) => Json(json!({"ok": true, "settings": settings})).into_response(),
+        Ok(Err(e)) => settings_error_response(e),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "settings task panicked"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn me_settings_patch_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+    body: axum::body::Bytes,
+) -> Response {
+    let patch: UserSettingsPatch = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("invalid settings JSON: {e}")})),
+            )
+                .into_response()
+        }
+    };
+    let store = s.settings.clone();
+    let username = ctx.username;
+    match tokio::task::spawn_blocking(move || store.patch(&username, &patch)).await {
+        Ok(Ok(settings)) => Json(json!({"ok": true, "settings": settings})).into_response(),
+        Ok(Err(e)) => settings_error_response(e),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "settings task panicked"})),
+        )
+            .into_response(),
+    }
+}
+
 async fn portal_handler(State(s): State<ApiState>) -> Response {
     if s.users.needs_setup() {
         return (
@@ -886,7 +963,19 @@ async fn update_user_handler(
 
 async fn delete_user_handler(State(s): State<ApiState>, Path(username): Path<String>) -> Response {
     match s.users.remove_user(&username) {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => {
+            // Cascade: remove user grants + reassign owned shares to admin.
+            if let Err(e) = s.shares.remove_user_cascade(&username) {
+                log::error!("delete_user cascade for '{username}': {e}");
+            }
+            // Filesync clears KnownClient.bound_user on this event.
+            s.bus.publish(
+                "core",
+                "core.user_deleted",
+                json!({ "username": username }),
+            );
+            Json(json!({"ok":true})).into_response()
+        }
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
     }
 }
@@ -921,7 +1010,12 @@ async fn create_group_handler(
 
 async fn delete_group_handler(State(s): State<ApiState>, Path(name): Path<String>) -> Response {
     match s.users.remove_group(&name) {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => {
+            if let Err(e) = s.shares.remove_group_cascade(&name) {
+                log::error!("delete_group cascade for '{name}': {e}");
+            }
+            Json(json!({"ok":true})).into_response()
+        }
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
     }
 }
@@ -962,6 +1056,13 @@ async fn create_apikey_handler(
     State(s): State<ApiState>,
     Json(b): Json<CreateApiKeyBody>,
 ) -> Response {
+    if b.as_user.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"as_user must be a non-empty user label"})),
+        )
+            .into_response();
+    }
     match s.users.create_api_key(b.name, b.as_user, b.expires_ms) {
         Ok(key) => Json(
             json!({"ok":true,"key":key,"note":"Store this value — it will not be shown again."}),
@@ -979,14 +1080,26 @@ async fn revoke_apikey_handler(State(s): State<ApiState>, Path(name): Path<Strin
 }
 
 async fn export_config_handler(State(s): State<ApiState>) -> impl IntoResponse {
+    let out = render_export_config(&s.users);
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        out,
+    )
+}
+
+fn render_export_config(users: &UserStore) -> String {
     let mut out = String::new();
-    for u in s.users.list_users() {
+    for u in users.list_users() {
         out.push_str(&format!(
             "[[users]]\nusername = {:?}\npassword_hash = {:?}\ndisplay_name = {:?}\n\n",
             u.username, u.password_hash, u.display_name
         ));
     }
-    for g in s.users.list_groups() {
+    for g in users.list_groups() {
         let members: Vec<String> = g.members.iter().map(|m| format!("{:?}", m)).collect();
         out.push_str(&format!(
             "[[groups]]\nname = {:?}\ndescription = {:?}\nmembers = [{}]\n\n",
@@ -995,7 +1108,7 @@ async fn export_config_handler(State(s): State<ApiState>) -> impl IntoResponse {
             members.join(", ")
         ));
     }
-    for k in s.users.list_api_keys() {
+    for k in users.list_api_keys() {
         out.push_str(&format!(
             "[[api_keys]]\nname = {:?}\nas_user = {:?}\ncreated_at = {}\n",
             k.name, k.as_user, k.created_at
@@ -1005,14 +1118,29 @@ async fn export_config_handler(State(s): State<ApiState>) -> impl IntoResponse {
         }
         out.push_str("# key value omitted for security — manage via admin panel\n\n");
     }
-    (
-        StatusCode::OK,
-        [(
-            axum::http::header::CONTENT_TYPE,
-            "text/plain; charset=utf-8",
-        )],
-        out,
-    )
+
+    // Non-auth sections: shares, grants and [spaces] base_dirs.
+    let raw = users.raw_config_snapshot();
+    let cfg: crate::config::FrameworkConfig = match toml::from_str(&raw) {
+        Ok(c) => c,
+        Err(e) => {
+            if !raw.trim().is_empty() {
+                log::warn!("config export: cannot parse config snapshot: {e}");
+            }
+            crate::config::FrameworkConfig::default()
+        }
+    };
+    let extra = crate::config_store::serialize_shares_grants(&cfg.shares, &cfg.grants, &cfg.spaces);
+    if !extra.trim().is_empty() {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&extra);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 async fn share_handler(
@@ -1196,5 +1324,98 @@ pub fn mime_for_path(path: &str) -> &'static str {
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     } else {
         "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use crate::config::FrameworkConfig;
+    use std::path::PathBuf;
+
+    fn state_with(users: Arc<UserStore>) -> ApiState {
+        let bus = MessageBus::new();
+        let cfg = Arc::new(FrameworkConfig::default());
+        let shares = ShareStore::from_config(&cfg, None);
+        let registry = AppRegistry::new(
+            bus.clone(),
+            cfg,
+            Arc::clone(&users),
+            PathBuf::from("config.toml"),
+            Arc::clone(&shares),
+        );
+        ApiState {
+            registry,
+            bus,
+            auth: Arc::new(Auth::new("")),
+            users,
+            shares,
+            settings: SettingsStore::new(std::env::temp_dir()),
+            web_root: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn export_includes_shares_grants_and_spaces() {
+        let raw = r#"
+[framework]
+http_addr = "127.0.0.1:9000"
+
+[spaces]
+base_dirs = ["/srv/data", "/mnt/cloud"]
+
+[[shares]]
+id = "s1"
+name = "Docs"
+path = "/srv/data/docs"
+owner = "admin"
+
+[[grants]]
+share_id = "s1"
+principal_type = "user"
+principal = "alice"
+role = "editor"
+prefix = "team/"
+"#;
+        let users = UserStore::new(vec![], vec![], vec![], "", None, raw.to_string());
+        let state = state_with(users);
+        let resp = export_config_handler(State(state)).await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+
+        assert!(body.contains("[spaces]"), "body: {body}");
+        assert!(body.contains("\"/srv/data\""), "body: {body}");
+        assert!(body.contains("[[shares]]"), "body: {body}");
+        assert!(body.contains("id = \"s1\""), "body: {body}");
+        assert!(body.contains("[[grants]]"), "body: {body}");
+        assert!(body.contains("principal = \"alice\""), "body: {body}");
+        assert!(body.contains("prefix = \"team/\""), "body: {body}");
+
+        // Exported non-auth sections remain valid TOML.
+        let parsed: toml::Value = toml::from_str(&body).expect("export is valid TOML");
+        assert_eq!(
+            parsed["spaces"]["base_dirs"][0].as_str(),
+            Some("/srv/data")
+        );
+        assert_eq!(parsed["shares"][0]["name"].as_str(), Some("Docs"));
+        assert_eq!(parsed["grants"][0]["role"].as_str(), Some("editor"));
+    }
+
+    #[tokio::test]
+    async fn export_without_shares_is_still_valid() {
+        let users = UserStore::empty();
+        let state = state_with(users);
+        let resp = export_config_handler(State(state)).await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(!body.contains("[[shares]]"));
+        assert!(!body.contains("[spaces]"));
+        let _: toml::Value = toml::from_str(&body).expect("export is valid TOML");
     }
 }

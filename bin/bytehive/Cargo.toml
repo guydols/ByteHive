@@ -11,6 +11,7 @@ path = "src/main.rs"
 bytehive-core    = { path = "../../crates/core" }
 bytehive-filesync = { path = "../../crates/filesync" }
 bytehive-filebrowser = { path = "../../crates/filebrowser" }
+bytehive-notes    = { path = "../../crates/notes" }
 serde             = { workspace = true }
 log               = { workspace = true }
 env_logger        = { workspace = true }

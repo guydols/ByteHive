@@ -84,11 +84,9 @@ fn hex_mixed_bytes() {
 #[test]
 fn filesync_config_exclusions_compiles_glob_rules() {
     let cfg = FileSyncConfig {
-        root: std::path::PathBuf::from("/tmp"),
         mode: "server".to_string(),
         bind_addr: Some("127.0.0.1:9100".to_string()),
-        server_addr: None,
-        auth_token: None,
+        shares: vec![],
         exclude_patterns: vec!["*.log".to_string(), "build/**".to_string()],
         exclude_regex: vec![],
         trash_expiry_days: None,
@@ -104,11 +102,9 @@ fn filesync_config_exclusions_compiles_glob_rules() {
 #[test]
 fn filesync_config_exclusions_compiles_regex_rules() {
     let cfg = FileSyncConfig {
-        root: std::path::PathBuf::from("/tmp"),
         mode: "client".to_string(),
         bind_addr: None,
-        server_addr: Some("127.0.0.1:9100".to_string()),
-        auth_token: None,
+        shares: vec![],
         exclude_patterns: vec![],
         exclude_regex: vec![r".*\.(tmp|bak)$".to_string()],
         trash_expiry_days: None,
@@ -124,11 +120,9 @@ fn filesync_config_exclusions_compiles_regex_rules() {
 #[test]
 fn filesync_config_empty_exclusions() {
     let cfg = FileSyncConfig {
-        root: std::path::PathBuf::from("/tmp"),
         mode: "server".to_string(),
         bind_addr: Some("0.0.0.0:9000".to_string()),
-        server_addr: None,
-        auth_token: None,
+        shares: vec![],
         exclude_patterns: vec![],
         exclude_regex: vec![],
         trash_expiry_days: None,
@@ -142,7 +136,6 @@ fn filesync_config_empty_exclusions() {
 #[test]
 fn full_scan_interval_secs_is_deserialized_from_toml() {
     let toml_str = r#"
-root = "/tmp"
 mode = "server"
 bind_addr = "0.0.0.0:7878"
 full_scan_interval_secs = 86400
@@ -167,7 +160,6 @@ fn full_config_chain_parses_full_scan_interval_secs() {
 http_addr = "0.0.0.0:9000"
 
 [apps.filesync]
-root = "/tmp"
 mode = "server"
 bind_addr = "0.0.0.0:7878"
 full_scan_interval_secs = 86400
@@ -201,7 +193,6 @@ fn sync_engine_respects_full_scan_interval_from_config() {
 http_addr = "0.0.0.0:9000"
 
 [apps.filesync]
-root = "/tmp"
 mode = "server"
 bind_addr = "0.0.0.0:7878"
 full_scan_interval_secs = 86400

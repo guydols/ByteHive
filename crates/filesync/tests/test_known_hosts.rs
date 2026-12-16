@@ -107,6 +107,37 @@ mod tests {
     }
 
     #[test]
+    fn save_splices_and_preserves_auth_sections_with_backup() {
+        let p = tmp_path("kc_splice.toml");
+        std::fs::write(
+            &p,
+            "# header\n[framework]\nhttp_addr = \"127.0.0.1:9000\"\n\n[[users]]\nusername = \"admin\"\npassword_hash = \"h\"\n",
+        )
+        .unwrap();
+        let mut kc = KnownClients::load_from_config(&p);
+        kc.upsert_pending("node-1", "fp-splice", "10.0.0.1:7878");
+        kc.set_status("fp-splice", ClientStatus::Allowed);
+
+        let text = std::fs::read_to_string(&p).unwrap();
+        let v: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(v["users"][0]["username"].as_str(), Some("admin"));
+        assert_eq!(
+            v["filesync_known_clients"][0]["status"].as_str(),
+            Some("allowed")
+        );
+        assert!(text.contains("# header"));
+        let bak = format!("{}.bak", p.display());
+        assert!(
+            std::fs::read_to_string(&bak)
+                .unwrap()
+                .contains("[[users]]"),
+            "previous good config backed up"
+        );
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&bak);
+    }
+
+    #[test]
     fn first_pin_is_tofu() {
         let p = tmp_path("ks1.toml");
         let mut ks = KnownServers::load_or_create(&p);

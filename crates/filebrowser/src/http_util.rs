@@ -36,8 +36,17 @@ pub fn percent_decode(s: &str) -> String {
 }
 
 pub fn share_error_page(msg: &str) -> HttpResponse {
+    share_error_page_status(200, msg)
+}
+
+pub fn share_error_page_status(status: u16, msg: &str) -> HttpResponse {
     let html = SHARE_ERROR.replace("{msg}", msg);
-    HttpResponse::ok_html(html)
+    HttpResponse {
+        status,
+        content_type: "text/html; charset=utf-8".into(),
+        headers: std::collections::HashMap::new(),
+        body: html.into_bytes(),
+    }
 }
 
 pub fn share_password_page(token: &str, wrong: bool) -> HttpResponse {

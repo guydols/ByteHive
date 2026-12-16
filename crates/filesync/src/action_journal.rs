@@ -14,10 +14,11 @@
 
 use crate::ledger::now_ms;
 use crate::protocol::BH_DIR;
+use bytehive_core::safefs::{RelPath, SafeRoot};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -91,8 +92,17 @@ struct State {
 
 /// Append-only, fsynced journal of pending user actions for one sync root.
 pub struct ActionJournal {
+    root: PathBuf,
     path: PathBuf,
     state: Mutex<State>,
+}
+
+fn journal_rel() -> RelPath {
+    RelPath::parse(&format!("{BH_DIR}/{JOURNAL_FILE_NAME}")).expect("static journal path")
+}
+
+fn bh_dir_rel() -> RelPath {
+    RelPath::parse(BH_DIR).expect("static bh dir")
 }
 
 fn under(index: &BTreeMap<PathBuf, BTreeSet<u64>>, prefix: &Path) -> Vec<u64> {
@@ -287,48 +297,70 @@ impl ActionJournal {
     /// Open (or create) the journal for `root`, replaying existing records.
     /// Never fails: unreadable or torn data is backed up and skipped.
     pub fn open(root: &Path) -> Self {
-        let path = root.join(BH_DIR).join(JOURNAL_FILE_NAME);
+        let mut path = root.to_path_buf();
+        for c in Path::new(BH_DIR).components() {
+            if let std::path::Component::Normal(p) = c {
+                path.push(p);
+            }
+        }
+        path.push(JOURNAL_FILE_NAME);
         let mut st = State {
             next_seq: 1,
             ..State::default()
         };
+        let safe = SafeRoot::open(root).ok();
+        let mut raw = String::new();
         let mut damaged = false;
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            damaged = !raw.is_empty() && !raw.ends_with('\n');
-            let mut lines: Vec<&str> = raw.split('\n').collect();
-            // The last element is either "" (clean EOF) or the torn tail.
-            lines.pop();
-            for line in lines {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<Line>(line) {
-                    Ok(l) => {
-                        if !st.apply_line(l) {
-                            damaged = true;
-                        }
+        if let Some(s) = &safe {
+            if let Ok(data) = s.read_to_string(&journal_rel()) {
+                damaged = !data.is_empty() && !data.ends_with('\n');
+                let mut lines: Vec<&str> = data.split('\n').collect();
+                // The last element is either "" (clean EOF) or the torn tail.
+                lines.pop();
+                for line in lines {
+                    if line.trim().is_empty() {
+                        continue;
                     }
-                    Err(_) => damaged = true,
+                    match serde_json::from_str::<Line>(line) {
+                        Ok(l) => {
+                            if !st.apply_line(l) {
+                                damaged = true;
+                            }
+                        }
+                        Err(_) => damaged = true,
+                    }
+                    st.lines_on_disk += 1;
                 }
-                st.lines_on_disk += 1;
+                raw = data;
             }
         }
         let journal = Self {
+            root: root.to_path_buf(),
             path,
             state: Mutex::new(st),
         };
         if damaged {
-            let backup = journal
-                .path
-                .with_file_name(format!("action-journal.corrupt-{}.jsonl", now_ms()));
-            let _ = std::fs::copy(&journal.path, &backup);
+            let backup_name = format!("action-journal.corrupt-{}.jsonl", now_ms());
+            let mut backup = root.to_path_buf();
+            for c in Path::new(BH_DIR).components() {
+                if let std::path::Component::Normal(p) = c {
+                    backup.push(p);
+                }
+            }
+            backup.push(&backup_name);
+            if let (Some(s), Ok(brel)) = (
+                &safe,
+                RelPath::parse(&format!("{BH_DIR}/{backup_name}")),
+            ) {
+                let _ = s.write_atomic(&brel, raw.as_bytes());
+            }
             log::warn!(
                 "action journal: damaged records at {:?}; backed up to {:?}",
                 journal.path,
                 backup
             );
             let mut st = journal.state.lock();
-            if let Err(e) = write_compacted(&journal.path, &mut st) {
+            if let Err(e) = write_compacted(&journal, &mut st) {
                 log::warn!("action journal: compaction after damage failed: {e}");
             }
         }
@@ -387,7 +419,7 @@ impl ActionJournal {
             path: from,
             action_ms,
         };
-        append_line(&self.path, &mut st, &entry.to_line())?;
+        append_line(self, &mut st, &entry.to_line())?;
         st.apply(entry);
         if had_upsert {
             let seq = st.next_seq;
@@ -397,11 +429,60 @@ impl ActionJournal {
                 path: to,
                 action_ms,
             };
-            append_line(&self.path, &mut st, &entry.to_line())?;
+            append_line(self, &mut st, &entry.to_line())?;
             st.apply(entry);
         }
-        maybe_compact(&self.path, &mut st);
+        maybe_compact(self, &mut st);
         Ok(())
+    }
+
+    /// Drop all pending entries at or under `prefix` (narrowing / tripwire
+    /// discard / permission-denied ack) and rewrite the journal. Returns the
+    /// number of entries removed. No tombstone is created.
+    pub fn forget_prefix(&self, prefix: &Path) -> io::Result<usize> {
+        let mut st = self.state.lock();
+        let victims: Vec<u64> = st
+            .entries
+            .values()
+            .filter(|e| {
+                e.path == prefix
+                    || e.path.starts_with(prefix)
+                    || matches!(&e.op, JournalOp::Rename { to } if to == prefix || to.starts_with(prefix))
+            })
+            .map(|e| e.seq)
+            .collect();
+        let removed = victims.len();
+        for seq in victims {
+            st.remove(seq);
+        }
+        if removed > 0 {
+            write_compacted(self, &mut st)?;
+        }
+        Ok(removed)
+    }
+
+    /// Drop exact pending entries for `paths` (plus anything under them).
+    pub fn forget_paths(&self, paths: &[PathBuf]) -> io::Result<usize> {
+        let mut total = 0usize;
+        for p in paths {
+            total += self.forget_prefix(p)?;
+        }
+        Ok(total)
+    }
+
+    /// Drop every pending entry (quarantine reset) and rewrite the journal.
+    pub fn clear_all(&self) -> io::Result<usize> {
+        let mut st = self.state.lock();
+        let removed = st.entries.len();
+        st.entries.clear();
+        st.by_path.clear();
+        st.by_to.clear();
+        st.acked = 0;
+        st.next_seq = 1;
+        if removed > 0 || st.lines_on_disk > 0 {
+            write_compacted(self, &mut st)?;
+        }
+        Ok(removed)
     }
 
     /// Mark entries up to and including `upto_seq` as delivered and applied
@@ -412,9 +493,9 @@ impl ActionJournal {
             st.ack_local(upto_seq);
             return Ok(());
         }
-        append_line(&self.path, &mut st, &Line::Ack { ack: upto_seq })?;
+        append_line(self, &mut st, &Line::Ack { ack: upto_seq })?;
         st.ack_local(upto_seq);
-        maybe_compact(&self.path, &mut st);
+        maybe_compact(self, &mut st);
         Ok(())
     }
 
@@ -426,34 +507,28 @@ impl ActionJournal {
             path,
             action_ms,
         };
-        append_line(&self.path, &mut st, &entry.to_line())?;
+        append_line(self, &mut st, &entry.to_line())?;
         st.apply(entry);
-        maybe_compact(&self.path, &mut st);
+        maybe_compact(self, &mut st);
         Ok(())
     }
 }
 
 /// Rewrite the file once superseded and acked records accumulate, so a long
 /// disconnected session does not grow it without bound.
-fn maybe_compact(path: &Path, st: &mut State) {
+fn maybe_compact(journal: &ActionJournal, st: &mut State) {
     if st.lines_on_disk >= COMPACT_MIN_LINES {
-        if let Err(e) = write_compacted(path, st) {
+        if let Err(e) = write_compacted(journal, st) {
             log::warn!("action journal: compaction failed: {e}");
         }
     }
 }
 
-fn append_line(path: &Path, st: &mut State, line: &Line) -> io::Result<()> {
+fn append_line(journal: &ActionJournal, st: &mut State, line: &Line) -> io::Result<()> {
     if st.file.is_none() {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        st.file = Some(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?,
-        );
+        let safe = SafeRoot::open(&journal.root)?;
+        safe.create_dir_all(&bh_dir_rel())?;
+        st.file = Some(safe.open_append_create(&journal_rel())?);
     }
     let mut raw = serde_json::to_string(line)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -467,8 +542,7 @@ fn append_line(path: &Path, st: &mut State, line: &Line) -> io::Result<()> {
 
 /// Rewrite the journal atomically: the acked marker, then pending entries
 /// in sequence order. Replaying the result yields the same pending set.
-fn write_compacted(path: &Path, st: &mut State) -> io::Result<()> {
-    let tmp = path.with_extension("jsonl.tmp");
+fn write_compacted(journal: &ActionJournal, st: &mut State) -> io::Result<()> {
     let mut out = String::new();
     if st.acked > 0 {
         out.push_str(
@@ -486,12 +560,9 @@ fn write_compacted(path: &Path, st: &mut State) -> io::Result<()> {
         out.push('\n');
         lines += 1;
     }
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(out.as_bytes())?;
-        f.sync_all()?;
-    }
-    std::fs::rename(&tmp, path)?;
+    let safe = SafeRoot::open(&journal.root)?;
+    safe.create_dir_all(&bh_dir_rel())?;
+    safe.write_atomic(&journal_rel(), out.as_bytes())?;
     st.file = None;
     st.lines_on_disk = lines;
     Ok(())

@@ -1,5 +1,7 @@
+use crate::safefs::{reject_bh_component, EntryKind, RelPath, SafeRoot};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -36,11 +38,49 @@ fn validate_rel(rel: &Path) -> Result<(), &'static str> {
     }
     for component in rel.components() {
         match component {
-            Component::ParentDir | Component::Prefix(_) | Component::RootDir => {
+            Component::ParentDir
+            | Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir => {
                 return Err("unsafe path in trash entry");
             }
-            Component::Normal(_) | Component::CurDir => {}
+            Component::Normal(part) => {
+                if part == ".bh_filesync" {
+                    return Err("reserved path component in trash entry");
+                }
+            }
         }
+    }
+    RelPath::new(rel).map_err(|_| "unsafe path in trash entry")?;
+    Ok(())
+}
+
+fn validate_trash_rel(rel: &Path) -> Result<RelPath, &'static str> {
+    let rp = RelPath::new(rel).map_err(|_| "unsafe trash path")?;
+    reject_bh_component(&rp).map_err(|_| "unsafe trash path")?;
+    Ok(rp)
+}
+
+fn trash_rel_for(id: &str, rel: &str) -> Result<RelPath, &'static str> {
+    RelPath::parse(&format!("{TRASH_DIR}/{id}/{rel}")).map_err(|_| "unsafe trash path")
+}
+
+fn entry_dir_rel(id: &str) -> Result<RelPath, &'static str> {
+    RelPath::parse(&format!("{TRASH_DIR}/{id}")).map_err(|_| "unsafe trash path")
+}
+
+fn index_rel() -> RelPath {
+    RelPath::parse(&format!("{TRASH_DIR}/{TRASH_INDEX_FILE}")).expect("static index path")
+}
+
+/// Trash ids must be a single safe path component (no separators/dots).
+fn validate_id(id: &str) -> Result<(), &'static str> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("unsafe trash id");
     }
     Ok(())
 }
@@ -70,36 +110,54 @@ impl TrashManager {
         })
     }
 
-    fn trash_dir(&self) -> PathBuf {
-        self.root.join(TRASH_DIR)
+    fn safe_root(&self) -> io::Result<SafeRoot> {
+        SafeRoot::open(&self.root)
     }
 
     fn load_index(&self) -> Vec<TrashEntry> {
-        let path = self.trash_dir().join(TRASH_INDEX_FILE);
-        let Ok(data) = std::fs::read_to_string(&path) else {
+        let Ok(safe) = self.safe_root() else {
             return Vec::new();
         };
-        serde_json::from_str::<Vec<TrashEntry>>(&data).unwrap_or_else(|e| {
+        let Ok(data) = safe.read_to_string(&index_rel()) else {
+            return Vec::new();
+        };
+        let mut entries = serde_json::from_str::<Vec<TrashEntry>>(&data).unwrap_or_else(|e| {
             log::warn!("trash: failed to parse index: {e}; treating as empty");
             Vec::new()
-        })
+        });
+        // Skip entries with forged/unsafe ids or trash paths; never touch
+        // anything outside the trash directory.
+        entries.retain(|e| {
+            let ok = validate_id(&e.id).is_ok()
+                && validate_trash_rel(&e.trash_rel_path).is_ok()
+                && validate_rel(&e.original_path).is_ok()
+                && e.trash_rel_path
+                    .components()
+                    .next()
+                    .map(|c| c.as_os_str() == e.id.as_str())
+                    .unwrap_or(false);
+            if !ok {
+                log::warn!("trash: skipping invalid index entry id={:?}", e.id);
+            }
+            ok
+        });
+        entries
     }
 
     fn save_index(&self, index: &[TrashEntry]) {
-        let trash_dir = self.trash_dir();
-        if let Err(e) = std::fs::create_dir_all(&trash_dir) {
+        let Ok(safe) = self.safe_root() else {
+            log::warn!("trash: cannot open root for index write");
+            return;
+        };
+        let trash_rel = RelPath::parse(TRASH_DIR).expect("static trash dir");
+        if let Err(e) = safe.create_dir_all(&trash_rel) {
             log::warn!("trash: cannot create trash dir: {e}");
             return;
         }
-        let path = trash_dir.join(TRASH_INDEX_FILE);
-        let tmp = trash_dir.join("index.json.tmp");
         match serde_json::to_string_pretty(index) {
             Ok(json) => {
-                if std::fs::write(&tmp, json.as_bytes()).is_ok() {
-                    if let Err(e) = std::fs::rename(&tmp, &path) {
-                        log::warn!("trash: atomic index write failed: {e}");
-                        let _ = std::fs::remove_file(&tmp);
-                    }
+                if let Err(e) = safe.write_atomic(&index_rel(), json.as_bytes()) {
+                    log::warn!("trash: atomic index write failed: {e}");
                 }
             }
             Err(e) => log::warn!("trash: failed to serialize index: {e}"),
@@ -107,51 +165,82 @@ impl TrashManager {
     }
 
     pub fn move_to_trash(&self, full_path: &Path, rel: &Path, deleted_by: &str) {
-        if !full_path.exists() {
+        // Derive/share the root-relative path; never trust a path outside root.
+        let rel = match full_path.strip_prefix(&self.root) {
+            Ok(r) if !r.as_os_str().is_empty() => r.to_path_buf(),
+            _ => rel.to_path_buf(),
+        };
+        self.move_to_trash_rel(&rel, deleted_by);
+    }
+
+    /// Move `rel` (root-relative) into the trash. Symlinks and `.bh_filesync`
+    /// paths are never followed or moved.
+    pub fn move_to_trash_rel(&self, rel: &Path, deleted_by: &str) {
+        if validate_rel(rel).is_err() {
+            log::warn!("trash: refusing unsafe path {rel:?}");
+            return;
+        }
+        let Ok(rel_rp) = RelPath::new(rel) else {
+            log::warn!("trash: refusing unsafe path {rel:?}");
+            return;
+        };
+        let Ok(safe) = self.safe_root() else {
+            log::warn!("trash: cannot open root for {rel:?}");
+            return;
+        };
+        let meta = match safe.metadata(&rel_rp) {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
+            Err(e) => {
+                log::warn!("trash: stat failed for {rel:?}: {e}");
+                return;
+            }
+        };
+        if meta.is_symlink() {
+            // Never follow or store symlinks; just remove the link itself.
+            let _ = safe.remove_file(&rel_rp);
             return;
         }
         let id = trash_id();
-        let trash_dir = self.trash_dir();
-        let entry_dir = trash_dir.join(&id);
+        let Ok(dest_rel) = trash_rel_for(&id, &rel_rp.to_string_lossy()) else {
+            log::warn!("trash: invalid destination for {rel:?}");
+            return;
+        };
+        let Some(dest_parent) = dest_rel.parent() else {
+            log::warn!("trash: missing destination parent for {rel:?}");
+            return;
+        };
+        let Ok(entry_dir_rel) = entry_dir_rel(&id) else {
+            return;
+        };
 
-        // Mirror folder structure: trash/<id>/<original/relative/path>
-        let dest = entry_dir.join(rel);
-        let dest_parent = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(&entry_dir);
-
-        if let Err(e) = std::fs::create_dir_all(dest_parent) {
+        if let Err(e) = safe.create_dir_all(&dest_parent) {
             log::warn!("trash: cannot create entry dir for {rel:?}: {e}; hard-deleting");
-            hard_delete(full_path);
+            remove_path(&safe, &rel_rp, meta.kind);
             return;
         }
 
-        let size = if full_path.is_dir() {
-            0u64
-        } else {
-            std::fs::metadata(full_path).map(|m| m.len()).unwrap_or(0)
-        };
-        let is_dir = full_path.is_dir();
+        let size = if meta.is_dir() { 0u64 } else { meta.size };
+        let is_dir = meta.is_dir();
 
-        let moved = if std::fs::rename(full_path, &dest).is_ok() {
+        let moved = if safe.rename(&rel_rp, &dest_rel).is_ok() {
             true
         } else if is_dir {
-            copy_dir_all(full_path, &dest).is_ok() && {
-                let _ = std::fs::remove_dir_all(full_path);
+            copy_tree_safe(&safe, &rel_rp, &dest_rel, meta.kind).ok().is_some() && {
+                let _ = safe.remove_dir_all(&rel_rp);
                 true
             }
         } else {
-            std::fs::copy(full_path, &dest).is_ok() && {
-                let _ = std::fs::remove_file(full_path);
+            copy_file_safe(&safe, &rel_rp, &dest_rel).ok().is_some() && {
+                let _ = safe.remove_file(&rel_rp);
                 true
             }
         };
 
         if !moved {
             log::warn!("trash: move failed for {rel:?}; hard-deleting");
-            hard_delete(full_path);
-            let _ = std::fs::remove_dir_all(&entry_dir);
+            remove_path(&safe, &rel_rp, meta.kind);
+            let _ = safe.remove_dir_all(&entry_dir_rel);
             return;
         }
 
@@ -203,6 +292,7 @@ impl TrashManager {
         dest_override: Option<&Path>,
     ) -> Result<PathBuf, TrashRestoreError> {
         let _guard = self.lock.lock();
+        validate_id(id).map_err(|m| TrashRestoreError::UnsafePath(m.to_string()))?;
         let mut index = self.load_index();
 
         let pos = index
@@ -229,43 +319,85 @@ impl TrashManager {
             }
         };
 
-        let trash_dir = self.trash_dir();
-        let trash_full = trash_dir.join(&entry.trash_rel_path);
-        if !trash_full.exists() {
-            return Err(TrashRestoreError::NotFound(format!(
-                "trash data missing for id {id:?}"
-            )));
-        }
-        let dest_full = self.root.join(&dest_rel);
+        let safe = self
+            .safe_root()
+            .map_err(|e| TrashRestoreError::Io(format!("open root: {e}")))?;
+        let dest_rp = RelPath::new(&dest_rel)
+            .map_err(|e| TrashRestoreError::UnsafePath(e.to_string()))?;
 
-        if dest_full.exists() {
-            return Err(TrashRestoreError::DestinationExists(dest_rel));
+        let _ = validate_trash_rel(&entry.trash_rel_path)
+            .map_err(|m| TrashRestoreError::UnsafePath(m.to_string()))?;
+        if entry.trash_rel_path.components().next().map(|c| c.as_os_str())
+            != Some(std::ffi::OsStr::new(entry.id.as_str()))
+        {
+            return Err(TrashRestoreError::UnsafePath(
+                "trash path outside its id".into(),
+            ));
+        }
+        let trash_full_rel = RelPath::parse(&format!(
+            "{TRASH_DIR}/{}",
+            entry.trash_rel_path.to_string_lossy()
+        ))
+        .map_err(|e| TrashRestoreError::UnsafePath(e.to_string()))?;
+
+        let trash_meta = match safe
+            .metadata(&trash_full_rel)
+            .map_err(|e| TrashRestoreError::Io(format!("stat trash entry: {e}")))?
+        {
+            Some(m) if !m.is_symlink() => m,
+            Some(_) => {
+                return Err(TrashRestoreError::UnsafePath(
+                    "trash entry is a symlink".into(),
+                ))
+            }
+            None => {
+                return Err(TrashRestoreError::NotFound(format!(
+                    "trash data missing for id {id:?}"
+                )))
+            }
+        };
+
+        match safe
+            .kind(&dest_rp)
+            .map_err(|e| TrashRestoreError::Io(format!("stat destination: {e}")))?
+        {
+            Some(EntryKind::Symlink) => {
+                return Err(TrashRestoreError::UnsafePath(
+                    "destination is a symlink".into(),
+                ))
+            }
+            Some(_) => return Err(TrashRestoreError::DestinationExists(dest_rel)),
+            None => {}
         }
 
-        if let Some(parent) = dest_full.parent() {
-            std::fs::create_dir_all(parent)
+        if let Some(parent) = dest_rp.parent() {
+            safe.create_dir_all(&parent)
                 .map_err(|e| TrashRestoreError::Io(format!("create parent dirs: {e}")))?;
+            match safe
+                .kind(&parent)
+                .map_err(|e| TrashRestoreError::Io(format!("stat destination parent: {e}")))?
+            {
+                Some(EntryKind::Dir) => {}
+                _ => {
+                    return Err(TrashRestoreError::UnsafePath(
+                        "destination parent is not a directory".into(),
+                    ))
+                }
+            }
         }
 
-        if std::fs::rename(&trash_full, &dest_full).is_err() {
+        if safe.rename(&trash_full_rel, &dest_rp).is_err() {
             // Cross-device fallback: copy then remove source.
-            let copied = if trash_full.is_dir() {
-                copy_dir_all(&trash_full, &dest_full).is_ok()
-            } else {
-                std::fs::copy(&trash_full, &dest_full).is_ok()
-            };
+            let copied = copy_tree_safe(&safe, &trash_full_rel, &dest_rp, trash_meta.kind).is_ok();
             if !copied {
                 return Err(TrashRestoreError::Io("restore failed".into()));
             }
-            if trash_full.is_dir() {
-                let _ = std::fs::remove_dir_all(&trash_full);
-            } else {
-                let _ = std::fs::remove_file(&trash_full);
-            }
+            remove_path(&safe, &trash_full_rel, trash_meta.kind);
         }
 
-        let entry_dir = trash_dir.join(&entry.id);
-        let _ = std::fs::remove_dir_all(&entry_dir);
+        if let Ok(entry_dir_rel) = entry_dir_rel(&entry.id) {
+            let _ = safe.remove_dir_all(&entry_dir_rel);
+        }
 
         index.remove(pos);
         self.save_index(&index);
@@ -276,14 +408,18 @@ impl TrashManager {
         let _guard = self.lock.lock();
         let mut index = self.load_index();
 
+        validate_id(id)?;
         let pos = index
             .iter()
             .position(|e| e.id == id)
             .ok_or_else(|| format!("no trash entry with id {id:?}"))?;
+        validate_trash_rel(&index[pos].trash_rel_path)?;
 
-        let entry_dir = self.trash_dir().join(&index[pos].id);
-        if let Err(e) = std::fs::remove_dir_all(&entry_dir) {
-            if e.kind() != std::io::ErrorKind::NotFound {
+        let id = index[pos].id.clone();
+        let safe = self.safe_root().map_err(|e| format!("open root: {e}"))?;
+        let entry_dir = entry_dir_rel(&id)?;
+        if let Err(e) = safe.remove_dir_all(&entry_dir) {
+            if e.kind() != io::ErrorKind::NotFound {
                 return Err(format!("delete failed: {e}"));
             }
         }
@@ -308,15 +444,20 @@ impl TrashManager {
 
         let _guard = self.lock.lock();
         let mut index = self.load_index();
-        let trash_dir = self.trash_dir();
+        let Ok(safe) = self.safe_root() else {
+            return 0;
+        };
         let mut count = 0usize;
 
         index.retain(|e| {
             if e.deleted_at_ms < cutoff_ms {
-                let entry_dir = trash_dir.join(&e.id);
-                if let Err(err) = std::fs::remove_dir_all(&entry_dir) {
-                    if err.kind() != std::io::ErrorKind::NotFound {
-                        log::warn!("trash: failed to purge {entry_dir:?}: {err}");
+                if validate_id(&e.id).is_ok() {
+                    if let Ok(rel) = entry_dir_rel(&e.id) {
+                        if let Err(err) = safe.remove_dir_all(&rel) {
+                            if err.kind() != io::ErrorKind::NotFound {
+                                log::warn!("trash: failed to purge {:?}: {err}", e.id);
+                            }
+                        }
                     }
                 }
                 count += 1;
@@ -336,13 +477,18 @@ impl TrashManager {
     pub fn empty(&self) -> usize {
         let _guard = self.lock.lock();
         let mut index = self.load_index();
-        let trash_dir = self.trash_dir();
+        let Ok(safe) = self.safe_root() else {
+            return 0;
+        };
         let count = index.len();
         for e in &index {
-            let entry_dir = trash_dir.join(&e.id);
-            if let Err(err) = std::fs::remove_dir_all(&entry_dir) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    log::warn!("trash: failed to remove {entry_dir:?}: {err}");
+            if validate_id(&e.id).is_ok() {
+                if let Ok(rel) = entry_dir_rel(&e.id) {
+                    if let Err(err) = safe.remove_dir_all(&rel) {
+                        if err.kind() != io::ErrorKind::NotFound {
+                            log::warn!("trash: failed to remove {:?}: {err}", e.id);
+                        }
+                    }
                 }
             }
         }
@@ -363,25 +509,57 @@ fn trash_id() -> String {
     format!("{ns:020}_{seq:06}")
 }
 
-fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let dst_path = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir_all(&entry.path(), &dst_path)?;
-        } else {
-            std::fs::copy(entry.path(), &dst_path)?;
+fn child_rel(parent: &RelPath, name: &std::ffi::OsStr) -> io::Result<RelPath> {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for c in parent.as_path().components() {
+        if let Component::Normal(p) = c {
+            parts.push(p.to_os_string());
         }
     }
-    Ok(())
+    parts.push(name.to_os_string());
+    RelPath::from_os(parts)
 }
 
-fn hard_delete(path: &Path) {
-    if path.is_dir() {
-        let _ = std::fs::remove_dir_all(path);
-    } else {
-        let _ = std::fs::remove_file(path);
+fn copy_file_safe(safe: &SafeRoot, from: &RelPath, to: &RelPath) -> io::Result<()> {
+    if let Some(parent) = to.parent() {
+        safe.create_dir_all(&parent)?;
+    }
+    let bytes = safe.read(from)?;
+    safe.write_atomic(to, &bytes)
+}
+
+fn copy_tree_safe(
+    safe: &SafeRoot,
+    from: &RelPath,
+    to: &RelPath,
+    kind: EntryKind,
+) -> io::Result<()> {
+    match kind {
+        EntryKind::File | EntryKind::Other => copy_file_safe(safe, from, to),
+        EntryKind::Symlink => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to copy symlink",
+        )),
+        EntryKind::Dir => {
+            safe.create_dir_all(to)?;
+            for entry in safe.read_dir(from)? {
+                let child_from = child_rel(from, &entry.name)?;
+                let child_to = child_rel(to, &entry.name)?;
+                copy_tree_safe(safe, &child_from, &child_to, entry.kind)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn remove_path(safe: &SafeRoot, rel: &RelPath, kind: EntryKind) {
+    match kind {
+        EntryKind::Dir => {
+            let _ = safe.remove_dir_all(rel);
+        }
+        _ => {
+            let _ = safe.remove_file(rel);
+        }
     }
 }
 
@@ -405,10 +583,13 @@ pub fn clear_ledger_covering(root: &Path, prefixes: &[PathBuf]) -> usize {
     if prefixes.is_empty() {
         return 0;
     }
-    let path = ledger_file_path(root);
-    let raw = match std::fs::read_to_string(&path) {
+    let Ok(safe) = SafeRoot::open(root) else {
+        return 0;
+    };
+    let ledger_rel = RelPath::parse(".bh_filesync/deletion-ledger.json").expect("static path");
+    let raw = match safe.read_to_string(&ledger_rel) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return 0,
         Err(_) => return 0,
     };
     let mut value: serde_json::Value = match serde_json::from_str(&raw) {
@@ -452,19 +633,12 @@ pub fn clear_ledger_covering(root: &Path, prefixes: &[PathBuf]) -> usize {
     }
     let count = doomed.len();
 
-    let tmp = path.with_extension("json.tmp");
-    match serde_json::to_string_pretty(&value) {
-        Ok(json) => {
-            if std::fs::write(&tmp, json.as_bytes()).is_ok() {
-                if std::fs::rename(&tmp, &path).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                    return 0;
-                }
-            } else {
-                return 0;
-            }
-        }
+    let json = match serde_json::to_string_pretty(&value) {
+        Ok(j) => j,
         Err(_) => return 0,
+    };
+    if safe.write_atomic(&ledger_rel, json.as_bytes()).is_err() {
+        return 0;
     }
     log::info!("trash: cleared {count} covering tombstone(s)");
     count

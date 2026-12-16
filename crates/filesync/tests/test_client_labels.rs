@@ -11,6 +11,7 @@ use bytehive_core::bus::MessageBus;
 use bytehive_core::config::FrameworkConfig;
 use bytehive_core::http::{HttpRequest, HttpResponse};
 use bytehive_core::users::{AuthContext, AuthMethod, UserEntry, UserStore, GROUP_ADMIN};
+use bytehive_core::ShareStore;
 use bytehive_filesync::{ClientStatus, FileSyncApp, KnownClients};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -83,6 +84,7 @@ fn server_fixture(name: &str) -> (PathBuf, PathBuf) {
 
 fn start_app(cfg_path: &Path) -> Arc<FileSyncApp> {
     let cfg = FrameworkConfig::load(cfg_path).expect("config loads");
+    let shares = ShareStore::from_config(&cfg, None);
     let (_tx, rx) = crossbeam_channel::unbounded::<()>();
     let ctx = AppContext {
         bus: MessageBus::new(),
@@ -90,6 +92,7 @@ fn start_app(cfg_path: &Path) -> Arc<FileSyncApp> {
         shutdown: rx,
         auth_service: UserStore::empty(),
         config_path: cfg_path.to_path_buf(),
+        shares,
     };
     let app = FileSyncApp::new();
     app.start(ctx).expect("filesync starts in server mode");

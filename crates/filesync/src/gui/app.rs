@@ -47,7 +47,9 @@ struct SetupState {
     step: SetupStep,
     folder_input: String,
     server_input: String,
-    token_input: String,
+    name_input: String,
+    available_shares: Vec<String>,
+    share_list_error: Option<String>,
     // Step 3: Configure
     /// Raw TOML text being edited by the user.
     config_editor: text_editor::Content,
@@ -62,7 +64,9 @@ impl Default for SetupState {
             step: SetupStep::default(),
             folder_input: String::new(),
             server_input: String::new(),
-            token_input: String::new(),
+            name_input: "default".to_string(),
+            available_shares: Vec::new(),
+            share_list_error: None,
             config_editor: text_editor::Content::new(),
             parsed_config: None,
             error: None,
@@ -113,7 +117,9 @@ pub enum Message {
     PickFolder,
     FolderPicked(Option<PathBuf>),
     ServerInput(String),
-    TokenInput(String),
+    ShareNameInput(String),
+    FetchServerShares,
+    ServerSharesFetched(Result<Vec<crate::protocol::ShareListItem>, String>),
     // Configure step
     ConfigEditorAction(text_editor::Action),
     SetupNext,
@@ -125,6 +131,8 @@ pub enum Message {
     TogglePause,
     ToggleLogPanel,
     OpenSyncFolder,
+    AdoptShare(String),
+    RetryShare(String),
 
     // File tree
     ToggleNodeExpanded(usize),
@@ -164,7 +172,10 @@ impl FileSyncGui {
                 let manager = Arc::new(SyncManager::new(shared.clone()));
                 let snapshot = shared.read().clone();
                 manager.start(cfg.clone());
-                let file_tree = scan_file_tree(&cfg.sync_root);
+                let file_tree = cfg
+                    .primary_local()
+                    .map(|p| scan_file_tree(p))
+                    .unwrap_or_default();
                 Screen::Dashboard(DashboardState {
                     config: cfg,
                     manager,
@@ -229,9 +240,50 @@ impl FileSyncGui {
                 Task::none()
             }
 
-            Message::TokenInput(v) => {
+            Message::ShareNameInput(v) => {
                 if let Screen::Setup(s) = &mut self.screen {
-                    s.token_input = v;
+                    s.name_input = v;
+                }
+                Task::none()
+            }
+
+            Message::FetchServerShares => {
+                let addr = match &self.screen {
+                    Screen::Setup(s) => s.server_input.trim().to_string(),
+                    _ => return Task::none(),
+                };
+                if addr.is_empty() {
+                    if let Screen::Setup(s) = &mut self.screen {
+                        s.share_list_error = Some("Enter the server address first.".into());
+                    }
+                    return Task::none();
+                }
+                if let Screen::Setup(s) = &mut self.screen {
+                    s.share_list_error = None;
+                }
+                Task::perform(
+                    async move { crate::gui::manager::fetch_available_shares(&addr) },
+                    Message::ServerSharesFetched,
+                )
+            }
+
+            Message::ServerSharesFetched(result) => {
+                if let Screen::Setup(s) = &mut self.screen {
+                    match result {
+                        Ok(list) => {
+                            s.available_shares =
+                                list.into_iter().map(|x| x.name).collect();
+                            s.share_list_error = if s.available_shares.is_empty() {
+                                Some("No shares visible for this client yet.".into())
+                            } else {
+                                None
+                            };
+                        }
+                        Err(e) => {
+                            s.available_shares.clear();
+                            s.share_list_error = Some(e);
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -257,17 +309,16 @@ impl FileSyncGui {
                         SetupStep::Server => {
                             if s.server_input.trim().is_empty() {
                                 s.error = Some("Please enter the server address.".into());
-                            } else if s.token_input.trim().is_empty() {
-                                s.error = Some("Please enter your auth token.".into());
+                            } else if s.name_input.trim().is_empty() {
+                                s.error = Some("Please enter a share name.".into());
                             } else {
                                 s.error = None;
-                                // Regenerate the TOML template from the latest inputs every
-                                // time the user advances to the Configure step so that edits
-                                // to folder / server / token are always reflected.
+                                // Regenerate the TOML template from the latest inputs
+                                // every time the user advances to Configure.
                                 let toml = config_toml_template(
                                     s.folder_input.trim(),
                                     s.server_input.trim(),
-                                    s.token_input.trim(),
+                                    s.name_input.trim(),
                                 );
                                 s.config_editor = text_editor::Content::with_text(&toml);
                                 s.step = SetupStep::Configure;
@@ -283,7 +334,7 @@ impl FileSyncGui {
                                 }
                                 Ok(_) => {
                                     s.error = Some(
-                                        "Config is incomplete — server_addr, sync_root and auth_token are required.".into(),
+                                        "Config is incomplete — each [[shares]] entry needs name, server_addr and local.".into(),
                                     );
                                 }
                                 Err(e) => {
@@ -324,7 +375,10 @@ impl FileSyncGui {
                     let manager = Arc::new(SyncManager::new(shared.clone()));
                     let snapshot = shared.read().clone();
                     manager.start(cfg.clone());
-                    let file_tree = scan_file_tree(&cfg.sync_root);
+                    let file_tree = cfg
+                        .primary_local()
+                        .map(|p| scan_file_tree(p))
+                        .unwrap_or_default();
                     self.screen = Screen::Dashboard(DashboardState {
                         config: cfg,
                         manager,
@@ -356,6 +410,7 @@ impl FileSyncGui {
 
                 if let Screen::Dashboard(d) = &mut self.screen {
                     d.manager.refresh_trash();
+                    d.manager.refresh_share_statuses();
                     d.state
                         .write()
                         .end_sync_activity_if_quiet(std::time::Duration::from_millis(1500));
@@ -368,7 +423,9 @@ impl FileSyncGui {
                     d.had_conflicts = now_has_conflicts;
                     // Periodically refresh the file tree from disk.
                     if d.last_tree_refresh.elapsed() >= std::time::Duration::from_secs(5) {
-                        d.file_tree = refresh_file_tree(&d.file_tree, &d.config.sync_root);
+                        if let Some(local) = d.config.primary_local() {
+                            d.file_tree = refresh_file_tree(&d.file_tree, local);
+                        }
                         d.last_tree_refresh = Instant::now();
                     }
                 }
@@ -395,9 +452,27 @@ impl FileSyncGui {
 
             Message::OpenSyncFolder => {
                 if let Screen::Dashboard(d) = &self.screen {
-                    let _ = std::process::Command::new("xdg-open")
-                        .arg(&d.config.sync_root)
-                        .spawn();
+                    if let Some(local) = d.config.primary_local() {
+                        let _ = std::process::Command::new("xdg-open")
+                            .arg(local)
+                            .spawn();
+                    }
+                }
+                Task::none()
+            }
+
+            Message::AdoptShare(name) => {
+                if let Screen::Dashboard(d) = &mut self.screen {
+                    d.manager.adopt_share(&name);
+                    d.snapshot = d.state.read().clone();
+                }
+                Task::none()
+            }
+
+            Message::RetryShare(name) => {
+                if let Screen::Dashboard(d) = &mut self.screen {
+                    d.manager.retry_share(&name);
+                    d.snapshot = d.state.read().clone();
                 }
                 Task::none()
             }
@@ -454,6 +529,7 @@ impl FileSyncGui {
             Message::RefreshTrash => {
                 if let Screen::Dashboard(d) = &mut self.screen {
                     d.manager.refresh_trash();
+                    d.manager.refresh_share_statuses();
                     d.snapshot = d.state.read().clone();
                     prune_trash_dests(d);
                     d.trash_info = Some("Trash list refreshed.".to_string());
@@ -514,7 +590,10 @@ impl FileSyncGui {
                         Some(p) => p,
                         None => return Task::none(),
                     };
-                    match absolute_to_sync_relative(&picked, &d.config.sync_root) {
+                    let Some(local) = d.config.primary_local().cloned() else {
+                        return Task::none();
+                    };
+                    match absolute_to_sync_relative(&picked, &local) {
                         Some(rel) => {
                             // Remember the choice in the editable field too.
                             d.trash_dests
@@ -783,7 +862,7 @@ fn view_setup_server(s: &SetupState) -> Element<'_, Message> {
                 color: Some(theme::TEXT_PRIMARY),
             }),
         vspace(8),
-        text("Enter the server address and your authentication token.")
+        text("Enter the server address and the share name to sync.")
             .size(13)
             .style(theme::secondary),
         vspace(20),
@@ -797,16 +876,47 @@ fn view_setup_server(s: &SetupState) -> Element<'_, Message> {
             .padding(10)
             .size(14),
         vspace(14),
-        text("Auth token").size(13).style(theme::secondary),
+        text("Share name").size(13).style(theme::secondary),
         vspace(6),
-        text_input("your-secret-token", &s.token_input)
-            .on_input(Message::TokenInput)
+        text_input("default", &s.name_input)
+            .on_input(Message::ShareNameInput)
             .on_submit(Message::SetupNext)
-            .secure(true)
             .padding(10)
             .size(14),
+        vspace(10),
+        row![
+            button("List shares")
+                .on_press(Message::FetchServerShares)
+                .padding([8, 14])
+                .style(theme::btn_ghost),
+            hspace(8),
+            text(
+                s.available_shares
+                    .iter()
+                    .map(|n| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+            .size(12)
+            .style(theme::secondary),
+        ]
+        .align_y(Alignment::Center),
     ]
     .spacing(0);
+    let mut inner = inner;
+    for name in s.available_shares.clone() {
+        inner = inner.push(vspace(4)).push(
+            button(text(format!("Use {name}")))
+                .on_press(Message::ShareNameInput(name))
+                .padding([4, 10])
+                .style(theme::btn_ghost),
+        );
+    }
+    if let Some(err) = &s.share_list_error {
+        inner = inner
+            .push(vspace(8))
+            .push(text(err.as_str()).size(12).style(theme::red_text));
+    }
 
     if let Some(e) = &s.error {
         inner = inner
@@ -914,13 +1024,13 @@ fn view_setup_review(s: &SetupState) -> Element<'_, Message> {
             .size(13)
             .style(theme::secondary),
         vspace(20),
-        review_row("Sync folder", cfg.sync_root.to_string_lossy().into_owned()),
-        vspace(10),
-        review_row("Server", cfg.server_addr.clone()),
-        vspace(10),
         review_row(
-            "Auth token",
-            "\u{25CF}\u{25CF}\u{25CF}\u{25CF}\u{25CF}\u{25CF}\u{25CF}\u{25CF}".to_owned()
+            "Shares",
+            cfg.shares
+                .iter()
+                .map(|s| format!("{} → {} ({})", s.name, s.server_addr, s.local.display()))
+                .collect::<Vec<_>>()
+                .join("; "),
         ),
         vspace(10),
         review_row("Glob exclusions", excl_glob),
@@ -958,6 +1068,7 @@ fn view_dashboard(d: &DashboardState) -> Element<'_, Message> {
 
     let header = components::header::view(&snap.status);
     let status_panel = components::status_panel::view(snap, is_paused);
+    let share_bar = share_status_bar(&snap.shares);
     let main_area = main_content(d);
     let log_panel = components::log_panel::view(&snap.log, d.log_expanded);
 
@@ -965,6 +1076,8 @@ fn view_dashboard(d: &DashboardState) -> Element<'_, Message> {
         header,
         divider(),
         status_panel,
+        divider(),
+        share_bar,
         divider(),
         main_area,
         log_panel,
@@ -981,6 +1094,55 @@ fn view_dashboard(d: &DashboardState) -> Element<'_, Message> {
                 ..Default::default()
             }
         })
+        .into()
+}
+
+fn share_status_bar(items: &[crate::gui::state::ShareStatusItem]) -> Element<'_, Message> {
+    let mut row_items: Vec<Element<'_, Message>> = Vec::new();
+    for item in items {
+        let mut col = column![
+            text(format!("{} — {}", item.name, item.status_label))
+                .size(13)
+                .style(theme::secondary),
+        ]
+        .spacing(2);
+        if item.local_only > 0 {
+            col = col.push(
+                text(format!("{} local-only file(s)", item.local_only))
+                    .size(11)
+                    .style(theme::muted),
+            );
+        }
+        let mut buttons: Vec<Element<'_, Message>> = Vec::new();
+        if item.can_adopt {
+            buttons.push(
+                button("Adopt")
+                    .on_press(Message::AdoptShare(item.name.clone()))
+                    .padding([4, 10])
+                    .style(theme::btn_primary)
+                    .into(),
+            );
+        }
+        if item.can_retry {
+            buttons.push(
+                button("Retry")
+                    .on_press(Message::RetryShare(item.name.clone()))
+                    .padding([4, 10])
+                    .style(theme::btn_ghost)
+                    .into(),
+            );
+        }
+        if !buttons.is_empty() {
+            col = col.push(row(buttons).spacing(6));
+        }
+        row_items.push(container(col).padding([6, 12]).into());
+    }
+    if row_items.is_empty() {
+        return Space::new().height(Length::Fixed(0.0)).into();
+    }
+    container(row(row_items).spacing(12))
+        .width(Length::Fill)
+        .padding([6, 16])
         .into()
 }
 
@@ -1223,14 +1385,17 @@ fn toml_escape(s: &str) -> String {
 }
 
 /// Generates the pre-filled, commented TOML template shown in the Configure step.
-fn config_toml_template(folder: &str, server: &str, token: &str) -> String {
+fn config_toml_template(folder: &str, server: &str, name: &str) -> String {
     format!(
         r#"# ByteHive FileSync — client configuration
 # Edit any value below, then click Next to validate and continue.
 
+[[shares]]
+name        = "{name}"
 server_addr = "{server}"
-sync_root   = "{folder}"
-auth_token  = "{token}"
+local       = "{folder}"
+share_id    = ""
+adopt       = false
 
 # ── Exclusions ──────────────────────────────────────────────────────────────
 # Glob patterns — files and folders matching these will be skipped during sync.
@@ -1251,7 +1416,7 @@ exclude_regex = []
 "#,
         server = toml_escape(server),
         folder = toml_escape(folder),
-        token = toml_escape(token),
+        name = toml_escape(name),
     )
 }
 

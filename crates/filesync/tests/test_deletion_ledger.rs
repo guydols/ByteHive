@@ -47,7 +47,7 @@ fn sorted_entries(engine: &SyncEngine) -> Vec<(PathBuf, u64, String, Option<Stri
 fn ttl_constant_is_90_days() {
     assert_eq!(DELETION_LEDGER_TTL_MS, 90 * DAY_MS);
     assert_eq!(
-        PROTOCOL_VERSION, 10,
+        PROTOCOL_VERSION, 11,
         "action journal drain + live-action stamps bumped the wire to v10"
     );
 }

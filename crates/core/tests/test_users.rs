@@ -169,10 +169,54 @@ fn api_key_expiration() {
 #[test]
 fn api_key_list_returns_info() {
     let store = UserStore::empty();
-    store.create_api_key("test", "", None).unwrap();
+    store.create_api_key("test", "user", None).unwrap();
     let keys = store.list_api_keys();
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].name, "test");
+}
+
+#[test]
+fn api_key_create_rejects_empty_as_user() {
+    let store = UserStore::empty();
+    assert!(store.create_api_key("k1", "", None).is_err());
+    assert!(store.create_api_key("k2", "   ", None).is_err());
+    assert!(store.list_api_keys().is_empty());
+}
+
+#[test]
+fn api_key_auth_uses_real_user_groups_not_implicit_admin() {
+    let store = UserStore::empty();
+    store.complete_setup("adminpass123").unwrap();
+    store
+        .add_user(UserEntry {
+            username: "alice".into(),
+            password_hash: UserStore::hash_password("pw"),
+            display_name: "Alice".into(),
+        })
+        .unwrap();
+    store.add_group(Group {
+        name: "editors".into(),
+        description: String::new(),
+        members: vec!["alice".into()],
+    }).unwrap();
+    store.add_member_to_group("user", "alice").unwrap();
+    let key = store.create_api_key("alice-key", "  alice ", None).unwrap();
+    let ctx = store.authenticate_credential(&key).unwrap();
+    assert_eq!(ctx.username, "alice");
+    assert!(!ctx.is_admin(), "api key must not inherit admin implicitly");
+    assert!(ctx.in_group("editors"));
+    assert!(ctx.in_group("user"));
+
+    // Admin as_user gets the real admin group membership.
+    let admin_key = store.create_api_key("admin-key", "admin", None).unwrap();
+    let actx = store.authenticate_credential(&admin_key).unwrap();
+    assert!(actx.is_admin());
+
+    // Unknown as_user gets no implicit groups.
+    let ghost_key = store.create_api_key("ghost-key", "ghost", None).unwrap();
+    let gctx = store.authenticate_credential(&ghost_key).unwrap();
+    assert_eq!(gctx.username, "ghost");
+    assert!(gctx.groups.is_empty());
 }
 
 #[test]
@@ -473,4 +517,12 @@ fn persist_falls_back_to_snapshot_when_file_missing() {
     let v: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(v["framework"]["http_addr"].as_str(), Some("x:1"));
     assert_eq!(v["users"][0]["username"].as_str(), Some("erin"));
+}
+
+#[test]
+fn api_key_as_user_is_trimmed_on_create() {
+    let store = UserStore::empty();
+    store.create_api_key("trimmed", "  Carol  ", None).unwrap();
+    let keys = store.list_api_keys();
+    assert_eq!(keys[0].as_user, "Carol");
 }

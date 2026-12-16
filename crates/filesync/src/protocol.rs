@@ -1,3 +1,4 @@
+use bytehive_core::shares::Role;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -8,7 +9,9 @@ pub const BUNDLE_MAX_FILES: usize = 500;
 pub const LARGE_FILE_THRESHOLD: u64 = 8 * 1024 * 1024;
 pub const FILE_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
+/// Seconds a connection may stay in the pre-ShareBind phase (Hello/ShareList).
+pub const PRE_BIND_TIMEOUT_SECS: u64 = 15;
 pub const DEBOUNCE_MS: u64 = 200;
 pub const FILE_STABILITY_MS: u64 = 500;
 pub const FILE_CHANGE_COALESCE_MS: u64 = 100;
@@ -68,6 +71,35 @@ pub struct TombstoneDto {
     pub alive: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RejectCode {
+    Forbidden,
+    Unknown,
+    Offline,
+    VersionMismatch,
+    Other,
+}
+
+impl std::fmt::Display for RejectCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = match self {
+            RejectCode::Forbidden => "forbidden",
+            RejectCode::Unknown => "unknown",
+            RejectCode::Offline => "offline",
+            RejectCode::VersionMismatch => "version_mismatch",
+            RejectCode::Other => "other",
+        };
+        f.write_str(s)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareListItem {
+    pub id: String,
+    pub name: String,
+    pub role: Role,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Message {
     Hello {
@@ -80,6 +112,7 @@ pub enum Message {
         fingerprint: String,
     },
     Rejected {
+        code: RejectCode,
         reason: String,
     },
     ManifestExchange(Manifest),
@@ -155,6 +188,46 @@ pub enum Message {
     },
     ActionBatchAck {
         upto_seq: u64,
+    },
+
+    // ---- Multi-share ACL wire protocol (PROTOCOL_VERSION 11). All variants
+    // appended at END so existing bincode discriminants stay stable. ----
+    ShareBind {
+        share_name: String,
+        share_id: Option<String>,
+    },
+    ShareBound {
+        share_id: String,
+        regions: Vec<(String, Role)>,
+    },
+    AccessChanged {
+        regions: Vec<(String, Role)>,
+    },
+    AccessRevoked {
+        reason: String,
+    },
+    PermissionDenied {
+        reason: String,
+        paths: Vec<PathBuf>,
+    },
+    ShareListRequest,
+    ShareList {
+        shares: Vec<ShareListItem>,
+    },
+    TripwireReport {
+        hold_id: String,
+        count: u64,
+        sample: Vec<PathBuf>,
+    },
+    TripwireHold {
+        hold_id: String,
+        count: u64,
+    },
+    TripwireResolved {
+        hold_id: String,
+        discard: bool,
+        paths: Vec<PathBuf>,
+        done: bool,
     },
 }
 

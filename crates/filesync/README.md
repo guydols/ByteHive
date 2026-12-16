@@ -39,10 +39,17 @@ All settings live under `[apps.filesync]` in the main ByteHive `config.toml`:
 
 ```toml
 [apps.filesync]
-root      = "/path/to/folder"
 mode      = "server"          # or "client"
 bind_addr = "0.0.0.0:7878"   # server only
-server_addr = "host:7878"    # client only
+
+# Server roots come from [[shares]] / the /spaces API.
+# Client mode uses one or more per-share entries:
+[[apps.filesync.shares]]
+name        = "Docs"
+server_addr = "host:7878"
+local       = "/path/to/folder"
+share_id    = ""       # cached after first bind
+adopt       = false    # explicit Adopt for missing/mismatched local marker
 
 # Exclusion rules (optional)
 exclude_patterns = ["*.log", "build/**", "**/.cache/**"]
@@ -51,15 +58,19 @@ exclude_regex    = ['.*\.(tmp|bak)$', '^private/']
 
 | Key | Required | Side | Description |
 |-----|----------|------|-------------|
-| `root` | ✅ | both | Absolute path to the folder tree to sync |
 | `mode` | ✅ | both | `"server"` or `"client"` |
 | `bind_addr` | server | server | Address the server listens on |
-| `server_addr` | client | client | Address the client connects to |
 | `exclude_patterns` | — | both | Shell-style glob patterns to exclude |
 | `exclude_regex` | — | both | Regex rules to exclude (matched against relative path) |
+| `shares[].name` | client | client | Server share name to bind |
+| `shares[].server_addr` | client | client | Address the server connects to |
+| `shares[].local` | client | client | Absolute, non-symlink, non-overlapping local folder |
+| `shares[].share_id` | — | client | Cached server share id (written back on first bind) |
+| `shares[].adopt` | — | client | Explicit Adopt for a missing/mismatched local marker |
 
-> **Note:** `auth_token` is a legacy field and is unused — identity is
-> established via mutual TLS certificates.
+> **Note:** Client identity is established via mutual TLS certificates
+> (approved fingerprint bound to a user on the server). `auth_token` is no
+> longer used.
 
 ---
 

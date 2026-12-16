@@ -1,5 +1,6 @@
+use crate::ledger::TombstoneOrigin;
 use crate::protocol::*;
-use crate::sync_engine::{ChunkResult, ConflictInfo, FinishResult, SyncEngine};
+use crate::sync_engine::{ChunkResult, ConflictInfo, FinishResult, ScanTripwireReport, SyncEngine};
 use crate::transport::Connection;
 use crate::watcher::FsEvent;
 
@@ -94,12 +95,16 @@ pub struct PendingChanges {
     pub changes: HashSet<PathBuf>,
     pub ready: HashSet<PathBuf>,
     pub deletes: HashSet<PathBuf>,
+    /// Record-time origin per pending delete (watcher vs rescan).
+    pub delete_origins: std::collections::HashMap<PathBuf, TombstoneOrigin>,
     pub renames: Vec<(PathBuf, PathBuf)>,
     /// Live user actions `(path, action_ms)` seen since the last flush;
     /// recorded as live-action records before their relay is stamped.
     pub live: Vec<(PathBuf, u64)>,
     pub last_event: Instant,
     pub last_full_scan: Instant,
+    /// Report from the most recent `periodic_rescan` scan, if any.
+    pub last_scan_report: Option<ScanTripwireReport>,
 }
 
 impl PendingChanges {
@@ -108,19 +113,25 @@ impl PendingChanges {
             changes: HashSet::new(),
             ready: HashSet::new(),
             deletes: HashSet::new(),
+            delete_origins: std::collections::HashMap::new(),
             renames: Vec::new(),
             live: Vec::new(),
             last_event: Instant::now(),
             last_full_scan: Instant::now(),
+            last_scan_report: None,
         }
     }
 
     pub fn collect_event(&mut self, engine: &SyncEngine, event: FsEvent) {
         match event {
             FsEvent::Changed(p) => {
-                if !engine.is_suppressed(&p) && !engine.is_excluded(&p) {
+                if !engine.is_suppressed(&p)
+                    && !engine.is_excluded(&p)
+                    && engine.can_write(&p)
+                {
                     self.live.push((p.clone(), crate::ledger::now_ms()));
                     self.deletes.remove(&p);
+                    self.delete_origins.remove(&p);
                     if !self.ready.contains(&p) {
                         self.changes.insert(p);
                     }
@@ -129,18 +140,29 @@ impl PendingChanges {
             }
             FsEvent::WriteComplete(p) => {
                 if !engine.is_suppressed(&p) && !engine.is_excluded(&p) {
-                    self.live.push((p.clone(), crate::ledger::now_ms()));
-                    self.deletes.remove(&p);
-                    self.changes.remove(&p);
-                    self.ready.insert(p);
-                    self.last_event = Instant::now();
+                    if engine.can_write(&p) {
+                        self.live.push((p.clone(), crate::ledger::now_ms()));
+                        self.deletes.remove(&p);
+                        self.delete_origins.remove(&p);
+                        self.changes.remove(&p);
+                        self.ready.insert(p);
+                        self.last_event = Instant::now();
+                    }
                 }
             }
             FsEvent::Deleted(p) => {
                 if !engine.is_delete_suppressed(&p) && !engine.is_excluded(&p) {
+                    // Tag at record time: live-watcher deletes are excluded
+                    // from rescan tripwire counts.
+                    engine.tag_live_delete(&p);
+                    if !engine.can_write(&p) {
+                        return;
+                    }
                     self.changes.remove(&p);
                     self.ready.remove(&p);
-                    self.deletes.insert(p);
+                    self.deletes.insert(p.clone());
+                    self.delete_origins
+                        .insert(p, TombstoneOrigin::LiveWatcher);
                     self.last_event = Instant::now();
                 }
             }
@@ -149,10 +171,13 @@ impl PendingChanges {
                     && !engine.is_suppressed(&to)
                     && !engine.is_excluded(&from)
                     && !engine.is_excluded(&to)
+                    && engine.can_write(&from)
+                    && engine.can_write(&to)
                 {
                     self.changes.remove(&from);
                     self.ready.remove(&from);
                     self.deletes.remove(&from);
+                    self.delete_origins.remove(&from);
                     self.changes.remove(&to);
                     self.ready.remove(&to);
                     self.renames.push((from, to));
@@ -170,6 +195,7 @@ impl PendingChanges {
         let old = engine.get_manifest();
         match engine.scan() {
             Ok(new) => {
+                self.last_scan_report = engine.take_scan_report();
                 let (changed, deleted) = crate::manifest::diff_manifests(&old, &new);
                 if !changed.is_empty() {
                     info!(
@@ -178,8 +204,11 @@ impl PendingChanges {
                     );
                     for p in changed {
                         self.deletes.remove(&p);
+                        self.delete_origins.remove(&p);
                         self.changes.remove(&p);
-                        self.ready.insert(p);
+                        if engine.can_write(&p) {
+                            self.ready.insert(p);
+                        }
                     }
                     self.last_event = Instant::now();
                 }
@@ -191,7 +220,11 @@ impl PendingChanges {
                     for p in deleted {
                         self.changes.remove(&p);
                         self.ready.remove(&p);
-                        self.deletes.insert(p);
+                        if engine.can_write(&p) {
+                            self.deletes.insert(p.clone());
+                            self.delete_origins
+                                .insert(p, TombstoneOrigin::Rescan);
+                        }
                     }
                     self.last_event = Instant::now();
                 }
@@ -199,6 +232,26 @@ impl PendingChanges {
             Err(e) => error!("{label}: periodic scan error: {e}"),
         }
         self.last_full_scan = Instant::now();
+    }
+
+    /// Take the scan report captured by the last `periodic_rescan`.
+    pub fn take_scan_report(&mut self) -> Option<ScanTripwireReport> {
+        self.last_scan_report.take()
+    }
+
+    /// Remove pending deletes whose path is in `held` (tripwire hold only
+    /// deletes; everything else still flushes).
+    pub fn drop_held_deletes(&mut self, held: &[PathBuf]) -> Vec<PathBuf> {
+        let mut dropped = Vec::new();
+        for p in self.deletes.clone() {
+            if held.iter().any(|h| p == *h || p.starts_with(h)) {
+                self.deletes.remove(&p);
+                self.delete_origins.remove(&p);
+                dropped.push(p);
+            }
+        }
+        dropped.sort();
+        dropped
     }
 
     pub fn should_flush(&self) -> bool {
@@ -287,7 +340,22 @@ impl PendingChanges {
                     .get(p)
                     .map(|m| (Some(crate::hex(&m.hash)), Some(m.modified_ms)))
                     .unwrap_or((None, None));
-                engine.record_delete(p.clone(), now, &node, prev_hash, prev_mtime_ms);
+                let origin = self
+                    .delete_origins
+                    .get(p)
+                    .copied()
+                    .unwrap_or(TombstoneOrigin::Other);
+                engine.record_delete_with_origin(
+                    p.clone(),
+                    now,
+                    &node,
+                    prev_hash,
+                    prev_mtime_ms,
+                    origin,
+                );
+            }
+            for p in &paths {
+                self.delete_origins.remove(p);
             }
         }
         (paths, original_count, now)
@@ -295,7 +363,23 @@ impl PendingChanges {
 }
 
 pub fn expand_deleted_ancestors(root: &Path, paths: &mut Vec<PathBuf>) {
+    use bytehive_core::safefs::{RelPath, SafeRoot};
     // Each path contributes at most its ancestor depth (typically < 8).
+    let safe = SafeRoot::open(root).ok();
+    let exists = |parent: &Path| -> bool {
+        let Some(rp) = RelPath::new(parent).ok() else {
+            return true; // treat unsafe parent as existing (never expand into it)
+        };
+        match &safe {
+            Some(s) => matches!(
+                s.kind(&rp),
+                Ok(Some(bytehive_core::safefs::EntryKind::Dir))
+                    | Ok(Some(bytehive_core::safefs::EntryKind::File))
+            ),
+            // Root unavailable: conservatively keep ancestors (don't invent deletes)
+            None => true,
+        }
+    };
     let mut extra = HashSet::with_capacity(paths.len() * 4);
     for p in paths.iter() {
         let mut cur: &Path = p.as_ref();
@@ -303,7 +387,7 @@ pub fn expand_deleted_ancestors(root: &Path, paths: &mut Vec<PathBuf>) {
             if parent.as_os_str().is_empty() {
                 break;
             }
-            if !extra.contains(parent) && !root.join(parent).exists() {
+            if !extra.contains(parent) && !exists(parent) {
                 extra.insert(parent.to_path_buf());
             }
             cur = parent;

@@ -84,6 +84,20 @@ pub fn is_text_file(path: &str) -> bool {
     )
 }
 
+pub fn sniff_is_text_bytes(sample: &[u8]) -> bool {
+    if sample.is_empty() {
+        return true;
+    }
+    if sample.iter().any(|&b| b == 0x00) {
+        return false;
+    }
+    let suspicious = sample
+        .iter()
+        .filter(|&&b| b < 0x09 || (b > 0x0d && b < 0x20 && b != 0x1b))
+        .count();
+    (suspicious as f64 / sample.len() as f64) < 0.10
+}
+
 pub fn sniff_is_text(path: &Path) -> bool {
     use std::io::Read;
     const SAMPLE: usize = 8 * 1024;
@@ -96,23 +110,7 @@ pub fn sniff_is_text(path: &Path) -> bool {
             Ok(n) => n,
         },
     };
-
-    if n == 0 {
-        return true;
-    }
-
-    let sample = &buf[..n];
-
-    if sample.iter().any(|&b| b == 0x00) {
-        return false;
-    }
-
-    let suspicious = sample
-        .iter()
-        .filter(|&&b| b < 0x09 || (b > 0x0d && b < 0x20 && b != 0x1b))
-        .count();
-
-    (suspicious as f64 / n as f64) < 0.10
+    sniff_is_text_bytes(&buf[..n])
 }
 
 pub fn monaco_language(path: &str) -> &'static str {

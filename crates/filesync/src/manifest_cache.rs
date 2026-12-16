@@ -10,6 +10,7 @@
 //! [`CACHE_MIN_AGE_MS`] (stability gate — a recently modified file may still
 //! be mid-write, so it is always re-hashed).
 
+use bytehive_core::safefs::{RelPath, SafeRoot};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -43,8 +44,12 @@ pub struct ManifestCache {
     dirty: bool,
 }
 
-fn cache_path(root: &Path) -> PathBuf {
-    root.join(CACHE_DIR_NAME).join(CACHE_FILE_NAME)
+fn cache_rel() -> RelPath {
+    RelPath::parse(&format!("{CACHE_DIR_NAME}/{CACHE_FILE_NAME}")).expect("static cache path")
+}
+
+fn bh_dir_rel() -> RelPath {
+    RelPath::parse(CACHE_DIR_NAME).expect("static bh dir")
 }
 
 /// Wall-clock milliseconds since the Unix epoch (re-export of the ledger
@@ -80,8 +85,10 @@ impl ManifestCache {
     /// `manifest-cache.corrupt-<ts>.json` (best effort) and return empty.
     /// Never panics.
     pub fn load(root: &Path) -> Self {
-        let path = cache_path(root);
-        let raw = match std::fs::read_to_string(&path) {
+        let Ok(safe) = SafeRoot::open(root) else {
+            return Self::new();
+        };
+        let raw = match safe.read_to_string(&cache_rel()) {
             Ok(s) => s,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Self::new(),
             Err(_) => return Self::new(),
@@ -89,9 +96,23 @@ impl ManifestCache {
         if let Ok(cache) = serde_json::from_str::<ManifestCache>(&raw) {
             return cache;
         }
-        let backup = path.with_extension(format!("corrupt-{}.json", now_ms()));
-        let _ = std::fs::copy(&path, &backup);
+        let backup_name = format!("manifest-cache.corrupt-{}.json", now_ms());
+        if let Ok(backup_rel) = RelPath::parse(&format!("{CACHE_DIR_NAME}/{backup_name}")) {
+            let _ = safe.write_atomic(&backup_rel, raw.as_bytes());
+        }
         Self::new()
+    }
+
+    /// Drop cached entries at or under `prefix` (narrowing/forget).
+    pub fn remove_under(&mut self, prefix: &Path) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|p, _| !(p == prefix || p.starts_with(prefix)));
+        let removed = before - self.entries.len();
+        if removed > 0 {
+            self.dirty = true;
+        }
+        removed
     }
 
     /// Persist atomically (write `<file>.tmp` then rename), creating
@@ -101,14 +122,11 @@ impl ManifestCache {
         if !self.dirty {
             return Ok(());
         }
-        let dir = root.join(CACHE_DIR_NAME);
-        std::fs::create_dir_all(&dir)?;
-        let dest = dir.join(CACHE_FILE_NAME);
-        let tmp = dest.with_extension("json.tmp");
+        let safe = SafeRoot::open(root)?;
+        safe.create_dir_all(&bh_dir_rel())?;
         let raw = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        std::fs::write(&tmp, raw)?;
-        std::fs::rename(&tmp, &dest)?;
+        safe.write_atomic(&cache_rel(), raw.as_bytes())?;
         self.dirty = false;
         Ok(())
     }

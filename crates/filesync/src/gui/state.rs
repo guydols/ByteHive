@@ -112,6 +112,70 @@ pub struct TrashItem {
     pub is_dir: bool,
 }
 
+/// Per-share GUI status summary (Offline / Revoked / Read-only / Detached /
+/// Local-only / Waiting for admin).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShareStatusKind {
+    Connecting,
+    Online,
+    Offline,
+    NeedsAdopt,
+    Revoked,
+    HardError,
+    ReadOnly,
+    Detached,
+    LocalOnly,
+    WaitingAdmin,
+}
+
+impl ShareStatusKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Connecting => "Connecting…",
+            Self::Online => "Connected",
+            Self::Offline => "Offline",
+            Self::NeedsAdopt => "Offline — needs Adopt",
+            Self::Revoked => "Revoked",
+            Self::HardError => "Error",
+            Self::ReadOnly => "Read-only",
+            Self::Detached => "Detached",
+            Self::LocalOnly => "Local-only",
+            Self::WaitingAdmin => "Waiting for admin",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareStatusItem {
+    pub name: String,
+    pub local: String,
+    pub share_id: String,
+    pub kind: ShareStatusKind,
+    pub status_label: String,
+    pub local_only: usize,
+    pub adopt_requested: bool,
+    pub can_adopt: bool,
+    pub can_retry: bool,
+}
+
+impl From<&crate::client::ClientShareStatus> for ShareStatusKind {
+    fn from(s: &crate::client::ClientShareStatus) -> Self {
+        use crate::client::ClientShareStatus as C;
+        match s {
+            C::Connecting => Self::Connecting,
+            C::Online => Self::Online,
+            C::Offline(_) => Self::Offline,
+            C::NeedsAdopt => Self::NeedsAdopt,
+            C::Revoked => Self::Revoked,
+            C::HardError(_) => Self::HardError,
+            C::ReadOnly => Self::ReadOnly,
+            C::Detached => Self::Detached,
+            C::LocalOnly => Self::LocalOnly,
+            C::WaitingAdmin { .. } => Self::WaitingAdmin,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FileNode {
     pub id: usize,
@@ -218,6 +282,9 @@ pub struct SyncSnapshot {
 
     pub conflicts: Vec<Conflict>,
 
+    /// Per-share status items shown in the dashboard.
+    pub shares: Vec<ShareStatusItem>,
+
     pub trash: Vec<TrashItem>,
 
     pub last_connected: Option<Instant>,
@@ -238,6 +305,7 @@ impl Default for SyncSnapshot {
             transfer_total: 0,
             last_activity: None,
             conflicts: Vec::new(),
+            shares: Vec::new(),
             trash: Vec::new(),
             last_connected: None,
             log: EventLog::new(),

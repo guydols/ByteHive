@@ -26,8 +26,8 @@ fn meta(rel: &str) -> FileMetadata {
 }
 
 #[test]
-fn protocol_version_is_ten() {
-    assert_eq!(PROTOCOL_VERSION, 10);
+fn protocol_version_is_eleven() {
+    assert_eq!(PROTOCOL_VERSION, 11);
 }
 
 #[test]

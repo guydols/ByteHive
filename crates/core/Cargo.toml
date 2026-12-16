@@ -15,6 +15,9 @@ toml              = { workspace = true }
 
 uuid = { version = "1", features = ["v4"] }
 argon2 = "0.5.3"
+# Filesystem safety (SafeRoot / RelPath)
+cap-std = "=3.4.6"
+rustix = { version = "=1.1.6", features = ["fs"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 
 # HTTP layer

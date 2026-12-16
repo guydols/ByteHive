@@ -1,7 +1,5 @@
-use argon2::{
-    password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
-    Argon2,
-};
+pub use crate::crypto::VerifyError;
+use crate::crypto::{constant_eq as crypto_constant_eq, hash_password as argon2_hash};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -49,10 +47,11 @@ impl ApiKey {
         self.expires_ms.map(|e| now_ms() > e).unwrap_or(false)
     }
     pub fn effective_username(&self) -> String {
-        if self.as_user.is_empty() {
+        let user = self.as_user.trim();
+        if user.is_empty() {
             format!("api-{}", self.name)
         } else {
-            self.as_user.clone()
+            user.to_string()
         }
     }
 }
@@ -124,11 +123,11 @@ impl AuthContext {
             method: AuthMethod::AdminToken,
         }
     }
-    fn for_api_key(key: &ApiKey) -> Self {
+    fn for_api_key(key: &ApiKey, groups: Vec<String>) -> Self {
         AuthContext {
             username: key.effective_username(),
             display_name: format!("API Key: {}", key.name),
-            groups: vec![GROUP_ADMIN.into(), GROUP_USER.into()],
+            groups,
             method: AuthMethod::ApiKey {
                 key_name: key.name.clone(),
             },
@@ -257,23 +256,11 @@ impl UserStore {
     }
 
     pub fn hash_password(password: &str) -> String {
-        let salt = SaltString::generate(&mut OsRng);
-        Argon2::default()
-            .hash_password(password.as_bytes(), &salt)
-            .expect("Argon2 hashing failed — OS random source unavailable")
-            .to_string()
+        argon2_hash(password)
     }
 
     pub fn verify_password(stored_hash: &str, password: &str) -> Result<bool, VerifyError> {
-        if is_legacy_sha256(stored_hash) {
-            return Err(VerifyError::LegacyHash);
-        }
-
-        let parsed = PasswordHash::new(stored_hash).map_err(|_| VerifyError::InvalidFormat)?;
-
-        Ok(Argon2::default()
-            .verify_password(password.as_bytes(), &parsed)
-            .is_ok())
+        crate::crypto::verify_password(stored_hash, password)
     }
 
     pub fn login(&self, username: &str, password: &str) -> Option<Session> {
@@ -350,15 +337,21 @@ impl UserStore {
             });
         }
         {
-            let keys = self.api_keys.read();
-            if let Some(key) = keys
-                .iter()
-                .find(|k| constant_eq(&k.key, credential) && !k.is_expired())
-            {
-                return Some(AuthContext::for_api_key(key));
+            let key = {
+                let keys = self.api_keys.read();
+                keys.iter()
+                    .find(|k| crypto_constant_eq(&k.key, credential) && !k.is_expired())
+                    .cloned()
+            };
+            if let Some(key) = key {
+                // API keys act as a real user label: their group memberships
+                // come from the actual user/group tables, never an implicit
+                // admin grant.
+                let groups = self.groups_for_user(&key.effective_username());
+                return Some(AuthContext::for_api_key(&key, groups));
             }
         }
-        if !self.admin_token.is_empty() && constant_eq(&self.admin_token, credential) {
+        if !self.admin_token.is_empty() && crypto_constant_eq(&self.admin_token, credential) {
             return Some(AuthContext::admin_token());
         }
         None
@@ -493,6 +486,17 @@ impl UserStore {
         self.api_keys.read().iter().map(ApiKeyInfo::from).collect()
     }
 
+    /// Raw config snapshot (current file if configured, else the startup
+    /// snapshot). Used by config export to include non-auth sections.
+    pub fn raw_config_snapshot(&self) -> String {
+        if let Some(path) = &self.config_path {
+            if let Ok(raw) = crate::config_store::ConfigStore::new(path).read_raw() {
+                return raw;
+            }
+        }
+        self.raw_config.read().clone()
+    }
+
     pub fn create_api_key(
         &self,
         name: impl Into<String>,
@@ -500,6 +504,13 @@ impl UserStore {
         expires_ms: Option<u64>,
     ) -> Result<String, String> {
         let name = name.into();
+        let as_user = as_user.into();
+        let as_user = as_user.trim().to_string();
+        if as_user.is_empty() {
+            return Err(
+                "as_user must be a non-empty user label (empty as_user is not allowed)".into(),
+            );
+        }
         {
             let mut keys = self.api_keys.write();
             if keys.iter().any(|k| k.name == name) {
@@ -509,7 +520,7 @@ impl UserStore {
             keys.push(ApiKey {
                 name,
                 key: raw.clone(),
-                as_user: as_user.into(),
+                as_user,
                 expires_ms,
                 created_at: now_ms(),
             });
@@ -553,8 +564,6 @@ impl UserStore {
             return;
         };
 
-        let _config_guard = CONFIG_FILE_LOCK.lock();
-
         let users = self.users.read().clone();
         let groups = self.groups.read().clone();
         let api_keys = self.api_keys.read().clone();
@@ -565,38 +574,31 @@ impl UserStore {
         // `raw_config`. Other writers (e.g. filesync's [[filesync_known_clients]]
         // block) update the file independently; basing the write on a stale
         // snapshot would silently revert their changes. Only fall back to the
-        // snapshot when the file does not exist yet.
-        let base = match std::fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.raw_config.read().clone(),
-            Err(e) => {
-                log::error!("persist: cannot read {path:?} before write, not saving: {e}");
-                return;
-            }
-        };
+        // snapshot when the file does not exist yet. ConfigStore holds the
+        // process-wide lock and writes atomically (tmp + fsync + rename).
+        let snapshot = self.raw_config.read().clone();
+        let store = crate::config_store::ConfigStore::new(path);
+        let result = store.with_locked_mut_or(&snapshot, |base| {
+            let output = splice_auth_sections(base, &fresh_auth);
+            Ok((output.clone(), output))
+        });
 
-        let output = splice_auth_sections(&base, &fresh_auth);
-
-        match std::fs::write(path, &output) {
-            Ok(()) => {
+        match result {
+            Ok(output) => {
                 *self.raw_config.write() = output;
                 log::debug!("config persisted to {:?}", path);
             }
-            Err(e) => log::error!("persist: write {:?}: {e}", path),
+            Err(e) => log::error!("persist: {:?}: {e}", path),
         }
     }
 }
 
-/// Process-wide lock serialising read-modify-write cycles on the framework
-/// config file. Every component that rewrites a section of the config file
-/// (UserStore for auth sections, filesync for `[[filesync_known_clients]]`)
-/// must hold this across its read and write, otherwise one writer can clobber
-/// the other's section.
-static CONFIG_FILE_LOCK: Mutex<()> = Mutex::new(());
-
-/// Shared lock for config-file read-modify-write cycles. See [`CONFIG_FILE_LOCK`].
+/// Shared lock for config-file read-modify-write cycles.
+///
+/// Kept for compatibility; new code should use
+/// [`crate::config_store::ConfigStore`] directly.
 pub fn config_file_lock() -> &'static Mutex<()> {
-    &CONFIG_FILE_LOCK
+    crate::config_store::config_file_lock()
 }
 
 #[derive(serde::Serialize)]
@@ -653,120 +655,11 @@ fn serialize_auth_sections(users: &[UserEntry], groups: &[Group], keys: &[ApiKey
 }
 
 fn splice_auth_sections(original: &str, fresh_auth: &str) -> String {
-    const AUTH_NAMES: &[&str] = &["users", "groups", "api_keys"];
-
-    let mut before: Vec<&str> = Vec::new();
-    let mut after: Vec<&str> = Vec::new();
-    let mut found_first_auth = false;
-    let mut in_auth = false;
-
-    let mut pending: Vec<&str> = Vec::new();
-
-    for line in original.lines() {
-        let trimmed = line.trim();
-
-        let is_array_hdr =
-            trimmed.starts_with("[[") && trimmed.ends_with("]]") && !trimmed.starts_with('#');
-        let is_table_hdr =
-            trimmed.starts_with('[') && !trimmed.starts_with("[[") && !trimmed.starts_with('#');
-
-        if is_array_hdr {
-            let inner = &trimmed[2..trimmed.len() - 2];
-            let name = inner.trim().to_ascii_lowercase();
-            if AUTH_NAMES.contains(&name.as_str()) {
-                pending.clear();
-                in_auth = true;
-                found_first_auth = true;
-                continue;
-            } else {
-                in_auth = false;
-                let target = if found_first_auth {
-                    &mut after
-                } else {
-                    &mut before
-                };
-                target.extend(pending.drain(..));
-                target.push(line);
-                continue;
-            }
-        }
-
-        if is_table_hdr {
-            in_auth = false;
-            let target = if found_first_auth {
-                &mut after
-            } else {
-                &mut before
-            };
-            target.extend(pending.drain(..));
-            target.push(line);
-            continue;
-        }
-
-        if in_auth {
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                pending.push(line);
-            } else {
-                pending.clear();
-            }
-        } else {
-            let target = if found_first_auth {
-                &mut after
-            } else {
-                &mut before
-            };
-            target.extend(pending.drain(..));
-            target.push(line);
-        }
-    }
-
-    let before_str = before.join("\n");
-    let after_str = after.join("\n");
-
-    let mut out = before_str.trim_end().to_string();
-
-    if !fresh_auth.trim().is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push('\n');
-        out.push_str(fresh_auth.trim_end());
-        out.push('\n');
-    }
-
-    let after_trimmed = after_str.trim_start();
-    if !after_trimmed.is_empty() {
-        out.push('\n');
-        out.push_str(after_trimmed);
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-    } else if !out.ends_with('\n') {
-        out.push('\n');
-    }
-
-    out
-}
-
-pub enum VerifyError {
-    LegacyHash,
-
-    InvalidFormat,
-}
-
-fn is_legacy_sha256(s: &str) -> bool {
-    s.len() == 64 && !s.starts_with('$') && s.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-fn constant_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
+    crate::config_store::splice_sections(
+        original,
+        &["users", "groups", "api_keys"],
+        fresh_auth,
+    )
 }
 
 fn now_ms() -> u64 {

@@ -3,6 +3,7 @@ use crate::bus::MessageBus;
 use crate::config::{AppConfig, FrameworkConfig};
 use crate::error::CoreError;
 use crate::http::{HttpRequest, HttpResponse};
+use crate::shares::ShareStore;
 use crate::users::UserStore;
 use crossbeam_channel::bounded;
 use parking_lot::RwLock;
@@ -88,6 +89,7 @@ pub struct AppRegistry {
     config: Arc<FrameworkConfig>,
     user_store: Arc<UserStore>,
     config_path: std::path::PathBuf,
+    shares: Arc<ShareStore>,
 }
 
 impl AppRegistry {
@@ -96,6 +98,7 @@ impl AppRegistry {
         config: Arc<FrameworkConfig>,
         user_store: Arc<UserStore>,
         config_path: std::path::PathBuf,
+        shares: Arc<ShareStore>,
     ) -> Arc<Self> {
         Arc::new(Self {
             slots: RwLock::new(Vec::new()),
@@ -103,7 +106,28 @@ impl AppRegistry {
             config,
             user_store,
             config_path,
+            shares,
         })
+    }
+
+    /// The framework config file path used to build this registry.
+    pub fn config_path(&self) -> &std::path::Path {
+        &self.config_path
+    }
+
+    /// Directory containing the framework config (per-user files live under
+    /// `<config_dir>/users`). If `config_path` itself is an existing directory
+    /// it is used directly.
+    pub fn config_dir(&self) -> std::path::PathBuf {
+        if self.config_path.is_dir() {
+            self.config_path.clone()
+        } else {
+            self.config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .to_path_buf()
+        }
     }
 
     pub fn register(&self, app: Arc<dyn App>) -> Result<(), CoreError> {
@@ -125,6 +149,7 @@ impl AppRegistry {
             shutdown: stop_rx,
             auth_service: Arc::clone(&self.user_store),
             config_path: self.config_path.clone(),
+            shares: Arc::clone(&self.shares),
         };
 
         log::info!("starting app '{}' v{}", name, manifest.version);
@@ -224,6 +249,7 @@ impl AppRegistry {
             shutdown: stop_rx,
             auth_service: Arc::clone(&self.user_store),
             config_path: self.config_path.clone(),
+            shares: Arc::clone(&self.shares),
         };
 
         log::info!("starting app '{name}'");

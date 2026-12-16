@@ -65,6 +65,27 @@
                 --fs-sm: 0.8125rem;
                 --sidebar-w: 220px;
             }
+            html[data-theme="light"] {
+                --slate-1: #f4f5f7;
+                --slate-2: #ffffff;
+                --slate-3: #eef0f3;
+                --slate-4: #e3e6eb;
+                --slate-6: #d5d9e0;
+                --slate-7: #b9c0ca;
+                --slate-8: #9aa2ad;
+                --slate-9: #6e7681;
+                --slate-10: #565d67;
+                --slate-11: #3f454d;
+                --slate-12: #17191c;
+                --bh-hi: #d97a00;
+                --bh-lo: #b85f00;
+                --bh-soft: #f0a23c;
+                --bh-wash: #fff3e0;
+                --bh-ring: #d97a00;
+                --tomato-9: #c4381c;
+                --tomato-11: #a52a12;
+                --amber-11: #9a6400;
+            }
             * {
                 box-sizing: border-box;
                 margin: 0;
@@ -675,6 +696,125 @@
                 color: var(--muted);
                 font-family: var(--mono);
             }
+            #spaces-grid {
+                display: none;
+            }
+            #file-area.spaces-view #spaces-grid {
+                display: block;
+            }
+            #file-area.spaces-view #grid-container,
+            #file-area.spaces-view table {
+                display: none;
+            }
+            .space-section-title {
+                font-size: 0.68rem;
+                font-weight: 500;
+                text-transform: uppercase;
+                letter-spacing: 0.08em;
+                color: var(--muted);
+                font-family: var(--sans);
+                margin: 0.35rem 0 0.5rem;
+            }
+            .space-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+                gap: 0.75rem;
+                margin-bottom: 1rem;
+            }
+            .space-card {
+                background: var(--sf);
+                border: 1px solid var(--bd);
+                border-radius: var(--r2);
+                padding: 0.8rem;
+                cursor: pointer;
+                transition:
+                    background var(--tr),
+                    border-color var(--tr),
+                    transform var(--tr);
+            }
+            .space-card:hover {
+                background: var(--sf2);
+                border-color: var(--bd2);
+                transform: translateY(-1px);
+            }
+            .space-card-head {
+                display: flex;
+                align-items: center;
+                gap: 0.55rem;
+                min-width: 0;
+            }
+            .space-card-icon {
+                font-size: 1.65rem;
+                line-height: 1;
+                width: 2.2rem;
+                height: 2.2rem;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                background: var(--sf2);
+                border-radius: var(--r);
+                flex-shrink: 0;
+            }
+            .space-card-main {
+                min-width: 0;
+                flex: 1;
+            }
+            .space-card-name {
+                font-size: 0.82rem;
+                font-weight: 500;
+                color: var(--text);
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .space-card-meta {
+                font-size: 0.65rem;
+                color: var(--muted);
+                font-family: var(--mono);
+                margin-top: 0.2rem;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .space-role-tag,
+            .grant-role {
+                font-size: 0.6rem;
+                font-family: var(--mono);
+                text-transform: uppercase;
+                letter-spacing: 0.05em;
+                color: var(--bh-hi);
+                border: 1px solid rgba(255, 172, 28, 0.35);
+                border-radius: var(--r);
+                padding: 0.08rem 0.32rem;
+                white-space: nowrap;
+                flex-shrink: 0;
+            }
+            .space-regions {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 0.3rem;
+                margin-top: 0.55rem;
+            }
+            .space-chip {
+                background: var(--sf2);
+                border: 1px solid var(--bd);
+                border-radius: var(--r);
+                color: var(--lo);
+                font-size: 0.66rem;
+                font-family: var(--mono);
+                padding: 0.14rem 0.4rem;
+                cursor: pointer;
+            }
+            .space-chip:hover {
+                border-color: var(--bh-lo);
+                color: var(--bh-hi);
+            }
+            .space-card-actions {
+                display: flex;
+                gap: 0.35rem;
+                justify-content: flex-end;
+                margin-top: 0.55rem;
+            }
             .grid-cell .grid-actions {
                 position: absolute;
                 top: 0.25rem;
@@ -949,6 +1089,51 @@
             }
             #modal-shares .modal {
                 width: 520px;
+            }
+            #modal-share .modal {
+                width: 520px;
+            }
+            .share-tabs {
+                display: flex;
+                gap: 0.2rem;
+                border-bottom: 1px solid var(--bd);
+                margin-bottom: 0.85rem;
+            }
+            .share-tab {
+                background: none;
+                border: none;
+                border-bottom: 2px solid transparent;
+                padding: 0.42rem 0.7rem;
+                color: var(--muted);
+                cursor: pointer;
+                font-size: 0.76rem;
+                font-family: var(--sans);
+                font-weight: 500;
+            }
+            .share-tab:hover {
+                color: var(--text);
+            }
+            .share-tab.active {
+                color: var(--bh-hi);
+                border-bottom-color: var(--bh-hi);
+            }
+            .share-pane {
+                display: none;
+            }
+            .share-pane.active {
+                display: block;
+            }
+            .grant-row {
+                display: flex;
+                align-items: center;
+                gap: 0.45rem;
+                padding: 0.4rem 0.55rem;
+                background: var(--sf2);
+                border: 1px solid var(--bd);
+                border-radius: var(--r);
+                margin-bottom: 0.3rem;
+                font-size: 0.72rem;
+                flex-wrap: wrap;
             }
             .share-row {
                 display: flex;
@@ -1590,6 +1775,28 @@
             <span class="hdr-sep">/</span>
             <span class="hdr-title">Files</span>
             <span class="spacer"></span>
+            <select
+                id="share-picker"
+                onchange="onShareChange(this.value)"
+                title="Select share"
+                style="margin-right:.5rem;background:var(--sf2);color:var(--text);border:1px solid var(--bd);border-radius:4px;padding:.2rem .4rem;max-width:180px"
+            ></select>
+            <button
+                id="btn-settings"
+                class="tbtn"
+                type="button"
+                onclick="openSettingsModal()"
+                title="Preferences"
+                aria-label="Preferences"
+                style="margin-right:.4rem"
+            >
+                <span class="material-icons" aria-hidden="true">settings</span>
+            </button>
+            <span
+                id="hold-status"
+                style="display:none;margin-right:.5rem;font-size:.72rem;color:var(--warn, #ffc53d)"
+                title="Tripwire delete hold waiting for admin resolution"
+            ></span>
             <span id="search-spinner" class="material-icons" aria-hidden="true"
                 >autorenew</span
             >
@@ -1608,15 +1815,23 @@
 
         <div id="layout">
             <div id="sidebar">
-                <div class="tree-section-label">Location</div>
-                <div class="tree-item active" data-path="" onclick="navTo('')">
+                <div class="tree-section-label">Shares</div>
+                <div class="tree-item" id="nav-top" onclick="goTopLevel()">
                     <span
                         class="tree-caret material-icons tree-caret-spacer"
                         aria-hidden="true"
                         >chevron_right</span
                     >
                     <span class="material-icons tree-ic">home</span>
-                    <span class="name">Home</span>
+                    <span class="name">All shares</span>
+                </div>
+                <div id="sidebar-shares"></div>
+                <div class="tree-section-label" style="margin-top: 0.35rem">
+                    Shared with me
+                </div>
+                <div id="sidebar-shared"></div>
+                <div class="tree-section-label" style="margin-top: 0.35rem">
+                    Folders
                 </div>
                 <div id="tree-root"></div>
                 <div class="tree-section-label" style="margin-top: auto">
@@ -1853,6 +2068,7 @@
                             </thead>
                             <tbody id="file-tbody"></tbody>
                         </table>
+                        <div id="spaces-grid"></div>
                         <div id="grid-container"></div>
                         <div id="file-empty" class="empty">
                             <span
@@ -2101,44 +2317,248 @@
                         line-height: 1.5;
                     "
                 ></div>
-                <div class="modal-field">
-                    <label>Password (optional)</label>
-                    <input
-                        type="password"
-                        id="share-password"
-                        placeholder="Leave empty for public link"
-                        autocomplete="new-password"
-                    />
+                <div class="share-tabs" role="tablist">
+                    <button
+                        type="button"
+                        class="share-tab active"
+                        id="share-tab-links"
+                        role="tab"
+                        aria-selected="true"
+                        onclick="switchShareTab('links')"
+                    >
+                        Link shares
+                    </button>
+                    <button
+                        type="button"
+                        class="share-tab"
+                        id="share-tab-people"
+                        role="tab"
+                        aria-selected="false"
+                        onclick="switchShareTab('people')"
+                    >
+                        People with access
+                    </button>
                 </div>
+                <div id="share-pane-links" class="share-pane active">
+                    <div
+                        id="share-no-targets"
+                        style="
+                            display: none;
+                            color: var(--muted);
+                            font-size: 0.72rem;
+                            line-height: 1.5;
+                            margin-bottom: 0.6rem;
+                        "
+                    >
+                        Select a file or folder to create a public link. You can
+                        still review or revoke existing links below.
+                    </div>
+                    <div id="share-create-fields">
+                        <div class="modal-field">
+                            <label>Password (optional)</label>
+                            <input
+                                type="password"
+                                id="share-password"
+                                placeholder="Leave empty for public link"
+                                autocomplete="new-password"
+                            />
+                        </div>
+                        <div class="modal-field">
+                            <label>Expires after</label>
+                            <select id="share-expires">
+                                <option value="">Never</option>
+                                <option value="1">1 hour</option>
+                                <option value="24">24 hours</option>
+                                <option value="72">3 days</option>
+                                <option value="168">7 days</option>
+                                <option value="720">30 days</option>
+                            </select>
+                        </div>
+                        <div class="modal-actions">
+                            <button
+                                class="mbtn"
+                                onclick="closeModal('modal-share')"
+                            >
+                                Cancel
+                            </button>
+                            <button class="mbtn primary" onclick="doShare()">
+                                Generate Link
+                            </button>
+                        </div>
+                    </div>
+                    <div id="share-result" style="display: none">
+                        <div class="modal-field" style="margin-top: 0.65rem">
+                            <label>Share link — click to copy</label>
+                            <div
+                                class="share-url"
+                                id="share-url-display"
+                                onclick="copyShareUrl()"
+                            ></div>
+                            <div id="share-url-list"></div>
+                        </div>
+                    </div>
+                    <div
+                        style="
+                            margin-top: 0.9rem;
+                            border-top: 1px solid var(--bd);
+                            padding-top: 0.65rem;
+                        "
+                    >
+                        <div class="tree-section-label" style="padding-left: 0">
+                            Active links for this space
+                        </div>
+                        <div id="share-links-existing"></div>
+                    </div>
+                </div>
+                <div id="share-pane-people" class="share-pane">
+                    <div
+                        id="people-note"
+                        style="
+                            color: var(--muted);
+                            font-size: 0.72rem;
+                            line-height: 1.5;
+                            margin-bottom: 0.6rem;
+                        "
+                    ></div>
+                    <div
+                        id="people-list"
+                        style="
+                            max-height: 220px;
+                            overflow-y: auto;
+                            margin-bottom: 0.65rem;
+                        "
+                    ></div>
+                    <div id="people-form">
+                        <div class="modal-field">
+                            <label>Member or group</label>
+                            <input
+                                type="text"
+                                id="grant-principal"
+                                list="grant-principal-options"
+                                placeholder="username or group"
+                                autocomplete="off"
+                                autocorrect="off"
+                                autocapitalize="off"
+                            />
+                            <datalist id="grant-principal-options"></datalist>
+                        </div>
+                        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap">
+                            <div class="modal-field" style="flex: 1; min-width: 120px">
+                                <label>Type</label>
+                                <select id="grant-principal-type">
+                                    <option value="user">User</option>
+                                    <option value="group">Group</option>
+                                </select>
+                            </div>
+                            <div class="modal-field" style="flex: 1; min-width: 120px">
+                                <label>Role</label>
+                                <select id="grant-role">
+                                    <option value="viewer">Viewer</option>
+                                    <option value="editor">Editor</option>
+                                    <option value="none">None (deny)</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div class="modal-field">
+                            <label>Prefix (empty = whole share)</label>
+                            <input
+                                type="text"
+                                id="grant-prefix"
+                                placeholder="folder/subfolder"
+                                autocomplete="off"
+                                autocorrect="off"
+                                autocapitalize="off"
+                            />
+                        </div>
+                        <div class="modal-actions" style="margin-top: 0.25rem">
+                            <button
+                                type="button"
+                                class="mbtn"
+                                onclick="addGrant()"
+                            >
+                                Add / update access
+                            </button>
+                            <button
+                                type="button"
+                                class="mbtn danger"
+                                onclick="denyPerson()"
+                            >
+                                Deny this person
+                            </button>
+                        </div>
+                    </div>
+                    <div
+                        id="people-msg"
+                        style="
+                            font-size: 0.72rem;
+                            min-height: 1.1em;
+                            margin-top: 0.4rem;
+                            font-family: var(--mono);
+                        "
+                    ></div>
+                    <div class="modal-actions">
+                        <button
+                            class="mbtn primary"
+                            onclick="closeModal('modal-share')"
+                        >
+                            Close
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Settings modal -->
+        <div class="modal-overlay" id="modal-settings">
+            <div class="modal">
+                <button
+                    class="modal-close"
+                    onclick="closeModal('modal-settings')"
+                >
+                    ✕
+                </button>
+                <h3>⚙ Preferences</h3>
                 <div class="modal-field">
-                    <label>Expires after</label>
-                    <select id="share-expires">
-                        <option value="">Never</option>
-                        <option value="1">1 hour</option>
-                        <option value="24">24 hours</option>
-                        <option value="72">3 days</option>
-                        <option value="168">7 days</option>
-                        <option value="720">30 days</option>
+                    <label>Theme</label>
+                    <select id="settings-theme">
+                        <option value="dark">Dark</option>
+                        <option value="light">Light</option>
                     </select>
                 </div>
+                <div class="modal-field">
+                    <label>Default file view</label>
+                    <select id="settings-files-view">
+                        <option value="grid">Grid</option>
+                        <option value="list">List</option>
+                    </select>
+                </div>
+                <div class="modal-field">
+                    <label>Language</label>
+                    <input
+                        type="text"
+                        id="settings-language"
+                        maxlength="16"
+                        placeholder="en"
+                        autocomplete="off"
+                        autocorrect="off"
+                        autocapitalize="off"
+                    />
+                </div>
+                <div
+                    id="settings-msg"
+                    style="
+                        font-size: 0.72rem;
+                        min-height: 1.1em;
+                        font-family: var(--mono);
+                    "
+                ></div>
                 <div class="modal-actions">
-                    <button class="mbtn" onclick="closeModal('modal-share')">
+                    <button class="mbtn" onclick="closeModal('modal-settings')">
                         Cancel
                     </button>
-                    <button class="mbtn primary" onclick="doShare()">
-                        Generate Link
+                    <button class="mbtn primary" onclick="saveSettingsModal()">
+                        Save
                     </button>
-                </div>
-                <div id="share-result" style="display: none">
-                    <div class="modal-field" style="margin-top: 0.65rem">
-                        <label>Share link — click to copy</label>
-                        <div
-                            class="share-url"
-                            id="share-url-display"
-                            onclick="copyShareUrl()"
-                        ></div>
-                        <div id="share-url-list"></div>
-                    </div>
                 </div>
             </div>
         </div>
@@ -2228,6 +2648,599 @@
         </div>
 
         <script>
+            let currentShare = "";
+            let currentPrefix = "";
+            let spacesDefs = [];
+            let sharesMode = false;
+            let currentUser = null;
+            let userSettings = {
+                theme: "dark",
+                language: "en",
+                files_view: "grid",
+                notes_default_share: "",
+                notes_default_folder: "",
+            };
+            let shareModalContext = { shareId: "", prefix: "" };
+            let shareTab = "links";
+            let peopleGrants = [];
+
+            /* ── Path / share helpers ── */
+            function sanitizeRelPath(raw) {
+                if (typeof raw !== "string") return "";
+                let p = raw.trim();
+                p = p.replace(/^\/+|\/+$/g, "");
+                if (!p) return "";
+                const parts = p
+                    .split("/")
+                    .filter((seg) => seg !== "" && seg !== ".");
+                if (!parts.length) return "";
+                for (const seg of parts) {
+                    if (seg === ".bh_filesync" || seg === "..") return null;
+                    if (seg.includes("\0")) return null;
+                }
+                return parts.join("/");
+            }
+            function hasBlockedPath(path) {
+                if (typeof path !== "string") return true;
+                const parts = path.replace(/^\/+|\/+$/g, "").split("/");
+                return parts.some(
+                    (seg) =>
+                        seg === ".bh_filesync" ||
+                        seg === ".." ||
+                        seg.includes("\0"),
+                );
+            }
+            function roleCanRead(role) {
+                return role === "viewer" || role === "editor";
+            }
+            function roleCanWrite(role) {
+                return role === "editor";
+            }
+            function spaceId(share) {
+                return (share && (share.share_id || share.id)) || "";
+            }
+            function findSpace(id) {
+                if (!id) return null;
+                return (
+                    spacesDefs.find((s) => spaceId(s) === id) || null
+                );
+            }
+            function rootRoleRegion(share) {
+                if (!share) return null;
+                return (
+                    (share.regions || []).find(
+                        (r) =>
+                            (!r.prefix || r.prefix === "") &&
+                            roleCanRead(r.role),
+                    ) || null
+                );
+            }
+            function firstReadableRegion(share) {
+                if (!share) return null;
+                return (
+                    (share.regions || []).find((r) => roleCanRead(r.role)) ||
+                    null
+                );
+            }
+            function sharedWithMeEntries() {
+                const out = [];
+                for (const sh of spacesDefs) {
+                    for (const r of sh.regions || []) {
+                        if (!r || !r.prefix || !roleCanRead(r.role)) continue;
+                        out.push({
+                            id: spaceId(sh),
+                            share: sh,
+                            prefix: r.prefix,
+                            role: r.role,
+                        });
+                    }
+                }
+                return out;
+            }
+            function currentRole() {
+                if (!sharesMode) return "editor";
+                const sh = findSpace(currentShare);
+                if (!sh) return "none";
+                const p = currentPath || "";
+                let best = null;
+                let bestLen = -1;
+                for (const r of sh.regions || []) {
+                    const pref = (r.prefix || "").replace(/^\/+|\/+$/g, "");
+                    const matches =
+                        pref === "" ||
+                        p === pref ||
+                        p.startsWith(pref + "/");
+                    if (matches && pref.length > bestLen) {
+                        best = r.role || "none";
+                        bestLen = pref.length;
+                    }
+                }
+                return best || sh.role || "none";
+            }
+            function canWriteCurrent() {
+                return !sharesMode || roleCanWrite(currentRole());
+            }
+            function canManageShare(share) {
+                if (!share) return false;
+                const username = currentUser ? currentUser.username : "";
+                const isAdmin = !!(
+                    currentUser &&
+                    (currentUser.groups || []).includes("admin")
+                );
+                return isAdmin || (!!username && share.owner === username);
+            }
+            function currentUsername() {
+                return currentUser ? currentUser.username : "";
+            }
+
+            /* ── API URL wrapper: every filebrowser call carries share= and UI context prefix= ── */
+            function apiUrl(url) {
+                if (
+                    typeof url !== "string" ||
+                    !url.startsWith("/api/filebrowser/") ||
+                    url.startsWith("/api/filebrowser/spaces-defs") ||
+                    url.startsWith("/api/filebrowser/spaces") ||
+                    url.startsWith("/api/filebrowser/space-grants") ||
+                    url.startsWith("/api/filebrowser/status") ||
+                    url.startsWith("/api/filebrowser/s/")
+                ) {
+                    return url;
+                }
+                let out = url;
+                if (!/[?&]share=/.test(out)) {
+                    const sep = out.includes("?") ? "&" : "?";
+                    out +=
+                        sep + "share=" + encodeURIComponent(currentShare || "");
+                }
+                if (currentPrefix && !/[?&]prefix=/.test(out)) {
+                    out += "&prefix=" + encodeURIComponent(currentPrefix);
+                }
+                return out;
+            }
+            function apiFetch(url, opts) {
+                return window.fetch(apiUrl(url), opts);
+            }
+
+            /* ── User settings ── */
+            function applyTheme(theme) {
+                const t = theme === "light" ? "light" : "dark";
+                document.documentElement.dataset.theme = t;
+                if (document.body) {
+                    document.body.dataset.theme = t;
+                    document.body.classList.toggle("theme-light", t === "light");
+                }
+            }
+            function updateViewToggleUI() {
+                const status = document.getElementById("status-view");
+                if (status) status.textContent = viewMode.toUpperCase();
+                const btn = document.getElementById("btn-view-toggle");
+                if (btn) {
+                    const ic = viewMode === "list" ? "grid_view" : "view_list";
+                    btn.innerHTML =
+                        '<span class="material-icons" aria-hidden="true">' +
+                        ic +
+                        "</span>";
+                }
+            }
+            function applyUserSettings(settings) {
+                if (!settings) return;
+                userSettings = Object.assign({}, userSettings, settings);
+                applyTheme(userSettings.theme);
+                if (userSettings.language) {
+                    document.documentElement.lang = userSettings.language;
+                }
+                if (
+                    userSettings.files_view === "grid" ||
+                    userSettings.files_view === "list"
+                ) {
+                    viewMode = userSettings.files_view;
+                    updateViewToggleUI();
+                }
+            }
+            async function loadUserSettings() {
+                try {
+                    const r = await window.fetch("/api/auth/me/settings");
+                    if (!r.ok) return;
+                    const d = await r.json();
+                    applyUserSettings(d.settings || d);
+                } catch (_) {}
+            }
+            async function patchUserSettings(patch) {
+                try {
+                    const r = await window.fetch("/api/auth/me/settings", {
+                        method: "PATCH",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(patch),
+                    });
+                    const d = await r.json().catch(() => ({}));
+                    if (!r.ok) {
+                        return {
+                            ok: false,
+                            error: d.error || "HTTP " + r.status,
+                        };
+                    }
+                    const settings = d.settings || d;
+                    applyUserSettings(settings);
+                    return { ok: true, settings };
+                } catch (e) {
+                    return { ok: false, error: e.message };
+                }
+            }
+            function fillSettingsModal() {
+                const theme = document.getElementById("settings-theme");
+                const view = document.getElementById("settings-files-view");
+                const lang = document.getElementById("settings-language");
+                if (theme) theme.value = userSettings.theme || "dark";
+                if (view) view.value = userSettings.files_view || "grid";
+                if (lang) lang.value = userSettings.language || "en";
+            }
+            function openSettingsModal() {
+                fillSettingsModal();
+                const msg = document.getElementById("settings-msg");
+                if (msg) msg.textContent = "";
+                openModal("modal-settings");
+            }
+            async function saveSettingsModal() {
+                const msg = document.getElementById("settings-msg");
+                const theme = document.getElementById("settings-theme").value;
+                const view = document.getElementById("settings-files-view").value;
+                const language = (
+                    document.getElementById("settings-language").value || ""
+                ).trim();
+                if (msg) {
+                    msg.style.color = "var(--muted)";
+                    msg.textContent = "Saving…";
+                }
+                const res = await patchUserSettings({
+                    theme,
+                    files_view: view,
+                    language,
+                });
+                if (!res.ok) {
+                    if (msg) {
+                        msg.style.color = "var(--danger)";
+                        msg.textContent = "✗ " + (res.error || "failed");
+                    }
+                    return;
+                }
+                closeModal("modal-settings");
+                renderView();
+                setStatus("Preferences saved.");
+            }
+            async function loadCurrentUser() {
+                try {
+                    const r = await window.fetch("/api/auth/me");
+                    if (!r.ok) return;
+                    const d = await r.json();
+                    currentUser = d.user || null;
+                } catch (_) {}
+            }
+
+            /* ── Shares / top level ── */
+            async function initShares() {
+                spacesDefs = [];
+                try {
+                    const r = await window.fetch(
+                        "/api/filebrowser/spaces-defs",
+                    );
+                    if (r.ok) {
+                        const d = await r.json();
+                        spacesDefs = d.shares || [];
+                    }
+                } catch (_) {}
+                const picker = document.getElementById("share-picker");
+                if (picker) {
+                    picker.innerHTML = "";
+                    if (spacesDefs.length) {
+                        const top = document.createElement("option");
+                        top.value = "";
+                        top.textContent = "All shares";
+                        picker.appendChild(top);
+                        for (const sh of spacesDefs) {
+                            const opt = document.createElement("option");
+                            opt.value = spaceId(sh);
+                            opt.textContent = sh.name || opt.value;
+                            picker.appendChild(opt);
+                        }
+                        picker.style.display = "";
+                    } else {
+                        picker.style.display = "none";
+                    }
+                }
+                sharesMode = spacesDefs.length > 0;
+                renderSidebarShares();
+            }
+            function renderSidebarShares() {
+                const sharesEl = document.getElementById("sidebar-shares");
+                const sharedEl = document.getElementById("sidebar-shared");
+                const topEl = document.getElementById("nav-top");
+                if (topEl) {
+                    const active =
+                        sharesMode && !currentShare && !isTrashMode;
+                    topEl.classList.toggle("active", active);
+                    topEl.style.display = sharesMode ? "" : "none";
+                }
+                if (sharesEl) {
+                    if (!spacesDefs.length) {
+                        sharesEl.innerHTML = "";
+                    } else {
+                        sharesEl.innerHTML = spacesDefs
+                            .map((sh) => {
+                                const id = spaceId(sh);
+                                const active =
+                                    currentShare === id &&
+                                    !currentPrefix &&
+                                    currentPath === "" &&
+                                    !isTrashMode;
+                                const role = sh.role || "";
+                                return `<div class="tree-item${active ? " active" : ""}" data-share="${esc(id)}" onclick="openShareById('${esc(id)}')"><span class="tree-caret material-icons tree-caret-spacer" aria-hidden="true">chevron_right</span><span class="material-icons tree-ic">folder</span><span class="name">${esc(sh.name || id)}</span>${role ? `<span class="space-role-tag">${esc(role)}</span>` : ""}</div>`;
+                            })
+                            .join("");
+                    }
+                }
+                if (sharedEl) {
+                    const entries = sharedWithMeEntries();
+                    if (!entries.length) {
+                        sharedEl.innerHTML =
+                            '<div style="padding:.25rem .5rem;font-size:.68rem;color:var(--muted)">Nothing shared with you yet.</div>';
+                    } else {
+                        sharedEl.innerHTML = entries
+                            .map((e) => {
+                                const active =
+                                    currentShare === e.id &&
+                                    currentPrefix === e.prefix &&
+                                    !isTrashMode;
+                                return `<div class="tree-item${active ? " active" : ""}" onclick="openShareAt('${esc(e.id)}','${esc(e.prefix)}')"><span class="tree-caret material-icons tree-caret-spacer" aria-hidden="true">chevron_right</span><span class="material-icons tree-ic">people</span><span class="name">${esc(e.share.name || e.id)} / ${esc(e.prefix)}</span><span class="space-role-tag">${esc(e.role)}</span></div>`;
+                            })
+                            .join("");
+                    }
+                }
+            }
+            function treeBase() {
+                if (sharesMode && currentShare) return currentPrefix || "";
+                return "";
+            }
+            function renderTreeLevelForSidebar() {
+                if (sharesMode && !currentShare) {
+                    document.getElementById("tree-root").innerHTML = "";
+                    return;
+                }
+                document.getElementById("tree-root").innerHTML =
+                    renderTreeLevel(treeBase(), 0);
+            }
+            function goTopLevel() {
+                if (!sharesMode) {
+                    navTo("");
+                    return;
+                }
+                if (isSearchMode) exitSearch();
+                isTrashMode = false;
+                document
+                    .getElementById("trash-bar")
+                    .classList.remove("visible");
+                document
+                    .getElementById("btn-trash")
+                    .classList.remove("active");
+                currentShare = "";
+                currentPrefix = "";
+                currentPath = "";
+                selected.clear();
+                lastClickedPath = null;
+                allEntries = [];
+                displayEntries = [];
+                treeCache = {};
+                treeExpanded.clear();
+                clearTimeout(pendingSizePoll);
+                pendingSizePoll = null;
+                const picker = document.getElementById("share-picker");
+                if (picker) picker.value = "";
+                renderSidebarShares();
+                renderTreeLevelForSidebar();
+                renderTopLevel();
+                renderBreadcrumb("");
+                updateToolbar();
+                updateStatusSel();
+                refreshHoldStatus();
+                setStatus(
+                    spacesDefs.length
+                        ? spacesDefs.length + " space(s) available"
+                        : "No shares available",
+                );
+            }
+            function renderTopLevel() {
+                const table = document.getElementById("file-table");
+                const container = document.getElementById("grid-container");
+                const empty = document.getElementById("file-empty");
+                const spaces = document.getElementById("spaces-grid");
+                const area = document.getElementById("file-area");
+                if (table) table.style.display = "none";
+                if (container) {
+                    container.innerHTML = "";
+                    container.style.display = "none";
+                }
+                if (empty) empty.style.display = "none";
+                if (area) area.className = "spaces-view";
+                if (!spaces) return;
+                if (!spacesDefs.length) {
+                    spaces.innerHTML =
+                        '<div class="empty" style="display:block"><div class="icon">📂</div><p>No shares are available to your account.</p></div>';
+                    return;
+                }
+                let html =
+                    '<div class="space-section-title">Spaces</div><div class="space-grid">';
+                for (const sh of spacesDefs) {
+                    const id = spaceId(sh);
+                    const readable = (sh.regions || []).filter((r) =>
+                        roleCanRead(r.role),
+                    );
+                    const rootReg = rootRoleRegion(sh);
+                    const target = rootReg
+                        ? ""
+                        : readable[0]
+                          ? readable[0].prefix || ""
+                          : "";
+                    const role =
+                        sh.role ||
+                        (rootReg
+                            ? rootReg.role
+                            : readable[0]
+                              ? readable[0].role
+                              : "");
+                    const chips = readable
+                        .map(
+                            (r) =>
+                                `<span class="space-chip" onclick="event.stopPropagation();openShareAt('${esc(id)}','${esc(r.prefix || "")}')">${esc(r.prefix || "whole share")} · ${esc(r.role)}</span>`,
+                        )
+                        .join("");
+                    html += `<div class="space-card" onclick="openShareById('${esc(id)}','${esc(target)}')">
+                        <div class="space-card-head">
+                            <div class="space-card-icon">📁</div>
+                            <div class="space-card-main">
+                                <div class="space-card-name">${esc(sh.name || id)}</div>
+                                <div class="space-card-meta">${sh.owner ? "owner: " + esc(sh.owner) : "share"}${role ? " · " + esc(role) : ""}</div>
+                            </div>
+                        </div>
+                        <div class="space-regions">${chips}</div>
+                        <div class="space-card-actions">
+                            <button type="button" class="row-btn" onclick="event.stopPropagation();openAccessModal('${esc(id)}','${esc(target)}')">People</button>
+                            <button type="button" class="row-btn" onclick="event.stopPropagation();openShareById('${esc(id)}','${esc(target)}')">Open</button>
+                        </div>
+                    </div>`;
+                }
+                html += "</div>";
+                const shared = sharedWithMeEntries();
+                if (shared.length) {
+                    html +=
+                        '<div class="space-section-title">Shared with me</div><div class="space-grid">';
+                    for (const e of shared) {
+                        html += `<div class="space-card" onclick="openShareAt('${esc(e.id)}','${esc(e.prefix)}')">
+                            <div class="space-card-head">
+                                <div class="space-card-icon">📂</div>
+                                <div class="space-card-main">
+                                    <div class="space-card-name">${esc(e.share.name || e.id)} / ${esc(e.prefix)}</div>
+                                    <div class="space-card-meta">shared prefix · ${esc(e.role)}</div>
+                                </div>
+                            </div>
+                        </div>`;
+                    }
+                    html += "</div>";
+                }
+                spaces.innerHTML = html;
+            }
+            function openShareById(id, prefix) {
+                openShare(id, prefix || "", undefined);
+            }
+            function openShareAt(id, prefix) {
+                const pfx = sanitizeRelPath(prefix || "");
+                if (pfx === null) {
+                    setStatus("Blocked path");
+                    return;
+                }
+                openShare(id, pfx, pfx);
+            }
+            function openShare(shareId, prefix, path) {
+                const sh = findSpace(shareId);
+                if (!sh) {
+                    setStatus("Share not found");
+                    return;
+                }
+                let pfx = sanitizeRelPath(prefix || "");
+                if (pfx === null) {
+                    setStatus("Blocked path");
+                    return;
+                }
+                let rel;
+                if (path === undefined || path === null) {
+                    if (pfx) {
+                        rel = pfx;
+                    } else if (rootRoleRegion(sh)) {
+                        rel = "";
+                    } else {
+                        const r = firstReadableRegion(sh);
+                        if (!r) {
+                            setStatus("No access to this share.");
+                            return;
+                        }
+                        pfx = sanitizeRelPath(r.prefix || "") || "";
+                        rel = pfx;
+                    }
+                } else {
+                    rel = sanitizeRelPath(path);
+                    if (rel === null) {
+                        setStatus("Blocked path");
+                        return;
+                    }
+                    if (pfx && rel !== pfx && !rel.startsWith(pfx + "/")) {
+                        setStatus("Path is outside the shared prefix.");
+                        return;
+                    }
+                }
+                if (isSearchMode) exitSearch();
+                isTrashMode = false;
+                document
+                    .getElementById("trash-bar")
+                    .classList.remove("visible");
+                document
+                    .getElementById("btn-trash")
+                    .classList.remove("active");
+                currentShare = shareId;
+                currentPrefix = pfx;
+                currentPath = rel;
+                selected.clear();
+                lastClickedPath = null;
+                treeCache = {};
+                treeExpanded.clear();
+                allEntries = [];
+                displayEntries = [];
+                const picker = document.getElementById("share-picker");
+                if (picker) picker.value = shareId;
+                renderSidebarShares();
+                refreshHoldStatus();
+                navTo(rel);
+            }
+            async function refreshHoldStatus() {
+                const el = document.getElementById("hold-status");
+                if (!el) return;
+                if (!currentShare) {
+                    el.style.display = "none";
+                    return;
+                }
+                try {
+                    const r = await window.fetch(
+                        "/api/filesync/spaces/" +
+                            encodeURIComponent(currentShare) +
+                            "/holds",
+                    );
+                    if (!r.ok) {
+                        el.style.display = "none";
+                        return;
+                    }
+                    const d = await r.json();
+                    const holds = d.holds || [];
+                    if (holds.length) {
+                        const total = holds.reduce(
+                            (n, h) => n + (h.count || 0),
+                            0,
+                        );
+                        el.textContent =
+                            "⏸ " +
+                            total +
+                            " delete(s) held — waiting for admin";
+                        el.style.display = "inline";
+                    } else {
+                        el.style.display = "none";
+                    }
+                } catch (_) {
+                    el.style.display = "none";
+                }
+            }
+            function onShareChange(value) {
+                if (!value) {
+                    goTopLevel();
+                    return;
+                }
+                openShareById(value);
+            }
             let currentPath = "",
                 allEntries = [],
                 allSearchResults = [],
@@ -2377,12 +3390,24 @@
 
             async function init() {
                 updateHiddenToggleUI();
-                await navTo("");
+                await loadCurrentUser();
+                await loadUserSettings();
+                updateViewToggleUI();
+                await initShares();
+                if (sharesMode) {
+                    goTopLevel();
+                } else {
+                    await navTo("");
+                }
                 setupDrop();
                 setupKeyboard();
                 initMonaco();
             }
             async function navTo(path) {
+                if (sharesMode && !currentShare) {
+                    goTopLevel();
+                    return;
+                }
                 if (isSearchMode) exitSearch();
                 isTrashMode = false;
                 document
@@ -2391,14 +3416,31 @@
                 document
                     .getElementById("btn-trash")
                     .classList.remove("active");
-                currentPath = path;
+                const clean = sanitizeRelPath(path);
+                if (clean === null) {
+                    setStatus("Blocked path");
+                    return;
+                }
+                let target = clean;
+                if (currentPrefix) {
+                    if (!target) target = currentPrefix;
+                    if (
+                        target !== currentPrefix &&
+                        !target.startsWith(currentPrefix + "/")
+                    ) {
+                        setStatus("Path is outside the shared prefix.");
+                        return;
+                    }
+                }
+                currentPath = target;
                 selected.clear();
                 lastClickedPath = null;
+                renderSidebarShares();
+                renderBreadcrumb(target);
                 updateToolbar();
                 updateStatusSel();
-                await loadDir(path);
-                renderBreadcrumb(path);
-                await updateTree(path);
+                await loadDir(target);
+                await updateTree(target);
                 // Close sidebar on mobile after navigation
                 if (window.innerWidth <= 768) closeSidebar();
             }
@@ -2421,11 +3463,21 @@
             async function loadDir(path) {
                 setStatus("Loading…");
                 try {
-                    const r = await fetch(
+                    const r = await apiFetch(
                         "/api/filebrowser/ls?path=" + encodeURIComponent(path),
                     );
                     if (!r.ok) {
                         const d = await r.json().catch(() => ({}));
+                        if (
+                            !sharesMode &&
+                            !currentShare &&
+                            (r.status === 403 || r.status === 404)
+                        ) {
+                            sharesMode = true;
+                            renderSidebarShares();
+                            goTopLevel();
+                            return;
+                        }
                         setStatus("Error: " + (d.error || r.status));
                         return;
                     }
@@ -2493,8 +3545,12 @@
                 renderView();
             }
             function applyHiddenFilter(entries) {
-                if (showHidden) return entries;
-                return entries.filter((e) => !e.name.startsWith("."));
+                return entries.filter((e) => {
+                    if (e.name === ".bh_filesync") return false;
+                    if (hasBlockedPath(e.path || e.name || "")) return false;
+                    if (showHidden) return true;
+                    return !e.name.startsWith(".");
+                });
             }
             function updateHiddenToggleUI() {
                 const btn = document.getElementById("btn-hidden-toggle");
@@ -2551,6 +3607,10 @@
                 document
                     .getElementById("trash-bar")
                     .classList.remove("visible");
+                if (sharesMode && !currentShare && !isSearchMode) {
+                    renderTopLevel();
+                    return;
+                }
                 if (viewMode === "grid") renderGrid();
                 else renderTable();
             }
@@ -2609,7 +3669,7 @@
                         const thumbOrIcon = IMAGE_EXTS.has(
                             (e.ext || "").toLowerCase(),
                         )
-                            ? `<img class="grid-thumb" src="/api/filebrowser/thumb?path=${encodeURIComponent(e.path)}" loading="lazy" onerror="this.replaceWith(makeGridIcon('${esc(fileIcon(e))}'))">`
+                            ? `<img class="grid-thumb" src="${apiUrl(`/api/filebrowser/thumb?path=${encodeURIComponent(e.path)}`)}" loading="lazy" onerror="this.replaceWith(makeGridIcon('${esc(fileIcon(e))}'))">`
                             : `<div class="grid-icon">${fileIcon(e)}</div>`;
                         return `<div class="grid-cell ${sel}" data-path="${esc(e.path)}" onclick="rowClick(event,'${esc(e.path)}')" ondblclick="openEntry('${esc(e.path)}',${e.is_dir})" oncontextmenu="event.preventDefault();showCtxMenu(event,'${esc(e.path)}',${e.is_dir})"><input type="checkbox" class="grid-check" ${checked} onclick="checkboxClick(event,'${esc(e.path)}')" aria-label="Select ${esc(e.name)}">${thumbOrIcon}<div class="grid-name ${e.is_dir ? "dir-name" : ""}">${esc(e.name)}</div><div class="grid-meta">${e.is_dir ? "folder • " + (e.size_pending ? "…" : fmtSize(e.total_size ?? e.size)) + (!e.size_pending && e.file_count != null ? " • " + e.file_count + " files" : "") : fmtSize(e.size)}</div></div>`;
                     })
@@ -2624,14 +3684,10 @@
             }
             function toggleView() {
                 viewMode = viewMode === "list" ? "grid" : "list";
-                document.getElementById("status-view").textContent =
-                    viewMode.toUpperCase();
-                const ic = viewMode === "list" ? "grid_view" : "view_list";
-                document.getElementById("btn-view-toggle").innerHTML =
-                    '<span class="material-icons" aria-hidden="true">' +
-                    ic +
-                    "</span>";
+                updateViewToggleUI();
+                userSettings.files_view = viewMode;
                 renderView();
+                patchUserSettings({ files_view: viewMode });
             }
             function rowClick(event, path) {
                 if (isTrashMode) {
@@ -2783,7 +3839,10 @@
                 const trashBtn = document.getElementById("btn-trash");
                 if (trashBtn)
                     trashBtn.classList.toggle("active", isTrashMode);
-                if (isTrashMode) {
+                if (
+                    isTrashMode ||
+                    (sharesMode && !currentShare)
+                ) {
                     document.getElementById("btn-upload").disabled = true;
                     document.getElementById("btn-mkdir").disabled = true;
                     document.getElementById("btn-open").disabled = true;
@@ -2791,17 +3850,21 @@
                     document.getElementById("btn-copy").disabled = true;
                     document.getElementById("btn-share").disabled = true;
                     document.getElementById("btn-delete").disabled = true;
+                    if (trashBtn)
+                        trashBtn.disabled = sharesMode && !currentShare;
                     return;
                 }
-                document.getElementById("btn-upload").disabled = false;
-                document.getElementById("btn-mkdir").disabled = false;
+                if (trashBtn) trashBtn.disabled = false;
+                const writable = canWriteCurrent();
+                document.getElementById("btn-upload").disabled = !writable;
+                document.getElementById("btn-mkdir").disabled = !writable;
                 const h = selected.size > 0;
                 const one = selected.size === 1;
                 document.getElementById("btn-open").disabled = !one;
                 document.getElementById("btn-download").disabled = !h;
-                document.getElementById("btn-copy").disabled = !h;
-                document.getElementById("btn-share").disabled = !h;
-                document.getElementById("btn-delete").disabled = !h;
+                document.getElementById("btn-copy").disabled = !h || !writable;
+                document.getElementById("btn-share").disabled = !h || !writable;
+                document.getElementById("btn-delete").disabled = !h || !writable;
             }
             function updateStatusSel() {
                 const el = document.getElementById("status-sel");
@@ -2813,6 +3876,10 @@
                               trashEntries.length +
                               " selected"
                             : trashEntries.length + " in trash";
+                    return;
+                }
+                if (sharesMode && !currentShare) {
+                    el.textContent = "";
                     return;
                 }
                 el.textContent =
@@ -2862,8 +3929,9 @@
                     .map((e) => e.path);
                 lightboxIdx = lightboxList.indexOf(path);
                 const ext = (path.split(".").pop() || "").toLowerCase();
-                const url =
-                    "/api/filebrowser/preview?path=" + encodeURIComponent(path);
+                const url = apiUrl(
+                    "/api/filebrowser/preview?path=" + encodeURIComponent(path),
+                );
                 const name = path.split("/").pop();
                 document.getElementById("lightbox-name").textContent = name;
                 document.getElementById("lightbox-img").style.display = "none";
@@ -2935,12 +4003,13 @@
             async function openEditor(path, force = false) {
                 setStatus("Loading file…");
                 try {
-                    const url =
+                    const url = apiUrl(
                         "/api/filebrowser/read?path=" +
-                        encodeURIComponent(path) +
-                        (force ? "&force=1" : "");
+                            encodeURIComponent(path) +
+                            (force ? "&force=1" : ""),
+                    );
                     editorForced = force;
-                    const r = await fetch(url);
+                    const r = await apiFetch(url);
                     const d = await r.json();
                     if (!r.ok) {
                         setStatus("Cannot open: " + (d.error || r.status));
@@ -3022,7 +4091,7 @@
                 document.getElementById("editor-status").textContent =
                     "Saving…";
                 try {
-                    const r = await fetch("/api/filebrowser/write", {
+                    const r = await apiFetch("/api/filebrowser/write", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({
@@ -3077,6 +4146,10 @@
             }
             async function doSearch(q) {
                 if (!q) return;
+                if (sharesMode && !currentShare) {
+                    setStatus("Open a space before searching.");
+                    return;
+                }
                 if (isTrashMode) {
                     isTrashMode = false;
                     document
@@ -3099,7 +4172,7 @@
                     .classList.add("search-mode");
                 setStatus('Searching "' + q + '"…');
                 try {
-                    const r = await fetch(
+                    const r = await apiFetch(
                         `/api/filebrowser/search?path=${encodeURIComponent(currentPath)}&q=${encodeURIComponent(q)}&max_results=300`,
                     );
                     const d = await r.json();
@@ -3145,7 +4218,33 @@
             function renderBreadcrumb(path) {
                 const bc = document.getElementById("breadcrumb");
                 if (isTrashMode) {
-                    bc.innerHTML = `<span class="crumb" onclick="navTo('')">home</span><span class="crumb-sep">/</span><span class="crumb last">Trash</span>`;
+                    const sh = sharesMode && currentShare ? findSpace(currentShare) : null;
+                    if (sharesMode && currentShare) {
+                        const target = currentPrefix || "";
+                        bc.innerHTML = `<span class="crumb" onclick="navTo('${esc(target)}')">${esc((sh && sh.name) || currentShare)}</span><span class="crumb-sep">/</span><span class="crumb last">Trash</span>`;
+                    } else {
+                        bc.innerHTML = `<span class="crumb" onclick="navTo('')">home</span><span class="crumb-sep">/</span><span class="crumb last">Trash</span>`;
+                    }
+                    return;
+                }
+                if (sharesMode && !currentShare) {
+                    bc.innerHTML = '<span class="crumb last">All shares</span>';
+                    return;
+                }
+                if (sharesMode && currentShare) {
+                    const sh = findSpace(currentShare);
+                    const spaceName = (sh && sh.name) || currentShare;
+                    const base = currentPrefix || "";
+                    const parts = path ? path.split("/") : [];
+                    let html = `<span class="crumb ${parts.length === 0 ? "last" : ""}" onclick="navTo('${esc(base)}')">${esc(spaceName)}</span>`;
+                    let built = "";
+                    parts.forEach((p, i) => {
+                        built += (built ? "/" : "") + p;
+                        const cur = built;
+                        const isLast = i === parts.length - 1;
+                        html += `<span class="crumb-sep">/</span><span class="crumb ${isLast ? "last" : ""}" onclick="navTo('${esc(cur)}')">${esc(p)}</span>`;
+                    });
+                    bc.innerHTML = html;
                     return;
                 }
                 const parts = path ? path.split("/") : [];
@@ -3162,7 +4261,7 @@
             async function ensureTreeLoaded(path) {
                 if (treeCache[path] !== undefined) return treeCache[path];
                 try {
-                    const r = await fetch(
+                    const r = await apiFetch(
                         "/api/filebrowser/ls?path=" + encodeURIComponent(path),
                     );
                     if (!r.ok) {
@@ -3171,7 +4270,12 @@
                     }
                     const d = await r.json();
                     treeCache[path] = (d.entries || [])
-                        .filter((e) => e.is_dir)
+                        .filter(
+                            (e) =>
+                                e.is_dir &&
+                                e.name !== ".bh_filesync" &&
+                                !hasBlockedPath(e.path || e.name || ""),
+                        )
                         .sort((a, b) => a.name.localeCompare(b.name));
                     return treeCache[path];
                 } catch (_) {
@@ -3192,7 +4296,10 @@
             }
             function renderTreeLevel(parentPath, depth) {
                 const dirs = (treeCache[parentPath] || []).filter(
-                    (e) => showHidden || !e.name.startsWith("."),
+                    (e) =>
+                        e.name !== ".bh_filesync" &&
+                        !hasBlockedPath(e.path || e.name || "") &&
+                        (showHidden || !e.name.startsWith(".")),
                 );
                 return dirs
                     .map((e) => {
@@ -3215,22 +4322,34 @@
                     .join("");
             }
             function renderSidebarTree() {
+                if (sharesMode && !currentShare) {
+                    document.getElementById("tree-root").innerHTML = "";
+                    return;
+                }
                 document.getElementById("tree-root").innerHTML =
-                    renderTreeLevel("", 0);
+                    renderTreeLevel(treeBase(), 0);
             }
             async function updateTree(activePath) {
+                if (sharesMode && !currentShare) {
+                    renderSidebarTree();
+                    return;
+                }
+                const base = sharesMode && currentShare ? treeBase() : "";
                 if (activePath) {
+                    const baseParts = base ? base.split("/") : [];
                     const parts = activePath.split("/");
                     let built = "";
-                    for (let i = 0; i < parts.length - 1; i++) {
-                        built = built ? built + "/" + parts[i] : parts[i];
+                    for (let i = baseParts.length; i < parts.length - 1; i++) {
+                        built = parts.slice(0, i + 1).join("/");
                         treeExpanded.add(built);
                         await ensureTreeLoaded(built);
                     }
-                    treeExpanded.add(activePath);
-                    await ensureTreeLoaded(activePath);
+                    if (activePath !== base) {
+                        treeExpanded.add(activePath);
+                        await ensureTreeLoaded(activePath);
+                    }
                 }
-                await ensureTreeLoaded("");
+                await ensureTreeLoaded(base);
                 renderSidebarTree();
             }
             function toggleProps() {
@@ -3255,7 +4374,7 @@
                 }
                 const ext = (e.ext || "").toLowerCase();
                 const isImg = IMAGE_EXTS.has(ext);
-                p.innerHTML = `<div class="prop-title">Properties</div>${isImg ? `<img src="/api/filebrowser/thumb?path=${encodeURIComponent(e.path)}" style="width:100%;border-radius:4px;border:1px solid var(--bd);margin:.25rem 0" onerror="this.remove()">` : `<div class="prop-icon">${fileIcon(e)}</div>`}<div class="prop-name">${esc(e.name)}</div><div class="prop-row"><div class="prop-lbl">Type</div><div class="prop-val">${e.is_dir ? "Folder" : (e.ext || "—").toUpperCase()}</div></div><div class="prop-row"><div class="prop-lbl">Size</div><div class="prop-val">${e.is_dir ? (e.size_pending ? "… (calculating)" : fmtSize(e.total_size ?? e.size)) : fmtSize(e.size)}</div></div>${e.is_dir && e.file_count != null ? `<div class="prop-row"><div class="prop-lbl">Files</div><div class="prop-val">${e.file_count}</div></div>` : ""}<div class="prop-row"><div class="prop-lbl">Modified</div><div class="prop-val">${fmtDate(e.mtime)}</div></div><div class="prop-row"><div class="prop-lbl">Path</div><div class="prop-val">${esc(e.path)}</div></div><div class="prop-actions">${canPreview(e) ? `<button class="prop-btn accent" onclick="openEntry('${esc(e.path)}',${e.is_dir})">⊙ Open / Preview</button>` : ""}<button class="prop-btn" onclick="downloadFile('${esc(e.path)}')">⬇ Download</button><button class="prop-btn" onclick="quickShare('${esc(e.path)}')">⬡ Share</button><button class="prop-btn" onclick="startRename('${esc(e.path)}','${esc(e.name)}')">✎ Rename</button><button class="prop-btn danger" onclick="deleteSingle('${esc(e.path)}')">✕ Delete</button></div>`;
+                p.innerHTML = `<div class="prop-title">Properties</div>${isImg ? `<img src="${apiUrl(`/api/filebrowser/thumb?path=${encodeURIComponent(e.path)}`)}" style="width:100%;border-radius:4px;border:1px solid var(--bd);margin:.25rem 0" onerror="this.remove()">` : `<div class="prop-icon">${fileIcon(e)}</div>`}<div class="prop-name">${esc(e.name)}</div><div class="prop-row"><div class="prop-lbl">Type</div><div class="prop-val">${e.is_dir ? "Folder" : (e.ext || "—").toUpperCase()}</div></div><div class="prop-row"><div class="prop-lbl">Size</div><div class="prop-val">${e.is_dir ? (e.size_pending ? "… (calculating)" : fmtSize(e.total_size ?? e.size)) : fmtSize(e.size)}</div></div>${e.is_dir && e.file_count != null ? `<div class="prop-row"><div class="prop-lbl">Files</div><div class="prop-val">${e.file_count}</div></div>` : ""}<div class="prop-row"><div class="prop-lbl">Modified</div><div class="prop-val">${fmtDate(e.mtime)}</div></div><div class="prop-row"><div class="prop-lbl">Path</div><div class="prop-val">${esc(e.path)}</div></div><div class="prop-actions">${canPreview(e) ? `<button class="prop-btn accent" onclick="openEntry('${esc(e.path)}',${e.is_dir})">⊙ Open / Preview</button>` : ""}<button class="prop-btn" onclick="downloadFile('${esc(e.path)}')">⬇ Download</button><button class="prop-btn" onclick="quickShare('${esc(e.path)}')">⬡ Share</button><button class="prop-btn" onclick="startRename('${esc(e.path)}','${esc(e.name)}')">✎ Rename</button><button class="prop-btn danger" onclick="deleteSingle('${esc(e.path)}')">✕ Delete</button></div>`;
             }
             function openUpload() {
                 document.getElementById("file-input").click();
@@ -3268,6 +4387,7 @@
                 bar.style.width = "0%";
                 let done = 0;
                 for (const file of files) {
+                    if (file.name === ".bh_filesync") continue;
                     setStatus(
                         `Uploading ${file.name} (${done + 1}/${files.length})…`,
                     );
@@ -3276,7 +4396,9 @@
                             const xhr = new XMLHttpRequest();
                             xhr.open(
                                 "POST",
-                                `/api/filebrowser/upload?dir=${encodeURIComponent(currentPath)}&name=${encodeURIComponent(file.name)}`,
+                                apiUrl(
+                                    `/api/filebrowser/upload?dir=${encodeURIComponent(currentPath)}&name=${encodeURIComponent(file.name)}`,
+                                ),
                             );
                             xhr.upload.onprogress = (ev) => {
                                 if (ev.lengthComputable) {
@@ -3337,10 +4459,20 @@
             async function doMkdir() {
                 const name = document.getElementById("mkdir-name").value.trim();
                 if (!name) return;
+                if (
+                    name === "." ||
+                    name === ".." ||
+                    name === ".bh_filesync" ||
+                    name.includes("/") ||
+                    name.includes("\0")
+                ) {
+                    setStatus("Invalid folder name.");
+                    return;
+                }
                 const path = currentPath ? currentPath + "/" + name : name;
                 closeModal("modal-mkdir");
                 try {
-                    const r = await fetch("/api/filebrowser/mkdir", {
+                    const r = await apiFetch("/api/filebrowser/mkdir", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ path }),
@@ -3356,14 +4488,14 @@
                 }
             }
             function downloadFile(path) {
-                window.location =
-                    "/api/filebrowser/download?path=" +
-                    encodeURIComponent(path);
+                window.location = apiUrl(
+                    "/api/filebrowser/download?path=" + encodeURIComponent(path),
+                );
             }
             async function downloadZip(paths) {
                 setStatus("Preparing zip (" + paths.length + " items)…");
                 try {
-                    const r = await fetch("/api/filebrowser/download-zip", {
+                    const r = await apiFetch("/api/filebrowser/download-zip", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ paths }),
@@ -3427,7 +4559,7 @@
             async function doDelete(paths) {
                 if (!paths.length) return;
                 try {
-                    const r = await fetch("/api/filebrowser/batch-delete", {
+                    const r = await apiFetch("/api/filebrowser/batch-delete", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ paths }),
@@ -3438,7 +4570,7 @@
                         let failed = 0;
                         for (const p of paths) {
                             try {
-                                const r2 = await fetch(
+                                const r2 = await apiFetch(
                                     "/api/filebrowser/delete?path=" +
                                         encodeURIComponent(p),
                                     { method: "DELETE" },
@@ -3497,7 +4629,7 @@
                 const to = dir ? dir + "/" + newName : newName;
                 closeModal("modal-rename");
                 try {
-                    const r = await fetch("/api/filebrowser/rename", {
+                    const r = await apiFetch("/api/filebrowser/rename", {
                         method: "POST",
                         headers: { "Content-Type": "application/json" },
                         body: JSON.stringify({ from: renameFrom, to }),
@@ -3567,7 +4699,7 @@
                 closeModal("modal-copy");
                 try {
                     if (copyPaths.length > 1) {
-                        const r = await fetch("/api/filebrowser/batch-copy", {
+                        const r = await apiFetch("/api/filebrowser/batch-copy", {
                             method: "POST",
                             headers: { "Content-Type": "application/json" },
                             body: JSON.stringify({
@@ -3592,7 +4724,7 @@
                         );
                     } else {
                         if (!to || !copyFrom) return;
-                        const r = await fetch("/api/filebrowser/copy", {
+                        const r = await apiFetch("/api/filebrowser/copy", {
                             method: "POST",
                             headers: { "Content-Type": "application/json" },
                             body: JSON.stringify({ from: copyFrom, to }),
@@ -3627,6 +4759,13 @@
                 if (!selected.size) return;
                 shareTargets = [...selected];
                 shareTarget = shareTargets.length === 1 ? shareTargets[0] : null;
+                shareModalContext = {
+                    shareId: currentShare || "",
+                    prefix:
+                        shareTargets.length === 1
+                            ? shareTargets[0]
+                            : currentPath,
+                };
                 const title = document.getElementById("share-title");
                 title.textContent =
                     shareTargets.length === 1
@@ -3648,7 +4787,350 @@
                 document.getElementById("share-url-display").style.display =
                     "";
                 document.getElementById("share-url-list").innerHTML = "";
+                document.getElementById("share-create-fields").style.display =
+                    "";
+                document.getElementById("share-no-targets").style.display =
+                    "none";
+                const gp = document.getElementById("grant-prefix");
+                if (gp) gp.value = shareModalContext.prefix || "";
+                const pm = document.getElementById("people-msg");
+                if (pm) pm.textContent = "";
                 openModal("modal-share");
+                switchShareTab("links");
+            }
+            function openAccessModal(shareId, prefix) {
+                const sh = findSpace(shareId);
+                if (!sh) return;
+                const pfx = sanitizeRelPath(prefix || "");
+                if (pfx === null) {
+                    setStatus("Blocked path");
+                    return;
+                }
+                shareTargets = [];
+                shareTarget = null;
+                shareModalContext = { shareId, prefix: pfx };
+                document.getElementById("share-title").textContent =
+                    "⬡ Sharing & access";
+                document.getElementById("share-sources").textContent =
+                    (sh.name || shareId) +
+                    (pfx ? " / " + pfx : " / whole share");
+                document.getElementById("share-password").value = "";
+                document.getElementById("share-expires").value = "";
+                document.getElementById("share-result").style.display = "none";
+                document.getElementById("share-url-display").textContent = "";
+                document.getElementById("share-url-display").style.display =
+                    "";
+                document.getElementById("share-url-list").innerHTML = "";
+                document.getElementById("share-create-fields").style.display =
+                    "none";
+                document.getElementById("share-no-targets").style.display = "";
+                const gp = document.getElementById("grant-prefix");
+                if (gp) gp.value = pfx;
+                const pm = document.getElementById("people-msg");
+                if (pm) pm.textContent = "";
+                openModal("modal-share");
+                switchShareTab("people");
+            }
+            function switchShareTab(tab) {
+                shareTab = tab === "people" ? "people" : "links";
+                const links = shareTab === "links";
+                const linksTab = document.getElementById("share-tab-links");
+                const peopleTab = document.getElementById("share-tab-people");
+                const linksPane = document.getElementById("share-pane-links");
+                const peoplePane =
+                    document.getElementById("share-pane-people");
+                if (linksTab) {
+                    linksTab.classList.toggle("active", links);
+                    linksTab.setAttribute("aria-selected", String(links));
+                }
+                if (peopleTab) {
+                    peopleTab.classList.toggle("active", !links);
+                    peopleTab.setAttribute(
+                        "aria-selected",
+                        String(!links),
+                    );
+                }
+                if (linksPane) linksPane.classList.toggle("active", links);
+                if (peoplePane) peoplePane.classList.toggle("active", !links);
+                if (links) loadShareLinksForModal();
+                else loadPeopleAccess();
+            }
+            async function loadShareLinksForModal() {
+                const el = document.getElementById("share-links-existing");
+                if (!el) return;
+                const sid = shareModalContext.shareId || "";
+                el.innerHTML =
+                    '<div style="color:var(--muted);font-size:.72rem">Loading links…</div>';
+                try {
+                    const r = await apiFetch("/api/filebrowser/shares");
+                    if (!r.ok) {
+                        el.innerHTML =
+                            '<div style="color:var(--muted);font-size:.72rem">Could not load links.</div>';
+                        return;
+                    }
+                    const d = await r.json();
+                    let shares = d.shares || [];
+                    if (sid) shares = shares.filter((s) => s.share_id === sid);
+                    if (!shares.length) {
+                        el.innerHTML =
+                            '<div style="color:var(--muted);font-size:.72rem">No links for this share yet.</div>';
+                        return;
+                    }
+                    el.innerHTML = shares
+                        .map((s) => {
+                            const token = esc(s.token);
+                            const pathLabel = s.prefix || s.path || s.name || "";
+                            return `<div class="share-row"><span style="font-size:.9rem">${s.is_dir ? "⬡" : "▤"}</span><div class="share-info"><div class="share-path">${esc(pathLabel)}</div><div class="share-token">${location.origin}/s/${token}${s.password_protected ? " 🔒" : ""}${s.expires_ms ? ` · exp ${new Date(s.expires_ms).toLocaleDateString()}` : " · no expiry"} · ${s.download_count || 0} dl</div></div><button class="row-btn" onclick="navigator.clipboard.writeText('${location.origin}/s/${token}').then(()=>setStatus('Copied!'))">⎘</button><button class="row-btn" style="color:var(--danger)" onclick="revokeShareFromModal('${token}')">✕</button></div>`;
+                        })
+                        .join("");
+                } catch (e) {
+                    el.innerHTML = `<div style="color:var(--danger);font-size:.72rem">${esc(e.message)}</div>`;
+                }
+            }
+            async function revokeShareFromModal(token) {
+                try {
+                    const r = await apiFetch(
+                        "/api/filebrowser/share?token=" +
+                            encodeURIComponent(token),
+                        { method: "DELETE" },
+                    );
+                    if (!r.ok) {
+                        setStatus("Revoke failed");
+                        return;
+                    }
+                    await loadShareLinksForModal();
+                    if (
+                        document
+                            .getElementById("modal-shares")
+                            .classList.contains("open")
+                    ) {
+                        await loadShares();
+                    }
+                    setStatus("Link revoked.");
+                } catch (e) {
+                    setStatus("Error: " + e.message);
+                }
+            }
+            function peopleShareId() {
+                return shareModalContext.shareId || currentShare || "";
+            }
+            function setPeopleMsg(msg, isErr) {
+                const el = document.getElementById("people-msg");
+                if (!el) return;
+                el.style.color = isErr ? "var(--danger)" : "var(--muted)";
+                el.textContent = msg || "";
+            }
+            async function loadGrantPrincipalOptions() {
+                const dl = document.getElementById("grant-principal-options");
+                if (!dl) return;
+                try {
+                    const [ur, gr] = await Promise.all([
+                        window.fetch("/api/core/users"),
+                        window.fetch("/api/core/groups"),
+                    ]);
+                    const seen = new Set();
+                    const opts = [];
+                    if (ur.ok) {
+                        const d = await ur.json();
+                        for (const u of d.users || []) {
+                            if (u.username && !seen.has(u.username)) {
+                                seen.add(u.username);
+                                opts.push(
+                                    `<option value="${esc(u.username)}">user</option>`,
+                                );
+                            }
+                        }
+                    }
+                    if (gr.ok) {
+                        const d = await gr.json();
+                        for (const g of d.groups || []) {
+                            if (g.name && !seen.has(g.name)) {
+                                seen.add(g.name);
+                                opts.push(
+                                    `<option value="${esc(g.name)}">group</option>`,
+                                );
+                            }
+                        }
+                    }
+                    dl.innerHTML = opts.join("");
+                } catch (_) {}
+            }
+            async function loadPeopleAccess() {
+                const note = document.getElementById("people-note");
+                const list = document.getElementById("people-list");
+                const form = document.getElementById("people-form");
+                if (!note || !list || !form) return;
+                setPeopleMsg("", false);
+                const sid = peopleShareId();
+                const share = findSpace(sid);
+                if (!sid || !share) {
+                    note.textContent =
+                        "People access is only available for configured shares.";
+                    list.innerHTML = "";
+                    form.style.display = "none";
+                    return;
+                }
+                const canManage = canManageShare(share);
+                loadGrantPrincipalOptions();
+                if (!canManage) {
+                    note.textContent =
+                        "Read-only view — only the share owner or an admin can change who has access.";
+                    form.style.display = "none";
+                    const regions = (share.regions || [])
+                        .map(
+                            (r) =>
+                                `<div class="grant-row"><div style="min-width:0;flex:1"><div class="share-path" style="color:var(--text)">${esc(r.prefix || "(whole share)")}</div><div class="share-token">your access</div></div><span class="grant-role">${esc(r.role)}</span></div>`,
+                        )
+                        .join("");
+                    list.innerHTML =
+                        regions ||
+                        '<div style="color:var(--muted);font-size:.72rem">No access grants visible.</div>';
+                    return;
+                }
+                form.style.display = "";
+                note.textContent =
+                    "Grant viewer or editor access to a user or group, or explicitly deny a user at this prefix. The longest matching prefix wins; a direct user rule beats group rules.";
+                list.innerHTML =
+                    '<div style="color:var(--muted);font-size:.72rem">Loading grants…</div>';
+                try {
+                    const r = await apiFetch(
+                        "/api/filebrowser/space-grants?share_id=" +
+                            encodeURIComponent(sid),
+                    );
+                    if (r.status === 403) {
+                        form.style.display = "none";
+                        note.textContent = "Read-only view — you cannot manage grants for this share.";
+                        list.innerHTML = "";
+                        return;
+                    }
+                    const d = await r.json().catch(() => ({}));
+                    if (!r.ok) {
+                        list.innerHTML = `<div style="color:var(--danger);font-size:.72rem">${esc(d.error || r.status)}</div>`;
+                        return;
+                    }
+                    peopleGrants = d.grants || [];
+                    renderPeopleGrants(peopleGrants);
+                } catch (e) {
+                    list.innerHTML = `<div style="color:var(--danger);font-size:.72rem">${esc(e.message)}</div>`;
+                }
+            }
+            function renderPeopleGrants(grants) {
+                const list = document.getElementById("people-list");
+                if (!list) return;
+                if (!grants.length) {
+                    list.innerHTML =
+                        '<div style="color:var(--muted);font-size:.72rem">No grants yet — only the owner and admins have access.</div>';
+                    return;
+                }
+                list.innerHTML = grants
+                    .map(
+                        (g, i) =>
+                            `<div class="grant-row"><div style="min-width:0;flex:1"><div class="share-path" style="color:var(--text)">${esc(g.principal_type)}: ${esc(g.principal)}</div><div class="share-token">${esc(g.prefix || "(whole share)")}</div></div><span class="grant-role">${esc(g.role)}</span><button class="row-btn" style="color:var(--danger)" title="Remove grant" onclick="removeGrantAt(${i})">✕</button></div>`,
+                    )
+                    .join("");
+            }
+            async function removeGrantAt(i) {
+                const g = peopleGrants[i];
+                if (!g) return;
+                const sid = peopleShareId();
+                if (!sid) return;
+                const params = new URLSearchParams({
+                    share_id: sid,
+                    principal_type: g.principal_type || "",
+                    principal: g.principal || "",
+                    prefix: g.prefix || "",
+                });
+                try {
+                    const r = await apiFetch(
+                        "/api/filebrowser/space-grants?" + params.toString(),
+                        { method: "DELETE" },
+                    );
+                    const d = await r.json().catch(() => ({}));
+                    if (!r.ok) {
+                        setPeopleMsg(
+                            "Remove failed: " + (d.error || r.status),
+                            true,
+                        );
+                        return;
+                    }
+                    setPeopleMsg("Grant removed.", false);
+                    await loadPeopleAccess();
+                } catch (e) {
+                    setPeopleMsg("Remove error: " + e.message, true);
+                }
+            }
+            async function submitGrant(principalType, role, explicitDeny) {
+                const sid = peopleShareId();
+                if (!sid) {
+                    setPeopleMsg("Open a configured share first.", true);
+                    return;
+                }
+                const input = document.getElementById("grant-principal");
+                const principal = ((input && input.value) || "").trim();
+                if (!principal) {
+                    setPeopleMsg("Enter a user or group name.", true);
+                    return;
+                }
+                const prefixRaw = (
+                    document.getElementById("grant-prefix").value || ""
+                ).trim();
+                const prefix = sanitizeRelPath(prefixRaw);
+                if (prefix === null) {
+                    setPeopleMsg("Invalid prefix.", true);
+                    return;
+                }
+                const ptype = explicitDeny
+                    ? "user"
+                    : document.getElementById("grant-principal-type").value ||
+                      "user";
+                const useRole = explicitDeny ? "none" : role;
+                try {
+                    const r = await apiFetch(
+                        "/api/filebrowser/space-grants",
+                        {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                                share_id: sid,
+                                principal_type: ptype,
+                                principal,
+                                role: useRole,
+                                prefix,
+                            }),
+                        },
+                    );
+                    const d = await r.json().catch(() => ({}));
+                    if (!r.ok) {
+                        setPeopleMsg(
+                            (explicitDeny ? "Deny" : "Save") +
+                                " failed: " +
+                                (d.error || r.status),
+                            true,
+                        );
+                        return;
+                    }
+                    setPeopleMsg(
+                        explicitDeny
+                            ? "Denied " + principal + " at " + (prefix || "whole share") + "."
+                            : "Access saved for " + principal + ".",
+                        false,
+                    );
+                    if (input) input.value = "";
+                    await loadPeopleAccess();
+                } catch (e) {
+                    setPeopleMsg("Error: " + e.message, true);
+                }
+            }
+            function addGrant() {
+                const role =
+                    document.getElementById("grant-role").value || "viewer";
+                const ptype =
+                    document.getElementById("grant-principal-type").value ||
+                    "user";
+                return submitGrant(ptype, role, false);
+            }
+            function denyPerson() {
+                return submitGrant("user", "none", true);
             }
             async function doShare() {
                 if (!shareTargets.length) return;
@@ -3656,13 +5138,20 @@
                     document.getElementById("share-password").value;
                 const expires_hours =
                     document.getElementById("share-expires").value;
+                const shareRef =
+                    currentShare || shareModalContext.shareId || "";
                 try {
                     if (shareTargets.length === 1) {
-                        const body = { path: shareTargets[0] };
+                        const target = shareTargets[0];
+                        const body = { path: target };
+                        if (shareRef) {
+                            body.share = shareRef;
+                            body.prefix = target;
+                        }
                         if (password) body.password = password;
                         if (expires_hours)
                             body.expires_hours = parseInt(expires_hours);
-                        const r = await fetch("/api/filebrowser/share", {
+                        const r = await apiFetch("/api/filebrowser/share", {
                             method: "POST",
                             headers: { "Content-Type": "application/json" },
                             body: JSON.stringify(body),
@@ -3685,10 +5174,11 @@
                             "block";
                     } else {
                         const body = { paths: shareTargets };
+                        if (shareRef) body.share = shareRef;
                         if (password) body.password = password;
                         if (expires_hours)
                             body.expires_hours = parseInt(expires_hours);
-                        const r = await fetch(
+                        const r = await apiFetch(
                             "/api/filebrowser/batch-share",
                             {
                                 method: "POST",
@@ -3726,6 +5216,7 @@
                             "Created " + shares.length + " share link(s).",
                         );
                     }
+                    loadShareLinksForModal();
                 } catch (e) {
                     setStatus("Error: " + e.message);
                 }
@@ -3744,7 +5235,7 @@
             async function loadShares() {
                 const list = document.getElementById("shares-list");
                 try {
-                    const r = await fetch("/api/filebrowser/shares");
+                    const r = await apiFetch("/api/filebrowser/shares");
                     if (!r.ok) {
                         list.innerHTML =
                             '<div class="empty">Could not load.</div>';
@@ -3769,7 +5260,7 @@
             }
             async function revokeShare(token) {
                 try {
-                    await fetch("/api/filebrowser/share?token=" + token, {
+                    await apiFetch("/api/filebrowser/share?token=" + token, {
                         method: "DELETE",
                     });
                     await loadShares();
@@ -3930,17 +5421,25 @@
                 });
             }
             async function refresh() {
+                if (sharesMode && !currentShare) {
+                    renderTopLevel();
+                    return;
+                }
                 if (isTrashMode) {
                     await loadTrash();
                     return;
                 }
                 delete treeCache[currentPath];
                 await loadDir(currentPath);
-                await ensureTreeLoaded(currentPath);
+                await updateTree(currentPath);
                 renderSidebarTree();
                 setStatus(displayEntries.length + " items");
             }
             async function showTrash() {
+                if (sharesMode && !currentShare) {
+                    setStatus("Open a space first to view its trash.");
+                    return;
+                }
                 if (isSearchMode) {
                     isSearchMode = false;
                     allSearchResults = [];
@@ -3961,7 +5460,7 @@
             async function loadTrash() {
                 setStatus("Loading trash…");
                 try {
-                    const r = await fetch("/api/filebrowser/trash");
+                    const r = await apiFetch("/api/filebrowser/trash");
                     if (!r.ok) {
                         const d = await r.json().catch(() => ({}));
                         setStatus(
@@ -4067,7 +5566,7 @@
             }
             async function doRestoreTrash(id, dest) {
                 try {
-                    const r = await fetch(
+                    const r = await apiFetch(
                         "/api/filebrowser/trash/" +
                             encodeURIComponent(id) +
                             "/restore",
@@ -4116,7 +5615,7 @@
                 )
                     return;
                 try {
-                    const r = await fetch(
+                    const r = await apiFetch(
                         "/api/filebrowser/trash/" +
                             encodeURIComponent(id),
                         { method: "DELETE" },
@@ -4148,7 +5647,7 @@
                 let failed = 0;
                 for (const id of ids) {
                     try {
-                        const r = await fetch(
+                        const r = await apiFetch(
                             "/api/filebrowser/trash/" +
                                 encodeURIComponent(id),
                             { method: "DELETE" },
@@ -4177,7 +5676,7 @@
                 )
                     return;
                 try {
-                    const r = await fetch("/api/filebrowser/trash", {
+                    const r = await apiFetch("/api/filebrowser/trash", {
                         method: "DELETE",
                     });
                     const d = await r.json().catch(() => ({}));
@@ -4198,7 +5697,7 @@
             }
             async function purgeExpiredTrash() {
                 try {
-                    const r = await fetch(
+                    const r = await apiFetch(
                         "/api/filebrowser/trash/purge-expired",
                         { method: "POST" },
                     );

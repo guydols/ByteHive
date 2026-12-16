@@ -475,6 +475,13 @@ fn run_server_subprocess(args: &[String]) {
 
     let id = format!("bench-srv-{:x}", timestamp_id());
     let exclusions = Arc::new(Exclusions::compile(&ExclusionConfig::default()));
+    let _ = bytehive_core::safefs::write_marker(
+        &dir,
+        &bytehive_core::safefs::ShareMarker {
+            share_id: "s1".into(),
+            state: bytehive_core::safefs::MarkerState::Bound,
+        },
+    );
     let engine = Arc::new(SyncEngine::new(dir, id, exclusions));
     let bus = MessageBus::new();
     // Temp dir for the server identity cert; known_clients auto-approves everyone.
@@ -484,7 +491,7 @@ fn run_server_subprocess(args: &[String]) {
     let known_clients = Arc::new(Mutex::new(KnownClients::load_from_config_permissive(
         bench_state_dir.join("config.toml"),
     )));
-    let server = Arc::new(Server::new(
+    let server = Arc::new(Server::new_single_share(
         engine,
         format!("127.0.0.1:{port}"),
         bus,
@@ -548,6 +555,13 @@ fn run_client_subprocess(args: &[String]) {
 
     let id = format!("bench-cli-{:x}", timestamp_id());
     let exclusions = Arc::new(Exclusions::compile(&ExclusionConfig::default()));
+    let _ = bytehive_core::safefs::write_marker(
+        &dir,
+        &bytehive_core::safefs::ShareMarker {
+            share_id: "s1".into(),
+            state: bytehive_core::safefs::MarkerState::Bound,
+        },
+    );
     let engine = Arc::new(SyncEngine::new(dir, id, exclusions));
     // Stress bench clients use the GUI config dir as their identity directory
     // so they get a stable cert across runs.

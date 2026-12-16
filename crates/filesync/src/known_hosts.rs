@@ -38,6 +38,21 @@ pub struct KnownClient {
     pub addr: String,
     pub first_seen_ms: u64,
     pub last_seen_ms: u64,
+    /// Optional user binding assigned at approval time (used for admission in
+    /// a later phase; cleared when the user is deleted).
+    #[serde(default)]
+    pub bound_user: Option<String>,
+}
+
+/// Validate an optional `bound_user` value: trim, reject control/bidi chars,
+/// cap at [`MAX_LABEL_CHARS`]. Empty becomes `None`.
+pub fn validate_bound_user(raw: &str) -> Result<Option<String>, String> {
+    let label = validate_label(raw)?;
+    if label.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(label))
+    }
 }
 
 /// Maximum label length, counted in Unicode scalar values (after trimming).
@@ -180,6 +195,13 @@ impl KnownClients {
             } else {
                 ClientStatus::Pending
             };
+            // Permissive mode is a test/benchmark helper: auto-approved clients
+            // are bound to `admin` so ShareBind has a usable identity.
+            let bound_user = if self.auto_approve {
+                Some("admin".to_string())
+            } else {
+                None
+            };
             self.clients.push(KnownClient {
                 node_id: node_id.to_string(),
                 fingerprint: fingerprint.to_string(),
@@ -188,6 +210,7 @@ impl KnownClients {
                 addr: addr.to_string(),
                 first_seen_ms: now,
                 last_seen_ms: now,
+                bound_user,
             });
             self.save();
             true
@@ -225,6 +248,42 @@ impl KnownClients {
         }
     }
 
+    /// Set or clear the optional `bound_user` for a known client.
+    pub fn set_bound_user(&mut self, fingerprint: &str, bound_user: Option<String>) -> bool {
+        let bound_user = bound_user
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match self
+            .clients
+            .iter_mut()
+            .find(|c| c.fingerprint == fingerprint)
+        {
+            Some(c) => {
+                c.bound_user = bound_user;
+                self.save();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Clear `bound_user` on every client bound to `username` (user deletion
+    /// cascade). Returns the number of clients changed.
+    pub fn clear_bound_user(&mut self, username: &str) -> usize {
+        let username = username.trim();
+        let mut changed = 0usize;
+        for c in self.clients.iter_mut() {
+            if c.bound_user.as_deref() == Some(username) {
+                c.bound_user = None;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.save();
+        }
+        changed
+    }
+
     pub fn remove(&mut self, fingerprint: &str) -> bool {
         let before = self.clients.len();
         self.clients.retain(|c| c.fingerprint != fingerprint);
@@ -236,38 +295,14 @@ impl KnownClients {
     }
 
     fn save(&self) {
-        // Hold the shared config-file lock across the read-splice-write so a
-        // concurrent UserStore::persist cannot interleave and drop either block.
-        let _config_guard = bytehive_core::users::config_file_lock().lock();
-
-        let original = if self.config_path.exists() {
-            match std::fs::read_to_string(&self.config_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    log::error!(
-                        "filesync: cannot read {:?} for known_clients save: {e}",
-                        self.config_path
-                    );
-                    return;
-                }
-            }
-        } else {
-            String::new()
-        };
-
-        let new_content = splice_known_clients(&original, &self.clients);
-
-        if let Some(parent) = self.config_path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                log::error!(
-                    "filesync: cannot create directory {:?} for known_clients: {e}",
-                    parent
-                );
-                return;
-            }
-        }
-
-        if let Err(e) = std::fs::write(&self.config_path, &new_content) {
+        // ConfigStore holds the process-wide config-file lock across the
+        // read-splice-validate-atomic-write cycle, so a concurrent
+        // UserStore::persist cannot interleave and drop either block.
+        let store = bytehive_core::config_store::ConfigStore::new(self.config_path.clone());
+        if let Err(e) = store.with_locked_mut(|original| {
+            let new_content = splice_known_clients(original, &self.clients);
+            Ok((new_content, ()))
+        }) {
             log::error!(
                 "filesync: failed to write known_clients to {:?}: {e}",
                 self.config_path
@@ -291,84 +326,11 @@ fn splice_known_clients(original: &str, clients: &[KnownClient]) -> String {
         }
     };
 
-    let mut before: Vec<&str> = Vec::new();
-    let mut after: Vec<&str> = Vec::new();
-    let mut found_first = false;
-    let mut in_section = false;
-    let mut pending: Vec<&str> = Vec::new();
-
-    for line in original.lines() {
-        let trimmed = line.trim();
-
-        let is_array_hdr =
-            trimmed.starts_with("[[") && trimmed.ends_with("]]") && !trimmed.starts_with('#');
-        let is_table_hdr =
-            trimmed.starts_with('[') && !trimmed.starts_with("[[") && !trimmed.starts_with('#');
-
-        if is_array_hdr {
-            let inner = &trimmed[2..trimmed.len() - 2];
-            let name = inner.trim().to_ascii_lowercase();
-            if name == "filesync_known_clients" {
-                pending.clear();
-                in_section = true;
-                found_first = true;
-                continue;
-            } else {
-                in_section = false;
-                let target = if found_first { &mut after } else { &mut before };
-                target.extend(pending.drain(..));
-                target.push(line);
-                continue;
-            }
-        }
-
-        if is_table_hdr {
-            in_section = false;
-            let target = if found_first { &mut after } else { &mut before };
-            target.extend(pending.drain(..));
-            target.push(line);
-            continue;
-        }
-
-        if in_section {
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                pending.push(line);
-            } else {
-                pending.clear();
-            }
-        } else {
-            let target = if found_first { &mut after } else { &mut before };
-            target.extend(pending.drain(..));
-            target.push(line);
-        }
-    }
-
-    let before_str = before.join("\n");
-    let after_str = after.join("\n");
-
-    let mut out = before_str.trim_end().to_string();
-
-    if !new_section.trim().is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push('\n');
-        out.push_str(new_section.trim_end());
-        out.push('\n');
-    }
-
-    let after_trimmed = after_str.trim_start();
-    if !after_trimmed.is_empty() {
-        out.push('\n');
-        out.push_str(after_trimmed);
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-    } else if !out.ends_with('\n') {
-        out.push('\n');
-    }
-
-    out
+    bytehive_core::config_store::splice_sections(
+        original,
+        &["filesync_known_clients"],
+        &new_section,
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

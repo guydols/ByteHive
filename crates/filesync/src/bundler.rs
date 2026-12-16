@@ -1,12 +1,12 @@
 use crate::protocol::*;
 use crate::sync_engine::SyncEngine;
+use bytehive_core::safefs::{EntryKind, RelPath, SafeRoot, SafeMetadata};
 use crossbeam_channel::Sender;
 use log::{debug, warn};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -15,12 +15,20 @@ fn next_bundle_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-fn modified_ms(meta: &std::fs::Metadata) -> u64 {
-    meta.modified()
-        .unwrap_or(SystemTime::UNIX_EPOCH)
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+fn modified_ms(meta: &SafeMetadata) -> u64 {
+    meta.modified_ms
+}
+
+fn rel_from_path(p: &Path) -> Option<RelPath> {
+    let rp = RelPath::new(p).ok()?;
+    if rp
+        .as_path()
+        .components()
+        .any(|c| matches!(c, Component::Normal(part) if part == ".bh_filesync"))
+    {
+        return None;
+    }
+    Some(rp)
 }
 
 /// `stamp(rel_path, modified_ms)` gives each streamed file its action stamp:
@@ -39,17 +47,34 @@ pub fn stream_messages(
     );
     let mut cur: Vec<FileData> = Vec::new();
     let mut cur_bytes: usize = 0;
+    let safe = match SafeRoot::open(root) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("bundler: cannot open safe root {root:?}: {e}");
+            return;
+        }
+    };
 
     for rel in rel_paths {
-        let full = root.join(rel);
-
-        let meta = match std::fs::metadata(&full) {
-            Ok(m) => m,
+        let Some(rp) = rel_from_path(rel) else {
+            warn!("bundler: rejecting unsafe path {rel:?}");
+            continue;
+        };
+        let meta = match safe.metadata(&rp) {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                warn!("bundler: missing path {rel:?}");
+                continue;
+            }
             Err(e) => {
-                warn!("metadata({full:?}): {e}");
+                warn!("bundler: metadata({rel:?}): {e}");
                 continue;
             }
         };
+        if meta.kind == EntryKind::Symlink || (!meta.is_dir() && !meta.is_file()) {
+            debug!("bundler: skipping non-regular entry {rel:?}");
+            continue;
+        }
 
         if meta.is_dir() {
             cur.push(FileData {
@@ -70,25 +95,27 @@ pub fn stream_messages(
             continue;
         }
 
-        if meta.len() >= LARGE_FILE_THRESHOLD as u64 {
+        if meta.size >= LARGE_FILE_THRESHOLD as u64 {
             debug!(
                 "bundler: {:?} is large ({} B >= threshold {} B), streaming directly",
                 rel,
-                meta.len(),
+                meta.size,
                 LARGE_FILE_THRESHOLD
             );
             flush_bundle(&mut cur, &mut cur_bytes, tx);
 
-            if let Err(e) = stream_large_file(root, rel, &meta, tx, engine.clone(), stamp) {
+            if let Err(e) =
+                stream_large_file(&safe, rel, &rp, &meta, tx, engine.clone(), stamp)
+            {
                 warn!("large-file stream({rel:?}): {e}");
             }
             continue;
         }
 
-        let content = match std::fs::read(&full) {
+        let content = match safe.read(&rp) {
             Ok(c) => c,
             Err(e) => {
-                warn!("read({full:?}): {e}");
+                warn!("read({rel:?}): {e}");
                 continue;
             }
         };
@@ -142,15 +169,15 @@ fn flush_bundle(cur: &mut Vec<FileData>, cur_bytes: &mut usize, tx: &Sender<Mess
 }
 
 fn stream_large_file(
-    root: &Path,
+    safe: &SafeRoot,
     rel: &PathBuf,
-    meta: &std::fs::Metadata,
+    rp: &RelPath,
+    meta: &SafeMetadata,
     tx: &Sender<Message>,
     engine: Option<Arc<SyncEngine>>,
     stamp: &(dyn Fn(&Path, u64) -> Option<u64> + Send + Sync),
 ) -> std::io::Result<()> {
-    let full = root.join(rel);
-    let file_size = meta.len();
+    let file_size = meta.size;
     let total_chunks = ((file_size as usize + FILE_CHUNK_SIZE - 1) / FILE_CHUNK_SIZE).max(1) as u32;
     let mms = modified_ms(meta);
 
@@ -160,10 +187,8 @@ fn stream_large_file(
     );
 
     let hash_start = std::time::Instant::now();
-    // Unified tiered digest (mmap for big files, streaming otherwise);
-    // the chunk protocol below is unchanged.
     let final_hash: [u8; 32] = {
-        let (_, h) = crate::manifest::hash_file_tiered(&full)?;
+        let (_, h) = crate::manifest::hash_file_safe(safe, rp)?;
         h
     };
     debug!(
@@ -190,7 +215,7 @@ fn stream_large_file(
     })
     .ok();
 
-    let mut file = std::io::BufReader::with_capacity(FILE_CHUNK_SIZE, std::fs::File::open(&full)?);
+    let mut file = std::io::BufReader::with_capacity(FILE_CHUNK_SIZE, safe.open_read(rp)?);
     let mut chunk_index: u32 = 0;
     let send_start = std::time::Instant::now();
 

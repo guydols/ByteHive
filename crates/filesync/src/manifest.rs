@@ -1,13 +1,14 @@
 use crate::exclusions::Exclusions;
 use crate::ledger::DeletionLedger;
-use crate::manifest_cache::{inode_of, mtime_parts, CachedEntry, ManifestCache};
+use crate::manifest_cache::{CachedEntry, ManifestCache};
 use crate::protocol::{FileMetadata, Manifest, HASH_THREADS};
+use bytehive_core::safefs::{EntryKind, RelPath, SafeRoot};
 use crossbeam_channel::bounded;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 /// Files at or above this size try `update_mmap_rayon` first (with streaming
 /// fallback); everything else streams with a 256 KiB buffer.
@@ -16,11 +17,11 @@ const TIER_MMAP_MIN_BYTES: u64 = 4 * 1024 * 1024;
 const HASH_BUF_BYTES: usize = 256 * 1024;
 /// In-flight paths between the walker and the hash pool (backpressure).
 const WALK_CHANNEL_DEPTH: usize = 1024;
-/// Traversal threads for jwalk's isolated pool (see below).
-const TRAVERSAL_THREADS: usize = 4;
 
 /// Tiered blake3 digest shared by scan / conflict-check / large-file paths.
 /// Returns `(size, hash)`. Never switches algorithms (blake3 only).
+/// NOTE: legacy raw-path helper kept for API compatibility; share paths use
+/// [`hash_file_safe`] through a [`SafeRoot`].
 pub fn hash_file_tiered(path: &Path) -> io::Result<(u64, [u8; 32])> {
     let size = std::fs::metadata(path)?.len();
     if size >= TIER_MMAP_MIN_BYTES {
@@ -38,6 +39,21 @@ pub fn hash_file_tiered(path: &Path) -> io::Result<(u64, [u8; 32])> {
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(std::io::BufReader::with_capacity(HASH_BUF_BYTES, file))?;
     Ok((size, hasher.finalize().into()))
+}
+
+/// Safe blake3 digest for a share-relative regular file (never follows
+/// symlinks, always beneath the SafeRoot).
+pub fn hash_file_safe(root: &SafeRoot, rel: &RelPath) -> io::Result<(u64, [u8; 32])> {
+    let file = root.open_read(rel)?;
+    let size = file.metadata()?.len();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::io::BufReader::with_capacity(HASH_BUF_BYTES, file))?;
+    Ok((size, hasher.finalize().into()))
+}
+
+fn has_bh_component(p: &Path) -> bool {
+    p.components()
+        .any(|c| matches!(c, Component::Normal(part) if part == ".bh_filesync"))
 }
 
 fn parse_hex32(s: &str) -> Result<[u8; 32], ()> {
@@ -65,6 +81,10 @@ pub struct ScanStats {
     pub cache_hits: usize,
     pub cache_misses: usize,
     pub hash_mb_s: f64,
+    /// Directories whose contents could not be listed (unreadable/vanished).
+    /// Callers must carry over prior manifest entries at/under these paths
+    /// and never treat them as deleted.
+    pub unreadable: Vec<PathBuf>,
 }
 
 struct BuildOutcome {
@@ -75,7 +95,7 @@ struct BuildOutcome {
 
 #[allow(clippy::too_many_arguments)]
 fn hash_one(
-    root: &Path,
+    root: &SafeRoot,
     rel: &PathBuf,
     cache: Option<&ManifestCache>,
     dirty: &HashSet<PathBuf>,
@@ -84,14 +104,12 @@ fn hash_one(
     hits: &AtomicUsize,
     misses: &AtomicUsize,
 ) -> Option<BuildOutcome> {
-    let full = root.join(rel);
-    let meta = std::fs::metadata(&full).ok()?;
-    let modified_ms = meta
-        .modified()
-        .ok()?
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .ok()?
-        .as_millis() as u64;
+    let rp = RelPath::new(rel).ok()?;
+    let meta = root.metadata(&rp).ok()??;
+    if meta.kind == EntryKind::Symlink {
+        return None;
+    }
+    let modified_ms = meta.modified_ms;
 
     if meta.is_dir() {
         return Some(BuildOutcome {
@@ -107,61 +125,60 @@ fn hash_one(
             cache_upsert: None,
         });
     }
+    if !meta.is_file() {
+        return None;
+    }
 
     // Fast path: trusted cache hit (stable + old + identity match).
     if !dirty.contains(rel) {
         if let Some(cache) = cache {
-            if let Some((mtime_s, mtime_ns)) = mtime_parts(&meta) {
-                let now = crate::ledger::now_ms();
-                if let Some(hex) = cache.lookup(
-                    rel,
-                    meta.len(),
-                    mtime_s,
-                    mtime_ns,
-                    inode_of(&meta),
-                    now,
-                ) {
-                    if let Ok(hash) = parse_hex32(&hex) {
-                        hits.fetch_add(1, Ordering::Relaxed);
-                        log::trace!("manifest: cache hit for {rel:?}");
-                        return Some(BuildOutcome {
-                            rel: rel.clone(),
-                            meta: FileMetadata {
-                                rel_path: rel.clone(),
-                                size: meta.len(),
-                                hash,
-                                modified_ms,
-                                change_sequence: 0,
-                                is_dir: false,
-                            },
-                            cache_upsert: None,
-                        });
-                    }
-                    // Corrupt cache payload: fall through and re-hash
-                    // (the upsert below self-heals the entry).
+            let now = crate::ledger::now_ms();
+            if let Some(hex) = cache.lookup(
+                rel,
+                meta.size,
+                meta.mtime_s,
+                meta.mtime_ns,
+                meta.inode,
+                now,
+            ) {
+                if let Ok(hash) = parse_hex32(&hex) {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    log::trace!("manifest: cache hit for {rel:?}");
+                    return Some(BuildOutcome {
+                        rel: rel.clone(),
+                        meta: FileMetadata {
+                            rel_path: rel.clone(),
+                            size: meta.size,
+                            hash,
+                            modified_ms,
+                            change_sequence: 0,
+                            is_dir: false,
+                        },
+                        cache_upsert: None,
+                    });
                 }
+                // Corrupt cache payload: fall through and re-hash
+                // (the upsert below self-heals the entry).
             }
         }
     }
 
     misses.fetch_add(1, Ordering::Relaxed);
     let t = Instant::now();
-    let (size, hash) = hash_file_tiered(&full).ok()?;
+    let (size, hash) = hash_file_safe(root, &rp).ok()?;
     hash_nanos.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     hash_bytes.fetch_add(size, Ordering::Relaxed);
 
-    let cache_upsert = mtime_parts(&meta).map(|(mtime_s, mtime_ns)| {
-        (
-            rel.clone(),
-            CachedEntry {
-                size,
-                mtime_s,
-                mtime_ns,
-                inode: inode_of(&meta),
-                hash: crate::hex(&hash),
-            },
-        )
-    });
+    let cache_upsert = Some((
+        rel.clone(),
+        CachedEntry {
+            size,
+            mtime_s: meta.mtime_s,
+            mtime_ns: meta.mtime_ns,
+            inode: meta.inode,
+            hash: crate::hex(&hash),
+        },
+    ));
 
     Some(BuildOutcome {
         rel: rel.clone(),
@@ -208,7 +225,51 @@ pub fn build_manifest(
     let hits = AtomicUsize::new(0);
     let misses = AtomicUsize::new(0);
 
-    let root_p = root.to_path_buf();
+    // Walk via SafeRoot: no symlinks are followed or reported; unreadable
+    // directories are collected instead of silently treated as deleted.
+    let safe = SafeRoot::open(root)?;
+    // Root must be listable; fail closed (caller keeps prior manifest).
+    let _ = safe.read_dir_root()?;
+    let wstart = Instant::now();
+    let (walk_entries, unreadable_rel) = safe.walk();
+    let walk_elapsed_ms = wstart.elapsed().as_millis() as u64;
+    let mut walk_items: Vec<PathBuf> = Vec::with_capacity(walk_entries.len());
+    for (rp, _kind) in walk_entries {
+        if has_bh_component(rp.as_path()) {
+            continue;
+        }
+        let rel = rp.as_path().to_path_buf();
+        if exclusions.is_excluded(&rel) {
+            log::debug!(
+                "manifest: skipping {:?} (rule: {:?})",
+                rel,
+                exclusions.matching_rule(&rel)
+            );
+            continue;
+        }
+        walk_items.push(rel);
+    }
+    let mut unreadable: Vec<PathBuf> = Vec::new();
+    for rp in unreadable_rel {
+        if has_bh_component(rp.as_path()) {
+            continue;
+        }
+        let rel = rp.as_path().to_path_buf();
+        if exclusions.is_excluded(&rel) {
+            continue;
+        }
+        unreadable.push(rel);
+    }
+    unreadable.sort();
+    unreadable.dedup();
+    if !unreadable.is_empty() {
+        log::warn!(
+            "manifest: scan incomplete — {} unreadable dir(s): {:?}",
+            unreadable.len(),
+            unreadable
+        );
+    }
+
     // Shared metric refs (Copy) for the worker closures below.
     let hash_nanos_r = &hash_nanos;
     let hash_bytes_r = &hash_bytes;
@@ -218,7 +279,7 @@ pub fn build_manifest(
         for _ in 0..threads {
             let rx = work_rx.clone();
             let tx = res_tx.clone();
-            let root_c = root_p.clone();
+            let root_c = safe.clone();
             s.spawn(move |_| {
                 for rel in rx {
                     if let Some(outcome) = hash_one(
@@ -238,43 +299,14 @@ pub fn build_manifest(
                 }
             });
         }
-        // The scope thread walks: traversal overlaps hashing via backpressure.
-        // NOTE: skip_hidden(false) is required — walkdir parity (hidden files
-        // and .bh_filesync/ are visited, then filtered by exclusions below).
-        // NOTE: isolated RayonNewPool, NOT the rayon global pool — jwalk's
-        // default global-pool handshake (1s busy-timeout, silent abort) can
-        // misfire when many scans share a process, silently degrading to an
-        // EMPTY walk (empty manifest, data looks deleted). Sharing our hash
-        // pool would deadlock instead (all hash threads parked on recv while
-        // traversal waits for a thread). Verified by failing→passing repro;
-        // do not change this without a multi-scan-in-one-process test.
-        let wstart = Instant::now();
-        let walk_opts = jwalk::WalkDir::new(&root_p)
-            .skip_hidden(false)
-            .parallelism(jwalk::Parallelism::RayonNewPool(TRAVERSAL_THREADS));
-        for entry in walk_opts {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let full = entry.path();
-            let rel = match full.strip_prefix(&root_p) {
-                Ok(r) if !r.as_os_str().is_empty() => r.to_path_buf(),
-                _ => continue,
-            };
-            if exclusions.is_excluded(&rel) {
-                log::debug!(
-                    "manifest: skipping {:?} (rule: {:?})",
-                    rel,
-                    exclusions.matching_rule(&rel)
-                );
-                continue;
-            }
+        // Isolated hash pool (never the global rayon pool) keeps concurrent
+        // scans in one process independent.
+        for rel in walk_items {
             if work_tx.send(rel).is_err() {
                 break;
             }
         }
-        walk_ms.store(wstart.elapsed().as_millis() as u64, Ordering::Relaxed);
+        walk_ms.store(walk_elapsed_ms, Ordering::Relaxed);
         drop(work_tx);
     });
     drop(work_rx);
@@ -314,6 +346,7 @@ pub fn build_manifest(
         } else {
             0.0
         },
+        unreadable,
     };
 
     Ok((
