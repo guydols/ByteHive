@@ -1,0 +1,759 @@
+#![cfg(test)]
+
+use bytehive_core::users::{AuthContext, AuthMethod, UserStore};
+use bytehive_core::{
+    App, AppRegistry, CoreError, FrameworkConfig, HttpRequest, HttpResponse, MessageBus, ShareStore,
+};
+use bytehive_filebrowser::app::{PasswordAttempt, SHARE_PASSWORD_WINDOW_MS};
+use bytehive_filebrowser::{now_ms, FileBrowserApp, Inner, PublicLink};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tempfile::TempDir;
+
+struct Running {
+    registry: Arc<AppRegistry>,
+    app: Arc<FileBrowserApp>,
+    _shares: Arc<ShareStore>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.registry.stop_all();
+    }
+}
+
+fn start_from_toml(raw: &str) -> Result<Running, CoreError> {
+    let cfg = FrameworkConfig::from_toml(raw)?;
+    let shares = ShareStore::from_config(&cfg, None);
+    let bus = MessageBus::new();
+    let registry = AppRegistry::new(
+        Arc::clone(&bus),
+        Arc::new(cfg.clone()),
+        UserStore::empty(),
+        PathBuf::from("/tmp/opencode/bytehive-test.toml"),
+        Arc::clone(&shares),
+    );
+    let app = FileBrowserApp::new(&cfg);
+    registry.register(app.clone())?;
+    Ok(Running {
+        registry,
+        app,
+        _shares: shares,
+    })
+}
+
+fn make_app(root: &Path, cfg: FrameworkConfig) -> Arc<FileBrowserApp> {
+    let app = FileBrowserApp::new(&cfg);
+    *app.inner.write() = Some(Inner {
+        root: root.to_path_buf(),
+        max_upload_bytes: 10 * 1024 * 1024,
+        allow_delete: true,
+        trash_manager: bytehive_core::TrashManager::new(root.to_path_buf(), None),
+    });
+    app
+}
+
+fn req(
+    method: &str,
+    path: &str,
+    query: &str,
+    body: Option<Value>,
+    auth: Option<AuthContext>,
+    headers: &[(&str, &str)],
+) -> HttpRequest {
+    let mut h = HashMap::new();
+    for (k, v) in headers {
+        h.insert((*k).into(), (*v).into());
+    }
+    HttpRequest {
+        method: method.into(),
+        path: path.into(),
+        query: query.into(),
+        headers: h,
+        body: body
+            .map(|v| serde_json::to_vec(&v).unwrap())
+            .unwrap_or_default(),
+        auth,
+    }
+}
+
+fn body_json(resp: &HttpResponse) -> Value {
+    serde_json::from_slice(&resp.body).unwrap_or(Value::Null)
+}
+
+fn user_ctx(username: &str, groups: &[&str]) -> AuthContext {
+    AuthContext {
+        username: username.into(),
+        display_name: username.into(),
+        groups: groups.iter().map(|g| g.to_string()).collect(),
+        method: AuthMethod::Session,
+    }
+}
+
+fn get_user_header(username: &str, role: &str) -> Vec<(&'static str, &'static str)> {
+    // Headers are static keys; values are leaked only in tests to keep a
+    // simple helper signature.
+    vec![
+        ("x-bytehive-user", Box::leak(username.to_string().into_boxed_str()) as &str),
+        ("x-bytehive-role", Box::leak(role.to_string().into_boxed_str()) as &str),
+    ]
+}
+
+#[test]
+fn accessors_password_attempts_and_auth_fallbacks() {
+    let tmp = TempDir::new().unwrap();
+    let default_cfg = FrameworkConfig::default();
+    let app = make_app(tmp.path(), default_cfg);
+
+    // dir_size_cache_handle shares the same Arc.
+    let handle = app.dir_size_cache_handle();
+    assert!(Arc::ptr_eq(&handle, &app.dir_size_cache));
+
+    // set_share_store replaces the store.
+    let share_root = tmp.path().join("share");
+    std::fs::create_dir_all(&share_root).unwrap();
+    let cfg = FrameworkConfig {
+        shares: vec![bytehive_core::ShareDef {
+            id: "s1".into(),
+            name: "S".into(),
+            path: share_root.to_string_lossy().into_owned(),
+            owner: "alice".into(),
+        }],
+        ..Default::default()
+    };
+    let store = ShareStore::from_config(&cfg, None);
+    app.set_share_store(Arc::clone(&store));
+    assert!(Arc::ptr_eq(&app.share_store(), &store));
+    assert_eq!(app.share_store().shares().len(), 1);
+    // Put the app back in legacy mode for the rest of the test.
+    app.set_share_store(ShareStore::from_config(&FrameworkConfig::default(), None));
+
+    // Password attempts: empty, increment, limit, clear.
+    assert!(app.password_attempt_allowed("t1"));
+    app.record_password_failure("t1");
+    assert!(app.password_attempt_allowed("t1"));
+    for _ in 0..4 {
+        app.record_password_failure("t1");
+    }
+    assert!(!app.password_attempt_allowed("t1"));
+    app.clear_password_failures("t1");
+    assert!(app.password_attempt_allowed("t1"));
+    assert!(app.shares.read().is_empty());
+
+    // Expired attempt window is reset on check.
+    app.password_attempts.write().insert(
+        "old".into(),
+        PasswordAttempt {
+            count: 5,
+            window_start_ms: now_ms().saturating_sub(SHARE_PASSWORD_WINDOW_MS + 10),
+        },
+    );
+    assert!(app.password_attempt_allowed("old"));
+    assert!(!app.password_attempts.read().contains_key("old"));
+
+    // Expired entry is replaced on record.
+    app.password_attempts.write().insert(
+        "stale".into(),
+        PasswordAttempt {
+            count: 3,
+            window_start_ms: now_ms().saturating_sub(SHARE_PASSWORD_WINDOW_MS + 10),
+        },
+    );
+    app.record_password_failure("stale");
+    let rec = app.password_attempts.read().get("stale").cloned().unwrap();
+    assert_eq!(rec.count, 1);
+
+    // Auth resolution paths via handle_http: header fallback when auth
+    // context has blank username.
+    let status_req = req(
+        "GET",
+        "/api/filebrowser/status",
+        "",
+        None,
+        Some(user_ctx("   ", &["user"])),
+        &[("x-bytehive-user", "alice"), ("x-bytehive-role", "user")],
+    );
+    assert_eq!(app.handle_http(&status_req).unwrap().status, 200);
+
+    // Auth context admin / readonly users.
+    let admin_req = req(
+        "GET",
+        "/api/filebrowser/status",
+        "",
+        None,
+        Some(user_ctx("admin", &["admin", "user"])),
+        &[],
+    );
+    assert_eq!(app.handle_http(&admin_req).unwrap().status, 200);
+    let readonly_req = req(
+        "POST",
+        "/api/filebrowser/upload",
+        "name=up.txt",
+        None,
+        Some(user_ctx("ro", &[])),
+        &[],
+    );
+    let mut readonly_req = readonly_req;
+    readonly_req.body = b"x".to_vec();
+    assert_eq!(app.handle_http(&readonly_req).unwrap().status, 401);
+
+    // Header-auth with unknown role -> readonly groups -> upload denied.
+    let header_req = req(
+        "POST",
+        "/api/filebrowser/upload",
+        "name=up2.txt",
+        None,
+        None,
+        &[("x-bytehive-user", "alice"), ("x-bytehive-role", "weird")],
+    );
+    let mut header_req = header_req;
+    header_req.body = b"x".to_vec();
+    assert_eq!(app.handle_http(&header_req).unwrap().status, 401);
+
+    // Header-auth admin role works.
+    let admin_header = req(
+        "GET",
+        "/api/filebrowser/status",
+        "",
+        None,
+        None,
+        &[("x-bytehive-user", "alice"), ("x-bytehive-role", "admin")],
+    );
+    assert_eq!(app.handle_http(&admin_header).unwrap().status, 200);
+
+    // No credentials at all -> 401.
+    let anon = req("GET", "/api/filebrowser/status", "", None, None, &[]);
+    assert_eq!(app.handle_http(&anon).unwrap().status, 401);
+}
+
+#[test]
+fn http_routes_readonly_gates_and_success_paths() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::write(root.join("a.txt"), b"hello").unwrap();
+    let app = make_app(&root, FrameworkConfig::default());
+
+    let readonly = get_user_header("alice", "readonly");
+    for (method, path, body) in [
+        ("POST", "/api/filebrowser/download-zip", Some(json!({"paths": ["a.txt"]}))),
+        ("POST", "/api/filebrowser/batch-delete", Some(json!({"paths": ["a.txt"]}))),
+        ("POST", "/api/filebrowser/batch-share", Some(json!({"paths": ["a.txt"]}))),
+        (
+            "POST",
+            "/api/filebrowser/batch-copy",
+            Some(json!({"copies": [{"from": "a.txt", "to": "b.txt"}]})),
+        ),
+        ("POST", "/api/filebrowser/trash/x/restore", Some(json!({}))),
+        ("DELETE", "/api/filebrowser/trash/x", None),
+        ("DELETE", "/api/filebrowser/trash", None),
+        ("POST", "/api/filebrowser/trash/purge-expired", None),
+    ] {
+        let r = req(method, path, "", body, None, &readonly);
+        assert_eq!(
+            app.handle_http(&r).unwrap().status,
+            401,
+            "{method} {path}"
+        );
+    }
+
+    // Read routes with a normal user.
+    let user = get_user_header("alice", "user");
+    for (path, query) in [
+        ("/api/filebrowser/preview", "path=a.txt"),
+        ("/api/filebrowser/read", "path=a.txt"),
+        ("/api/filebrowser/search", "q=a"),
+        ("/api/filebrowser/thumb", "path=a.txt"),
+        ("/api/filebrowser/detect", "path=a.txt"),
+        ("/api/filebrowser/download", "path=a.txt"),
+        ("/api/filebrowser/ls", ""),
+        ("/api/filebrowser/status", ""),
+        ("/api/filebrowser/shares", ""),
+    ] {
+        let r = req("GET", path, query, None, None, &user);
+        let resp = app.handle_http(&r).unwrap();
+        assert_eq!(resp.status, 200, "GET {path}?{query}");
+    }
+
+    // Readonly can hit read routes too.
+    let r = req("GET", "/api/filebrowser/status", "", None, None, &readonly);
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+    assert!(body_json(&app.handle_http(&r).unwrap())["allow_delete"] == true);
+
+    // Mutation success routes.
+    let r = req(
+        "POST",
+        "/api/filebrowser/download-zip",
+        "",
+        Some(json!({"paths": ["a.txt"]})),
+        None,
+        &user,
+    );
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+    let r = req("POST", "/api/filebrowser/upload", "name=up.txt", None, None, &user);
+    let mut r = r;
+    r.body = b"uploaded".to_vec();
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+    let r = req(
+        "POST",
+        "/api/filebrowser/mkdir",
+        "",
+        Some(json!({"path": "newdir"})),
+        None,
+        &user,
+    );
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+    let r = req(
+        "POST",
+        "/api/filebrowser/rename",
+        "",
+        Some(json!({"from": "newdir", "to": "newdir2"})),
+        None,
+        &user,
+    );
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+    let r = req(
+        "POST",
+        "/api/filebrowser/write",
+        "",
+        Some(json!({"path": "a.txt", "content": "updated"})),
+        None,
+        &user,
+    );
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+    let r = req(
+        "POST",
+        "/api/filebrowser/copy",
+        "",
+        Some(json!({"from": "a.txt", "to": "copy.txt"})),
+        None,
+        &user,
+    );
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+    let r = req(
+        "POST",
+        "/api/filebrowser/batch-copy",
+        "",
+        Some(json!({"copies": [{"from": "a.txt", "to": "batchcopy.txt"}]})),
+        None,
+        &user,
+    );
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+    let r = req(
+        "POST",
+        "/api/filebrowser/batch-delete",
+        "",
+        Some(json!({"paths": ["copy.txt"]})),
+        None,
+        &user,
+    );
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+
+    // Share create + delete through HTTP routes.
+    let r = req(
+        "POST",
+        "/api/filebrowser/share",
+        "",
+        Some(json!({"path": "a.txt"})),
+        None,
+        &user,
+    );
+    let created = app.handle_http(&r).unwrap();
+    assert_eq!(created.status, 200);
+    let token = body_json(&created)["token"].as_str().unwrap().to_string();
+    let r = req(
+        "DELETE",
+        "/api/filebrowser/share",
+        &format!("token={token}"),
+        None,
+        None,
+        &user,
+    );
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+    let r = req(
+        "DELETE",
+        "/api/filebrowser/share",
+        &format!("token={token}"),
+        None,
+        None,
+        &user,
+    );
+    assert_eq!(app.handle_http(&r).unwrap().status, 404);
+
+    // Trash routes: delete -> list -> restore -> delete -> purge -> empty.
+    let r = req(
+        "DELETE",
+        "/api/filebrowser/delete",
+        "path=batchcopy.txt",
+        None,
+        None,
+        &user,
+    );
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+    let r = req("GET", "/api/filebrowser/trash", "", None, None, &user);
+    let listed = app.handle_http(&r).unwrap();
+    assert_eq!(listed.status, 200);
+    let id = body_json(&listed)["entries"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = req(
+        "POST",
+        &format!("/api/filebrowser/trash/{id}/restore"),
+        "",
+        Some(json!({})),
+        None,
+        &user,
+    );
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+    let r = req(
+        "DELETE",
+        "/api/filebrowser/delete",
+        "path=batchcopy.txt",
+        None,
+        None,
+        &user,
+    );
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+    let r = req("GET", "/api/filebrowser/trash", "", None, None, &user);
+    let listed = app.handle_http(&r).unwrap();
+    let id = body_json(&listed)["entries"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = req(
+        "DELETE",
+        &format!("/api/filebrowser/trash/{id}"),
+        "",
+        None,
+        None,
+        &user,
+    );
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+    let r = req("DELETE", "/api/filebrowser/trash", "", None, None, &user);
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+    let r = req(
+        "POST",
+        "/api/filebrowser/trash/purge-expired",
+        "",
+        None,
+        None,
+        &user,
+    );
+    assert_eq!(app.handle_http(&r).unwrap().status, 200);
+
+    // POST /delete route (wired through DELETE only, verify non-delete is None).
+    let r = req("POST", "/api/filebrowser/delete", "", None, None, &user);
+    assert!(app.handle_http(&r).is_none());
+}
+
+#[test]
+fn start_no_root_returns_error() {
+    let err = start_from_toml("[apps.filebrowser]\nmax_upload_mb = 1\n")
+        .err()
+        .expect("start without root must fail");
+    assert!(
+        err.to_string().contains("no root configured"),
+        "err: {err}"
+    );
+}
+
+#[test]
+fn start_creates_configured_root_and_applies_settings() {
+    let tmp = TempDir::new().unwrap();
+    let new_root = tmp.path().join("newroot");
+    let raw = format!(
+        "[apps.filebrowser]\nroot = {:?}\nmax_upload_mb = 2\nallow_delete = false\n",
+        new_root.to_string_lossy()
+    );
+    let running = start_from_toml(&raw).unwrap();
+    assert_eq!(running.app.root().unwrap(), new_root);
+    assert!(new_root.is_dir());
+    let status = body_json(&running.app.handle_status());
+    assert_eq!(status["max_upload_mb"], 2);
+    assert_eq!(status["allow_delete"], false);
+    // Second start with existing root also works.
+    let running2 = start_from_toml(&raw).unwrap();
+    assert_eq!(running2.app.root().unwrap(), new_root);
+}
+
+#[test]
+fn start_symlink_root_returns_error() {
+    let tmp = TempDir::new().unwrap();
+    let real = tmp.path().join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = tmp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let raw = format!(
+        "[apps.filebrowser]\nroot = {:?}\n",
+        link.to_string_lossy()
+    );
+    assert!(start_from_toml(&raw).is_err());
+}
+
+#[test]
+fn start_filesync_root_fallback_bus_publish_and_trash_gc() {
+    let tmp = TempDir::new().unwrap();
+    let fs_root = tmp.path().join("fsroot");
+    let base = tmp.path().join("base");
+    std::fs::create_dir_all(&base).unwrap();
+    let raw = format!(
+        "[apps.filesync]\nroot = {:?}\ntrash_expiry_days = 2\n\n[spaces]\nbase_dirs = [{:?}]\n",
+        fs_root.to_string_lossy(),
+        base.to_string_lossy()
+    );
+    let cfg = FrameworkConfig::from_toml(&raw).unwrap();
+    let shares = ShareStore::from_config(&cfg, None);
+    let bus = MessageBus::new();
+    let rx_created = bus.sub("share.created");
+    let rx_added = bus.sub("grant_added");
+    let rx_revoked = bus.sub("grant_revoked");
+    let rx_deleted = bus.sub("share.deleted");
+    let registry = AppRegistry::new(
+        Arc::clone(&bus),
+        Arc::new(cfg.clone()),
+        UserStore::empty(),
+        PathBuf::from("/tmp/opencode/config.toml"),
+        Arc::clone(&shares),
+    );
+    let app = FileBrowserApp::new(&cfg);
+    registry.register(app.clone()).unwrap();
+    let _running = Running { registry, app: app.clone(), _shares: shares };
+
+    // Root came from [apps.filesync].root and was created.
+    assert_eq!(app.root().unwrap(), fs_root);
+    assert!(fs_root.is_dir());
+
+    let admin = user_ctx("admin", &["admin", "user"]);
+    let resp = app
+        .handle_http(&req(
+            "POST",
+            "/api/filebrowser/spaces",
+            "",
+            Some(json!({"name": "BusDocs", "path": base.join("busdocs")})),
+            Some(admin.clone()),
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let sid = body_json(&resp)["share"]["id"].as_str().unwrap().to_string();
+    let msg = rx_created.try_recv().expect("share.created published");
+    assert_eq!(msg.source, "filebrowser");
+    assert_eq!(msg.payload["share_id"], sid);
+
+    let resp = app
+        .handle_http(&req(
+            "POST",
+            "/api/filebrowser/space-grants",
+            "",
+            Some(json!({
+                "share_id": sid,
+                "principal_type": "user",
+                "principal": "bob",
+                "role": "viewer",
+                "prefix": ""
+            })),
+            Some(admin.clone()),
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let msg = rx_added.try_recv().expect("grant_added published");
+    assert_eq!(msg.payload["principal"], "bob");
+
+    let resp = app
+        .handle_http(&req(
+            "DELETE",
+            "/api/filebrowser/space-grants",
+            &format!("share_id={sid}&principal_type=user&principal=bob&prefix="),
+            None,
+            Some(admin.clone()),
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let msg = rx_revoked.try_recv().expect("grant_revoked published");
+    assert_eq!(msg.payload["principal"], "bob");
+
+    let resp = app
+        .handle_http(&req(
+            "DELETE",
+            &format!("/api/filebrowser/spaces/{sid}"),
+            "",
+            None,
+            Some(admin),
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let msg = rx_deleted.try_recv().expect("share.deleted published");
+    assert_eq!(msg.payload["share_id"], sid);
+}
+
+#[test]
+fn start_shares_fallback_and_scope_resolution_variants() {
+    let tmp = TempDir::new().unwrap();
+    let share_a = tmp.path().join("share_a");
+    let share_b = tmp.path().join("share_b");
+    let root_inner = tmp.path().join("inner");
+    std::fs::create_dir_all(&share_a).unwrap();
+    std::fs::create_dir_all(&share_b).unwrap();
+    std::fs::create_dir_all(&root_inner).unwrap();
+    std::fs::write(share_a.join("fa.txt"), b"a").unwrap();
+    std::fs::write(share_b.join("fb.txt"), b"b").unwrap();
+
+    let raw = format!(
+        "[[shares]]\nid = \"s1\"\nname = \"Alpha\"\npath = {:?}\nowner = \"alice\"\n\
+         [[shares]]\nid = \"s2\"\nname = \"Beta\"\npath = {:?}\nowner = \"carol\"\n\
+         [[grants]]\nshare_id = \"s1\"\nprincipal_type = \"user\"\nprincipal = \"bob\"\nrole = \"viewer\"\nprefix = \"\"\n",
+        share_a.to_string_lossy(),
+        share_b.to_string_lossy()
+    );
+
+    // Start fallback: root comes from the first share when no app root is set.
+    let running = start_from_toml(&raw).unwrap();
+    assert_eq!(running.app.root().unwrap(), share_a);
+
+    // auth_service Some branch in share access: link created by grantee.
+    running.app.shares.write().insert(
+        "tokstart".into(),
+        PublicLink {
+            token: "tokstart".into(),
+            share_id: "s1".into(),
+            prefix: "fa.txt".into(),
+            path: "fa.txt".into(),
+            is_dir: false,
+            name: "fa.txt".into(),
+            password_protected: false,
+            password_hash: None,
+            expires_ms: None,
+            created_by: "bob".into(),
+            created_ms: now_ms(),
+            download_count: 0,
+        },
+    );
+    let resp = running
+        .app
+        .handle_http(&req(
+            "GET",
+            "/api/filebrowser/s/tokstart",
+            "",
+            None,
+            None,
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"a");
+
+    // Build an app whose inner root is not one of the shares to exercise
+    // accessible-share / header / name resolution.
+    let cfg = FrameworkConfig::from_toml(&raw).unwrap();
+    let app = make_app(&root_inner, cfg);
+    let bob = user_ctx("bob", &["user"]);
+    let dave = user_ctx("dave", &["user"]);
+
+    // resolve_scope: shares configured but no auth -> 401 from direct handler.
+    assert_eq!(
+        app.handle_ls(&req("GET", "/api/filebrowser/ls", "", None, None, &[]))
+            .status,
+        401
+    );
+
+    // Sole accessible share chosen automatically.
+    let resp = app.handle_ls(&req(
+        "GET",
+        "/api/filebrowser/ls",
+        "",
+        None,
+        Some(bob.clone()),
+        &[],
+    ));
+    assert_eq!(
+        resp.status,
+        200,
+        "body: {} grants={:?}",
+        String::from_utf8_lossy(&resp.body),
+        app.share_store().grants_for_share("s1")
+    );
+    let entries = body_json(&resp)["entries"].as_array().unwrap().clone();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"], "fa.txt");
+
+    // Explicit share by id, by name (case-insensitive), by headers.
+    for (query, headers) in [
+        ("share=s1", vec![]),
+        ("share=alpha", vec![]),
+        ("", vec![("x-bytehive-share", "s1")]),
+        ("", vec![("share", "s1")]),
+    ] {
+        let resp = app
+            .handle_http(&req(
+                "GET",
+                "/api/filebrowser/ls",
+                query,
+                None,
+                Some(bob.clone()),
+                &headers,
+            ))
+            .unwrap();
+        assert_eq!(resp.status, 200, "query={query} headers={headers:?}");
+    }
+
+    // Unknown explicit share -> 404.
+    let resp = app.handle_ls(&req(
+        "GET",
+        "/api/filebrowser/ls",
+        "share=ghost",
+        None,
+        Some(bob.clone()),
+        &[],
+    ));
+    assert_eq!(resp.status, 404);
+
+    // Nobody with no accessible shares among multiple -> 404 share required.
+    let resp = app.handle_ls(&req(
+        "GET",
+        "/api/filebrowser/ls",
+        "",
+        None,
+        Some(dave.clone()),
+        &[],
+    ));
+    assert_eq!(resp.status, 404);
+    assert!(String::from_utf8_lossy(&resp.body).contains("share parameter required"));
+
+    // Single-share store fallback when accessible is empty for the user.
+    let single_raw = format!(
+        "[[shares]]\nid = \"s1\"\nname = \"Only\"\npath = {:?}\nowner = \"owner\"\n",
+        share_a.to_string_lossy()
+    );
+    let single_cfg = FrameworkConfig::from_toml(&single_raw).unwrap();
+    let single_app = make_app(&root_inner, single_cfg);
+    // resolve picks the only share, then root-level access check denies dave.
+    let resp = single_app.handle_ls(&req(
+        "GET",
+        "/api/filebrowser/ls",
+        "",
+        None,
+        Some(dave.clone()),
+        &[],
+    ));
+    assert_eq!(resp.status, 403);
+
+    // by_root branch: inner root equals a share path -> selected without param.
+    let cfg2 = FrameworkConfig::from_toml(&raw).unwrap();
+    let by_root_app = make_app(&share_a, cfg2);
+    let resp = by_root_app.handle_ls(&req(
+        "GET",
+        "/api/filebrowser/ls",
+        "",
+        None,
+        Some(bob.clone()),
+        &[],
+    ));
+    assert_eq!(resp.status, 200);
+    let entries = body_json(&resp)["entries"].as_array().unwrap().clone();
+    assert_eq!(entries[0]["name"], "fa.txt");
+}

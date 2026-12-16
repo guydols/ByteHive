@@ -351,4 +351,101 @@ mod tests {
         );
         registry.stop_all();
     }
+
+    fn test_registry(cfg: &Arc<FrameworkConfig>, config_path: PathBuf) -> Arc<AppRegistry> {
+        let shares = ShareStore::from_config(cfg, Some(config_path.clone()));
+        AppRegistry::new(
+            MessageBus::new(),
+            Arc::clone(cfg),
+            UserStore::empty(),
+            config_path,
+            shares,
+        )
+    }
+
+    fn table(entries: &[(&str, &str)]) -> toml::Value {
+        let mut m = toml::map::Map::new();
+        for (k, v) in entries {
+            m.insert((*k).into(), toml::Value::String((*v).into()));
+        }
+        toml::Value::Table(m)
+    }
+
+    #[test]
+    fn registration_helpers_skip_absent_sections() {
+        let (_d, cfg_path) = tmp_file("config.toml", None);
+        let cfg = Arc::new(FrameworkConfig::default());
+        let registry = test_registry(&cfg, cfg_path);
+        register_filesync(&registry, &cfg);
+        register_filebrowser(&registry, &cfg);
+        register_notes(&registry, &cfg);
+        assert!(registry.app_info("filesync").is_none());
+        assert!(registry.app_info("filebrowser").is_none());
+        assert!(registry.app_info("notes").is_none());
+        registry.stop_all();
+    }
+
+    #[test]
+    fn register_notes_logs_failure_for_invalid_folder() {
+        let (_d, cfg_path) = tmp_file("config.toml", None);
+        let mut cfg = FrameworkConfig::default();
+        cfg.apps
+            .insert("notes".into(), table(&[("folder", "/absolute")]));
+        let cfg = Arc::new(cfg);
+        let registry = test_registry(&cfg, cfg_path);
+        register_notes(&registry, &cfg);
+        assert!(registry.app_info("notes").is_none());
+        registry.stop_all();
+    }
+
+    #[test]
+    fn register_filesync_logs_failure_for_invalid_config() {
+        let (_d, cfg_path) = tmp_file("config.toml", None);
+        let mut cfg = FrameworkConfig::default();
+        cfg.apps.insert(
+            "filesync".into(),
+            toml::Value::Table(toml::map::Map::new()),
+        );
+        let cfg = Arc::new(cfg);
+        let registry = test_registry(&cfg, cfg_path);
+        register_filesync(&registry, &cfg);
+        assert!(registry.app_info("filesync").is_none());
+        registry.stop_all();
+    }
+
+    #[test]
+    fn register_filesync_success_server_mode() {
+        let (d, cfg_path) = tmp_file("config.toml", None);
+        let mut cfg = FrameworkConfig::default();
+        cfg.apps.insert(
+            "filesync".into(),
+            table(&[("mode", "server"), ("bind_addr", "127.0.0.1:0")]),
+        );
+        let cfg = Arc::new(cfg);
+        let registry = test_registry(&cfg, cfg_path);
+        register_filesync(&registry, &cfg);
+        let info = registry.app_info("filesync").expect("filesync registered");
+        assert_eq!(info.status, bytehive_core::AppStatus::Running);
+        registry.stop_all();
+        drop(d);
+    }
+
+    #[test]
+    fn register_filebrowser_logs_failure_for_unusable_root() {
+        let (d, cfg_path) = tmp_file("config.toml", None);
+        let blocker = cfg_path.parent().unwrap().join("blocker");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+        let root = blocker.join("sub");
+        let mut cfg = FrameworkConfig::default();
+        cfg.apps.insert(
+            "filebrowser".into(),
+            table(&[("root", root.to_str().unwrap())]),
+        );
+        let cfg = Arc::new(cfg);
+        let registry = test_registry(&cfg, cfg_path);
+        register_filebrowser(&registry, &cfg);
+        assert!(registry.app_info("filebrowser").is_none());
+        registry.stop_all();
+        drop(d);
+    }
 }

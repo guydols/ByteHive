@@ -649,4 +649,260 @@ mod heartbeat_tests {
         let err = res.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
+
+    #[test]
+    fn heartbeat_ping_disconnected_and_clock_jump() {
+        // Ping is queued when idle and the queue has room.
+        let (conn, rx) = test_conn(8);
+        set_walls(
+            &conn,
+            Duration::from_secs(HEARTBEAT_INTERVAL_SECS + 1),
+            Duration::from_secs(1),
+        );
+        conn.heartbeat_maintenance().unwrap();
+        assert!(rx.try_recv().is_ok(), "expected queued Ping frame");
+
+        // Disconnected send queue surfaces as BrokenPipe while sending Ping.
+        let (conn2, rx2) = test_conn(8);
+        drop(rx2);
+        set_walls(
+            &conn2,
+            Duration::from_secs(HEARTBEAT_INTERVAL_SECS + 1),
+            Duration::from_secs(1),
+        );
+        let err = conn2.heartbeat_maintenance().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        // Backwards wall-clock jump re-baselines instead of tripping.
+        let (conn3, _rx3) = test_conn(8);
+        let future = SystemTime::now() + Duration::from_secs(60);
+        *conn3.last_send_wall.lock() = future;
+        *conn3.last_recv_wall.lock() = future;
+        assert!(conn3.heartbeat_maintenance().is_ok());
+
+        // Error message mentioning heartbeat is treated as heartbeat timeout.
+        let err = io::Error::new(io::ErrorKind::Other, "heartbeat timeout: no data");
+        assert!(is_heartbeat_timeout(&err));
+        assert!(is_heartbeat_timeout(&io::Error::new(
+            io::ErrorKind::TimedOut,
+            "other"
+        )));
+        assert!(!is_heartbeat_timeout(&io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "closed"
+        )));
+    }
+
+    #[test]
+    fn send_frame_paths_and_backpressure_branches() {
+        let frame: Frame = Arc::new(vec![0u8; 8]);
+
+        // Queue-depth logging branches (over half, then nearly full).
+        let (conn, _rx) = test_conn(SEND_QUEUE_DEPTH);
+        for _ in 0..258 {
+            assert!(conn.try_send_frame(frame.clone()));
+        }
+        conn.send_frame(frame.clone()).unwrap();
+        while conn.send_tx.len() < SEND_QUEUE_DEPTH - 1 {
+            assert!(conn.try_send_frame(frame.clone()));
+        }
+        conn.send_frame(frame.clone()).unwrap();
+
+        // Public send_with_heartbeat serialises and queues.
+        let (conn_hb, rx_hb) = test_conn(8);
+        conn_hb.send_with_heartbeat(&Message::SyncComplete).unwrap();
+        assert!(rx_hb.try_recv().is_ok());
+
+        // Disconnected queue on send_frame and heartbeat poll.
+        let (conn_d, rx_d) = test_conn(4);
+        drop(rx_d);
+        let err = conn_d.send_frame(frame.clone()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        let err = conn_d
+            .send_frame_with_heartbeat_poll(frame.clone(), Duration::from_millis(1))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        // try_send_frame: success, full, disconnected.
+        let (conn_t, _rx_t) = test_conn(1);
+        assert!(conn_t.try_send_frame(frame.clone()));
+        assert!(!conn_t.try_send_frame(frame.clone()));
+        let (conn_td, rx_td) = test_conn(1);
+        drop(rx_td);
+        assert!(!conn_td.try_send_frame(frame.clone()));
+
+        // shutdown queues None; shutdown on disconnected queue is harmless.
+        let (conn_s, rx_s) = test_conn(4);
+        conn_s.shutdown();
+        assert!(rx_s.try_recv().unwrap().is_none());
+        let (conn_sd, rx_sd) = test_conn(4);
+        drop(rx_sd);
+        conn_sd.shutdown();
+    }
+
+    #[test]
+    fn recv_paths_timeout_error_and_disconnect() {
+        let (recv_tx, recv_rx) = bounded::<io::Result<Message>>(4);
+        let (send_tx, _send_rx) = bounded::<Option<Frame>>(4);
+        let now = SystemTime::now();
+        let conn = Connection {
+            recv_rx: Mutex::new(recv_rx),
+            send_tx,
+            last_send_wall: Mutex::new(now),
+            last_recv_wall: Arc::new(Mutex::new(now)),
+            peer_cert: None,
+        };
+        let err = conn.recv_timeout(Duration::from_millis(10)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        recv_tx.send(Ok(Message::SyncComplete)).unwrap();
+        assert!(matches!(conn.recv(), Ok(Message::SyncComplete)));
+
+        recv_tx
+            .send(Err(io::Error::new(io::ErrorKind::Other, "boom")))
+            .unwrap();
+        assert!(conn.recv().is_err());
+
+        drop(recv_tx);
+        assert_eq!(
+            conn.recv().unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(
+            conn.recv_timeout(Duration::from_millis(10))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+    }
+}
+
+#[cfg(test)]
+mod frame_reader_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct ScriptReader {
+        steps: VecDeque<io::Result<Vec<u8>>>,
+    }
+
+    impl ScriptReader {
+        fn new(steps: Vec<io::Result<Vec<u8>>>) -> Self {
+            Self {
+                steps: steps.into(),
+            }
+        }
+
+        fn eof() -> Self {
+            Self::new(vec![Ok(Vec::new())])
+        }
+    }
+
+    impl Read for ScriptReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let step = self.steps.pop_front().unwrap_or_else(|| Ok(Vec::new()));
+            match step {
+                Ok(data) if data.is_empty() => Ok(0),
+                Ok(data) => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    if n < data.len() {
+                        self.steps.push_front(Ok(data[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    fn frame_bytes(msg: &Message) -> Vec<u8> {
+        protocol::serialise_message(msg).unwrap()
+    }
+
+    #[test]
+    fn frame_reader_handles_eof_oversize_timeouts_and_errors() {
+        // EOF while reading header.
+        let mut reader = FrameReader::new();
+        let err = reader.poll(&mut ScriptReader::eof()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Header timeout and other error.
+        let mut reader = FrameReader::new();
+        let mut r = ScriptReader::new(vec![Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "timeout",
+        ))]);
+        assert!(reader.poll(&mut r).unwrap().is_none());
+        let mut reader = FrameReader::new();
+        let mut r = ScriptReader::new(vec![Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "nope",
+        ))]);
+        assert_eq!(
+            reader.poll(&mut r).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // Oversized header.
+        let mut reader = FrameReader::new();
+        let bad_len = ((MAX_FRAME_BYTES + 1) as u32).to_be_bytes().to_vec();
+        let mut r = ScriptReader::new(vec![Ok(bad_len)]);
+        let err = reader.poll(&mut r).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("MAX_FRAME_BYTES"));
+
+        // Body EOF.
+        let mut reader = FrameReader::new();
+        let mut r = ScriptReader::new(vec![Ok(vec![0, 0, 0, 4]), Ok(Vec::new())]);
+        let err = reader.poll(&mut r).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Body timeout then recovery on the next poll, then a second frame.
+        let full = frame_bytes(&Message::SyncComplete);
+        let second = frame_bytes(&Message::Ping);
+        let mut reader = FrameReader::new();
+        let mut r = ScriptReader::new(vec![
+            Ok(full[..4].to_vec()),
+            Err(io::Error::new(io::ErrorKind::TimedOut, "slow")),
+            Ok(full[4..].to_vec()),
+            Ok(second),
+        ]);
+        assert!(reader.poll(&mut r).unwrap().is_none());
+        assert!(matches!(reader.poll(&mut r).unwrap(), Some(Message::SyncComplete)));
+        assert!(matches!(reader.poll(&mut r).unwrap(), Some(Message::Ping)));
+        assert_eq!(
+            reader.poll(&mut r).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        // Body intermediate error.
+        let mut reader = FrameReader::new();
+        let mut r = ScriptReader::new(vec![
+            Ok(vec![0, 0, 0, 4]),
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "bad")),
+        ]);
+        assert_eq!(
+            reader.poll(&mut r).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // Invalid compressed body and invalid bincode payload.
+        let mut reader = FrameReader::new();
+        let mut r = ScriptReader::new(vec![Ok(vec![0, 0, 0, 4]), Ok(vec![0, 0, 0, 0])]);
+        assert_eq!(
+            reader.poll(&mut r).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let garbage = lz4_flex::compress_prepend_size(&[0xff, 0xff, 0xff, 0xff]);
+        let mut hdr = (garbage.len() as u32).to_be_bytes().to_vec();
+        hdr.extend_from_slice(&garbage);
+        let mut reader = FrameReader::new();
+        let mut r = ScriptReader::new(vec![Ok(hdr)]);
+        assert_eq!(
+            reader.poll(&mut r).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }

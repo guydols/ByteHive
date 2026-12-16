@@ -3543,3 +3543,1944 @@ pub fn format_unix_secs(secs: u64) -> String {
 
     format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::action_journal::JournalEntry;
+    use crate::common::PendingChanges;
+    use crate::exclusions::{ExclusionConfig, Exclusions};
+    use crate::gui::state::{new_shared_state, ConnectionStatus};
+    use crate::ledger::TombstoneOrigin;
+    use crate::protocol::{FileBundle, FileData, FileMetadata, Manifest, Message};
+    use crate::sync_engine::{ScanTripwireReport, SyncEngine};
+    use bytehive_core::safefs::{write_marker, MarkerState, ShareMarker};
+    use bytehive_core::shares::Role;
+    use bytehive_core::MessageBus;
+    use std::collections::HashMap;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::OnceLock;
+    use std::time::SystemTime;
+
+    fn tls() -> Arc<rustls::ClientConfig> {
+        static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+        TLS.get_or_init(crate::app::build_ephemeral_client_tls_config)
+            .clone()
+    }
+
+    fn test_client(root: &Path, node: &str) -> (Client, Arc<SyncEngine>) {
+        let ex = Arc::new(Exclusions::compile(&ExclusionConfig::default()));
+        let engine = Arc::new(SyncEngine::new(root.to_path_buf(), node.to_string(), ex));
+        let client = Client {
+            engine: engine.clone(),
+            server_addr: "127.0.0.1:1".to_string(),
+            bus: None,
+            stopped: Arc::new(AtomicBool::new(false)),
+            identity_dir: root.to_path_buf(),
+            tls_config: tls(),
+            gui_state: None,
+            awaiting_approval: Arc::new(AtomicBool::new(false)),
+            active_conn: Arc::new(Mutex::new(None)),
+            bind_share: Mutex::new(None),
+            status: Arc::new(parking_lot::RwLock::new(ClientStatusInfo::default())),
+            adopt_requested: Arc::new(AtomicBool::new(false)),
+            share_cache_cb: Mutex::new(None),
+            timing: Mutex::new(RunTiming::default()),
+            wake: Arc::new((Mutex::new(false), Condvar::new())),
+            policy_seen: AtomicBool::new(false),
+            tripwire: Arc::new(Mutex::new(ClientTripwireState::default())),
+        };
+        (client, engine)
+    }
+
+    fn old_mtime(path: &Path) {
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        filetime::set_file_mtime(path, filetime::FileTime::from(old)).unwrap();
+    }
+
+    fn write_old(root: &Path, rel: &str, content: &[u8]) -> PathBuf {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, content).unwrap();
+        old_mtime(&p);
+        PathBuf::from(rel)
+    }
+
+    fn file_meta(rel: &str, content: &[u8], modified_ms: u64) -> FileMetadata {
+        FileMetadata {
+            rel_path: PathBuf::from(rel),
+            size: content.len() as u64,
+            hash: *blake3::hash(content).as_bytes(),
+            modified_ms,
+            change_sequence: 0,
+            is_dir: false,
+        }
+    }
+
+    fn bundle(rel: &str, content: &[u8], modified_ms: u64) -> FileBundle {
+        FileBundle {
+            files: vec![FileData {
+                metadata: file_meta(rel, content, modified_ms),
+                content: content.to_vec(),
+                action_ms: None,
+            }],
+            bundle_id: 1,
+        }
+    }
+
+    fn loopback_pair() -> (Arc<Connection>, Arc<Connection>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let server_tls = crate::app::build_server_tls_config(dir.path()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = stream.set_nodelay(true);
+            Connection::new_server(stream, server_tls).unwrap()
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let _ = stream.set_nodelay(true);
+        let client_tls =
+            crate::app::build_client_tls_config(&dir.path().join("client")).unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("filesync.local")
+            .unwrap()
+            .to_owned();
+        let client = Connection::new_client(stream, client_tls, server_name).unwrap();
+        let server = server.join().unwrap();
+        (Arc::new(client), Arc::new(server))
+    }
+
+    fn recv_msg(conn: &Connection) -> Message {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match conn.recv_timeout(Duration::from_millis(50)) {
+                Ok(m) => return m,
+                Err(e)
+                    if e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    assert!(Instant::now() < deadline, "timed out waiting for message");
+                }
+                Err(e) => panic!("recv failed: {e}"),
+            }
+        }
+    }
+
+    fn recv_none(conn: &Connection, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        loop {
+            match conn.recv_timeout(Duration::from_millis(25)) {
+                Ok(_) => return false,
+                Err(e)
+                    if e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    if Instant::now() >= deadline {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+
+    fn wait_closed(conn: &Connection) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match conn.recv_timeout(Duration::from_millis(25)) {
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    assert!(Instant::now() < deadline, "peer did not observe shutdown");
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    fn with_marker(root: &Path, id: &str, state: MarkerState) {
+        std::fs::create_dir_all(root).unwrap();
+        write_marker(
+            root,
+            &ShareMarker {
+                share_id: id.to_string(),
+                state,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn status_label_covers_all_variants() {
+        assert_eq!(ClientShareStatus::Connecting.label(), "Connecting…");
+        assert_eq!(ClientShareStatus::Online.label(), "Connected");
+        assert_eq!(ClientShareStatus::Offline("x".into()).label(), "Offline");
+        assert_eq!(ClientShareStatus::NeedsAdopt.label(), "Offline — needs Adopt");
+        assert_eq!(ClientShareStatus::Revoked.label(), "Revoked");
+        assert_eq!(ClientShareStatus::HardError("e".into()).label(), "Error");
+        assert_eq!(ClientShareStatus::ReadOnly.label(), "Read-only");
+        assert_eq!(ClientShareStatus::Detached.label(), "Detached");
+        assert_eq!(ClientShareStatus::LocalOnly.label(), "Local-only files");
+        assert_eq!(
+            ClientShareStatus::WaitingAdmin {
+                hold_id: "h".into(),
+                count: 1
+            }
+            .label(),
+            "Waiting for admin"
+        );
+    }
+
+    #[test]
+    fn share_list_visible_and_resolve_bind_target_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, _engine) = test_client(dir.path(), "cli");
+        assert_eq!(client.resolve_bind_target(), (String::new(), None));
+        assert!(!client.share_list_visible(&[]));
+        let shares = vec![ShareListItem {
+            id: "id-1".into(),
+            name: "Docs".into(),
+            role: Role::Editor,
+        }];
+        assert!(client.share_list_visible(&shares));
+
+        client.set_share_binding("Docs", None);
+        assert_eq!(
+            client.resolve_bind_target(),
+            ("Docs".to_string(), None)
+        );
+        assert!(client.share_list_visible(&shares));
+        assert!(!client.share_list_visible(&[ShareListItem {
+            id: "id-1".into(),
+            name: "Other".into(),
+            role: Role::Editor,
+        }]));
+
+        client.set_share_binding("Docs", Some("id-2".into()));
+        assert!(!client.share_list_visible(&shares));
+        assert!(client.share_list_visible(&[ShareListItem {
+            id: "id-2".into(),
+            name: "Other".into(),
+            role: Role::Viewer,
+        }]));
+
+        // Fallback to marker when no explicit binding is set.
+        with_marker(dir.path(), "marker-id", MarkerState::Bound);
+        let (client2, _e2) = test_client(dir.path(), "cli2");
+        assert_eq!(
+            client2.resolve_bind_target(),
+            (String::new(), Some("marker-id".into()))
+        );
+        assert!(client2.share_list_visible(&[ShareListItem {
+            id: "marker-id".into(),
+            name: "x".into(),
+            role: Role::Editor,
+        }]));
+        assert!(!client2.share_list_visible(&shares));
+
+        // Unreadable/corrupt marker falls back to no id.
+        std::fs::write(dir.path().join(".bh_filesync/share-id"), b"{bad json").unwrap();
+        let (client3, _e3) = test_client(dir.path(), "cli3");
+        assert_eq!(client3.resolve_bind_target(), (String::new(), None));
+    }
+
+    #[test]
+    fn update_policy_first_apply_narrow_detach_and_regrant() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        with_marker(root, "s1", MarkerState::Bound);
+        let (client, engine) = test_client(root, "cli");
+
+        // Seed one tracked manifest file, one local disk file not yet in the
+        // manifest, one tombstone and one journal entry (incl. rename target)
+        // all under the "ro" prefix.
+        write_old(root, "ro/manifest.txt", b"m");
+        engine.scan().unwrap();
+        write_old(root, "ro/disk.txt", b"d");
+        engine.record_delete(PathBuf::from("ro/dead.txt"), 10, "peer", None, None);
+        engine
+            .journal()
+            .upsert(PathBuf::from("ro/journal.txt"), 11)
+            .unwrap();
+        engine
+            .journal()
+            .rename(PathBuf::from("ro/a.txt"), PathBuf::from("ro/b.txt"), 12)
+            .unwrap();
+
+        // First policy: read-only editor region on "ro" only.
+        let (newly, lost) = client.apply_access_changed(vec![("ro".into(), Role::Editor)]);
+        assert!(newly.is_empty(), "first apply never queues");
+        assert!(lost.is_empty());
+        assert!(!engine.policy().is_full());
+        let st = client.status();
+        assert!(st.read_only);
+        assert!(!st.detached);
+        assert_eq!(st.status, ClientShareStatus::ReadOnly);
+
+        // Second apply: drop all visibility -> narrowing forgets metadata,
+        // local files are kept, status becomes Detached.
+        let (newly, lost) = client.apply_access_changed(vec![]);
+        assert!(newly.is_empty());
+        assert_eq!(lost, vec!["ro".to_string()]);
+        assert!(engine.policy().is_detached());
+        assert!(root.join("ro/manifest.txt").exists());
+        assert!(root.join("ro/disk.txt").exists());
+        assert!(engine.get_manifest().files.is_empty());
+        assert!(engine.ledger_snapshot().is_empty());
+        assert!(engine.journal().is_empty());
+        let st = client.status();
+        assert!(st.detached);
+        assert_eq!(st.status, ClientShareStatus::Detached);
+
+        // Re-grant editor: manifest + disk local files become newly writable,
+        // deduped and sorted; live=true journals them.
+        let (newly, lost) = client.apply_access_changed(vec![("".into(), Role::Editor)]);
+        assert!(lost.is_empty());
+        let ro_newly: Vec<PathBuf> = newly
+            .iter()
+            .filter(|p| p.starts_with("ro"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            ro_newly,
+            vec![
+                PathBuf::from("ro/disk.txt"),
+                PathBuf::from("ro/manifest.txt")
+            ]
+        );
+        let snap = engine.journal().snapshot();
+        assert!(snap.iter().any(|e| e.path == Path::new("ro/disk.txt")));
+        assert!(snap.iter().any(|e| e.path == Path::new("ro/manifest.txt")));
+        assert!(engine.policy().is_full());
+        let st = client.status();
+        assert!(st.detached, "detached latch stays set");
+        assert_eq!(st.status, ClientShareStatus::Detached);
+
+        // Held paths are excluded from newly_writable (stamp ahead of any
+        // same-millisecond live-action record so the tombstone is admitted).
+        engine.record_deletes_batch(
+            &[(PathBuf::from("ro/disk.txt"), None, None)],
+            crate::ledger::now_ms() + 10_000,
+            "peer",
+            TombstoneOrigin::Held,
+        );
+        let (newly, _) = client.apply_access_changed(vec![("".into(), Role::Viewer)]);
+        assert!(newly.is_empty());
+        let (newly, _) = client.apply_access_changed(vec![("".into(), Role::Editor)]);
+        assert!(
+            !newly.contains(&PathBuf::from("ro/disk.txt")),
+            "held disk.txt must be skipped"
+        );
+        assert!(newly.contains(&PathBuf::from("ro/manifest.txt")));
+    }
+
+    #[test]
+    fn update_policy_live_false_and_special_status_preservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (client, engine) = test_client(root, "cli");
+        // Read-only first so a re-grant produces newly_writable.
+        client.update_policy(vec![("".into(), Role::Viewer)], false);
+        write_old(root, "f.txt", b"f");
+        // live=false must not stage/journal re-granted paths.
+        let (newly, _) = client.update_policy(vec![("".into(), Role::Editor)], false);
+        assert_eq!(newly, vec![PathBuf::from("f.txt")]);
+        assert!(engine.journal().is_empty());
+
+        // Special statuses are preserved across policy updates.
+        for special in [
+            ClientShareStatus::WaitingAdmin {
+                hold_id: "h".into(),
+                count: 2,
+            },
+            ClientShareStatus::Revoked,
+            ClientShareStatus::HardError("bad".into()),
+            ClientShareStatus::NeedsAdopt,
+            ClientShareStatus::Offline("off".into()),
+        ] {
+            client.set_status(special.clone());
+            client.apply_access_changed(vec![("".into(), Role::Viewer)]);
+            assert_eq!(client.status().status, special);
+        }
+    }
+
+    #[test]
+    fn handle_permission_denied_clears_metadata_status_and_notifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut client, engine) = test_client(root, "cli");
+        let bus = MessageBus::new();
+        let rx = bus.subscribe("*", 32);
+        let gs = new_shared_state();
+        client.bus = Some(bus);
+        client.gui_state = Some(gs.clone());
+
+        // Empty path list is a no-op.
+        client.handle_permission_denied("nothing", &[]);
+        assert!(client.status().permission_denied.is_empty());
+        assert!(rx.try_recv().is_err());
+
+        let paths = vec![PathBuf::from("b.txt"), PathBuf::from("a.txt")];
+        engine.journal().upsert(PathBuf::from("a.txt"), 5).unwrap();
+        engine.record_delete(PathBuf::from("a.txt"), 5, "cli", None, None);
+        client.handle_permission_denied("denied-a", &paths);
+        client.handle_permission_denied("denied-a2", &paths);
+        let st = client.status();
+        assert_eq!(
+            st.permission_denied,
+            vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]
+        );
+        assert!(engine.journal().is_empty());
+        assert!(engine.ledger_snapshot().is_empty());
+        assert!(gs
+            .read()
+            .log
+            .entries()
+            .iter()
+            .any(|e| e.contains("Permission denied for 2 path(s): denied-a")));
+
+        let mut topics = Vec::new();
+        let mut reasons = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            topics.push(msg.topic.clone());
+            if msg.topic == "filesync.permission_denied" {
+                reasons.push(msg.payload["reason"].as_str().unwrap().to_string());
+                assert_eq!(msg.payload["paths"].as_array().unwrap().len(), 2);
+            }
+        }
+        assert_eq!(
+            topics
+                .iter()
+                .filter(|t| *t == "filesync.permission_denied")
+                .count(),
+            2
+        );
+        assert_eq!(reasons, vec!["denied-a", "denied-a2"]);
+    }
+
+    #[test]
+    fn record_client_rescan_hold_threshold_entries_and_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (client, engine) = test_client(root, "cli");
+
+        let mut deleted: Vec<PathBuf> = (0..19).map(|i| PathBuf::from(format!("f{i:02}"))).collect();
+        let report = ScanTripwireReport {
+            pre_manifest_entries: 100,
+            deleted_paths: deleted.clone(),
+            removed_entries: vec![],
+        };
+        assert!(client.record_client_rescan_hold("s1", &report).is_none());
+
+        deleted.push(PathBuf::from("f19"));
+        let meta = file_meta("f00", b"abc", 1234);
+        let report = ScanTripwireReport {
+            pre_manifest_entries: 100,
+            deleted_paths: deleted.clone(),
+            removed_entries: vec![(PathBuf::from("f00"), meta.clone())],
+        };
+        let hold = client.record_client_rescan_hold("s1", &report).unwrap();
+        assert_eq!(hold.count, 20);
+        assert_eq!(hold.paths.len(), 20);
+        assert_eq!(hold.old_entries.len(), 1);
+        assert_eq!(hold.old_entries[0].0, PathBuf::from("f00"));
+        assert_eq!(hold.old_entries[0].1.hash, meta.hash);
+        assert_eq!(hold.old_entries[0].1.size, meta.size);
+        assert_eq!(hold.old_entries[0].1.modified_ms, meta.modified_ms);
+        assert_eq!(
+            engine.tombstone_paths_with_origin(TombstoneOrigin::Held).len(),
+            20
+        );
+        let st = client.status();
+        assert_eq!(st.held_paths.len(), 20);
+        assert!(matches!(
+            &st.status,
+            ClientShareStatus::WaitingAdmin { hold_id, count }
+                if *hold_id == hold.hold_id && *count == 20
+        ));
+        assert_eq!(client.tripwire.lock().holds.len(), 1);
+
+        // Same paths => same hold id; record replaces instead of duplicating.
+        let hold2 = client.record_client_rescan_hold("s1", &report).unwrap();
+        assert_eq!(hold2.hold_id, hold.hold_id);
+        assert_eq!(client.tripwire.lock().holds.len(), 1);
+        // Missing hash parse: f00 recorded with valid hash string.
+        let infos = engine.held_tombstone_infos();
+        let f00 = infos.iter().find(|(p, _, _)| p == Path::new("f00")).unwrap();
+        assert_eq!(f00.1, Some(crate::hex(&meta.hash)));
+        assert_eq!(f00.2, Some(1234));
+    }
+
+    #[test]
+    fn reconstruct_client_holds_valid_and_corrupt_prev_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (client, engine) = test_client(root, "cli");
+        // No held tombstones => no-op.
+        client.reconstruct_client_holds("s1");
+        assert!(client.tripwire.lock().holds.is_empty());
+
+        let valid_hash = "0a".repeat(32);
+        let bad_hex = "zz".repeat(32);
+        let short_hash = "abcd".to_string();
+        let stamp = crate::ledger::now_ms();
+        engine.record_deletes_batch(
+            &[
+                (PathBuf::from("d_z.txt"), None, None),
+                (PathBuf::from("d_bad.txt"), Some(bad_hex), Some(99)),
+                (PathBuf::from("d_short.txt"), Some(short_hash), None),
+                (PathBuf::from("d_valid.txt"), Some(valid_hash), Some(42)),
+            ],
+            stamp,
+            "peer",
+            TombstoneOrigin::Held,
+        );
+        client.reconstruct_client_holds("s1");
+        let state = client.tripwire.lock();
+        assert_eq!(state.holds.len(), 1);
+        let hold = &state.holds[0];
+        assert_eq!(hold.count, 4);
+        assert_eq!(hold.paths.len(), 4);
+        // paths are sorted.
+        let mut sorted = hold.paths.clone();
+        sorted.sort();
+        assert_eq!(hold.paths, sorted);
+        let find = |name: &str| {
+            hold.old_entries
+                .iter()
+                .find(|(p, _)| p == Path::new(name))
+                .unwrap()
+                .1
+                .clone()
+        };
+        assert_eq!(find("d_valid.txt").hash, [0x0a; 32]);
+        assert_eq!(find("d_valid.txt").modified_ms, 42);
+        assert_eq!(find("d_bad.txt").hash, [0u8; 32]);
+        assert_eq!(find("d_bad.txt").modified_ms, 99);
+        assert_eq!(find("d_short.txt").hash, [0u8; 32]);
+        assert_eq!(find("d_short.txt").modified_ms, 0);
+        assert_eq!(find("d_z.txt").hash, [0u8; 32]);
+        drop(state);
+        let st = client.status();
+        assert_eq!(st.held_paths.len(), 4);
+        assert!(matches!(st.status, ClientShareStatus::WaitingAdmin { .. }));
+
+        // Re-running with same tombstones does not duplicate the hold.
+        client.reconstruct_client_holds("s1");
+        assert_eq!(client.tripwire.lock().holds.len(), 1);
+    }
+
+    #[test]
+    fn merge_held_entries_only_adds_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (client, engine) = test_client(root, "cli");
+        engine.apply_bundle(&bundle("keep.txt", b"local", 500)).unwrap();
+        let mut deleted: Vec<PathBuf> = (0..19).map(|i| PathBuf::from(format!("f{i:02}"))).collect();
+        deleted.push(PathBuf::from("keep.txt"));
+        let keep_meta = file_meta("keep.txt", b"held-old", 10);
+        let new_meta = file_meta("f19", b"new", 20);
+        let report = ScanTripwireReport {
+            pre_manifest_entries: 100,
+            deleted_paths: deleted,
+            removed_entries: vec![
+                (PathBuf::from("keep.txt"), keep_meta),
+                (PathBuf::from("f19"), new_meta.clone()),
+            ],
+        };
+        client.record_client_rescan_hold("s1", &report).unwrap();
+        let mut local = engine.get_manifest();
+        client.merge_held_entries(&mut local);
+        // Existing manifest entry was not overwritten.
+        assert_eq!(local.files[&PathBuf::from("keep.txt")].size, 5);
+        // Missing held entry was inserted from hold.old_entries.
+        assert_eq!(local.files[&PathBuf::from("f19")].hash, new_meta.hash);
+    }
+
+    #[test]
+    fn send_tripwire_reports_sends_each_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (client, _engine) = test_client(root, "cli");
+        let mut deleted: Vec<PathBuf> = (0..19).map(|i| PathBuf::from(format!("f{i:02}"))).collect();
+        deleted.push(PathBuf::from("f19"));
+        let report = ScanTripwireReport {
+            pre_manifest_entries: 100,
+            deleted_paths: deleted,
+            removed_entries: vec![],
+        };
+        let hold = client.record_client_rescan_hold("s1", &report).unwrap();
+        {
+            let mut state = client.tripwire.lock();
+            state.holds.push(ClientHold {
+                hold_id: "hold-2".into(),
+                paths: vec![PathBuf::from("z"), PathBuf::from("a")],
+                count: 2,
+                old_entries: vec![],
+            });
+        }
+        let (conn, peer) = loopback_pair();
+        client.send_tripwire_reports(&conn).unwrap();
+        let mut reports = Vec::new();
+        for _ in 0..2 {
+            match recv_msg(&peer) {
+                Message::TripwireReport {
+                    hold_id,
+                    count,
+                    sample,
+                } => reports.push((hold_id, count, sample)),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let first = reports
+            .iter()
+            .find(|(id, _, _)| *id == hold.hold_id)
+            .unwrap();
+        assert_eq!(first.1, 20);
+        assert_eq!(first.2.len(), 20);
+        let second = reports.iter().find(|(id, _, _)| id == "hold-2").unwrap();
+        assert_eq!(second.1, 2);
+        assert_eq!(second.2, vec![PathBuf::from("a"), PathBuf::from("z")]);
+    }
+
+    #[test]
+    fn handle_server_resolved_unknown_is_noop_and_discard_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (client, engine) = test_client(root, "cli");
+        let (conn0, peer0) = loopback_pair();
+        // Unknown hold id: nothing changes and connection stays open.
+        client.handle_server_resolved(&conn0, "missing", true, vec![], true);
+        assert!(client.status().held_paths.is_empty());
+        peer0.send(&Message::Ping).unwrap();
+        conn0.shutdown();
+        let _ = peer0.recv_timeout(Duration::from_millis(50));
+
+        // Build a real hold with 20 deleted paths.
+        let deleted: Vec<PathBuf> = (0..20).map(|i| PathBuf::from(format!("f{i:02}"))).collect();
+        let report = ScanTripwireReport {
+            pre_manifest_entries: 100,
+            deleted_paths: deleted.clone(),
+            removed_entries: vec![],
+        };
+        let hold = client.record_client_rescan_hold("s1", &report).unwrap();
+        engine
+            .journal()
+            .upsert(PathBuf::from("f00"), 1)
+            .unwrap();
+        let (conn, peer) = loopback_pair();
+        // Chunk 1: discard=false done=false accumulates pending and returns.
+        client.handle_server_resolved(
+            &conn,
+            &hold.hold_id,
+            true,
+            vec![PathBuf::from("extra1")],
+            false,
+        );
+        assert!(engine
+            .ledger_snapshot()
+            .contains(Path::new("f00")));
+        assert!(client
+            .tripwire
+            .lock()
+            .pending_discard
+            .get(&hold.hold_id)
+            .is_some());
+        // Chunk 2: done=true forgets pending+hold paths and shuts conn down.
+        client.handle_server_resolved(
+            &conn,
+            &hold.hold_id,
+            true,
+            vec![PathBuf::from("extra2")],
+            true,
+        );
+        assert!(client.tripwire.lock().holds.is_empty());
+        assert!(client.tripwire.lock().pending_discard.is_empty());
+        assert!(engine.tombstone_paths_with_origin(TombstoneOrigin::Held).is_empty());
+        assert!(engine.journal().is_empty());
+        let st = client.status();
+        assert!(st.held_paths.is_empty());
+        assert_eq!(st.status, ClientShareStatus::Online);
+        wait_closed(&peer);
+
+        // Known only via pending_discard with no hold entry in `holds`.
+        let (conn2, peer2) = loopback_pair();
+        client
+            .tripwire
+            .lock()
+            .pending_discard
+            .insert("p-only".into(), vec![PathBuf::from("x")]);
+        client.handle_server_resolved(&conn2, "p-only", true, vec![], true);
+        assert!(client.tripwire.lock().pending_discard.is_empty());
+        wait_closed(&peer2);
+        // Confirm against unknown hold id is ignored.
+        let (conn3, peer3) = loopback_pair();
+        client.handle_server_resolved(&conn3, "nope", false, vec![], true);
+        assert!(client.status().held_paths.is_empty());
+        peer3.send(&Message::Ping).unwrap();
+        conn3.shutdown();
+        let _ = peer3.recv_timeout(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn handle_server_resolved_confirm_and_inbound_hold_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (client, engine) = test_client(root, "cli");
+        let deleted: Vec<PathBuf> = (0..20).map(|i| PathBuf::from(format!("f{i:02}"))).collect();
+        let report = ScanTripwireReport {
+            pre_manifest_entries: 100,
+            deleted_paths: deleted.clone(),
+            removed_entries: vec![],
+        };
+        let hold = client.record_client_rescan_hold("s1", &report).unwrap();
+        let (conn, peer) = loopback_pair();
+        client.handle_server_resolved(&conn, &hold.hold_id, false, vec![], true);
+        assert!(client.tripwire.lock().holds.is_empty());
+        assert!(engine.tombstone_paths_with_origin(TombstoneOrigin::Held).is_empty());
+        assert_eq!(
+            engine
+                .tombstone_paths_with_origin(TombstoneOrigin::Other)
+                .len(),
+            20
+        );
+        let st = client.status();
+        assert!(st.held_paths.is_empty());
+        assert_eq!(st.status, ClientShareStatus::Online);
+        wait_closed(&peer);
+
+        // Known only as waiting_inbound_hold: confirm clears it and status.
+        let (conn2, peer2) = loopback_pair();
+        {
+            let mut t = client.tripwire.lock();
+            t.waiting_inbound_hold = Some(("inbound-1".into(), 5));
+        }
+        client.set_status(ClientShareStatus::WaitingAdmin {
+            hold_id: "inbound-1".into(),
+            count: 5,
+        });
+        client.handle_server_resolved(&conn2, "inbound-1", false, vec![], true);
+        assert!(client.tripwire.lock().waiting_inbound_hold.is_none());
+        assert_eq!(client.status().status, ClientShareStatus::Online);
+        wait_closed(&peer2);
+
+        // Non-matching WaitingAdmin hold id is preserved on confirm.
+        let (conn3, peer3) = loopback_pair();
+        client.set_status(ClientShareStatus::WaitingAdmin {
+            hold_id: "other".into(),
+            count: 1,
+        });
+        {
+            let mut t = client.tripwire.lock();
+            t.waiting_inbound_hold = Some(("inbound-2".into(), 1));
+        }
+        client.handle_server_resolved(&conn3, "inbound-2", false, vec![], true);
+        assert!(matches!(
+            client.status().status,
+            ClientShareStatus::WaitingAdmin { .. }
+        ));
+        wait_closed(&peer3);
+    }
+
+    #[test]
+    fn await_action_ack_handles_ack_and_interleaved_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (client, engine) = test_client(root, "cli");
+        let gs = new_shared_state();
+        let (conn, peer) = loopback_pair();
+
+        // Direct ack (and partial ack debug path).
+        peer.send(&Message::ActionBatchAck { upto_seq: 3 }).unwrap();
+        let got = await_action_ack(
+            &conn,
+            5,
+            &engine,
+            &client.status,
+            &Some(gs.clone()),
+            &client.tripwire,
+        )
+        .unwrap();
+        assert_eq!(got, 3);
+
+        // PermissionDenied interleaved then ack.
+        engine.journal().upsert(PathBuf::from("deny.txt"), 1).unwrap();
+        engine.record_delete(PathBuf::from("deny.txt"), 1, "cli", None, None);
+        peer.send(&Message::PermissionDenied {
+            reason: "no".into(),
+            paths: vec![PathBuf::from("deny.txt")],
+        })
+        .unwrap();
+        peer.send(&Message::ActionBatchAck { upto_seq: 1 }).unwrap();
+        let got = await_action_ack(
+            &conn,
+            1,
+            &engine,
+            &client.status,
+            &Some(gs.clone()),
+            &client.tripwire,
+        )
+        .unwrap();
+        assert_eq!(got, 1);
+        assert_eq!(
+            client.status.read().permission_denied,
+            vec![PathBuf::from("deny.txt")]
+        );
+        assert!(engine.journal().is_empty());
+
+        // AccessChanged interleaved then ack.
+        peer.send(&Message::AccessChanged {
+            regions: vec![("".into(), Role::Viewer)],
+        })
+        .unwrap();
+        peer.send(&Message::ActionBatchAck { upto_seq: 2 }).unwrap();
+        await_action_ack(
+            &conn,
+            2,
+            &engine,
+            &client.status,
+            &Some(gs.clone()),
+            &client.tripwire,
+        )
+        .unwrap();
+        assert!(!engine.can_write(Path::new("ro/x")));
+        assert_eq!(client.status.read().status, ClientShareStatus::ReadOnly);
+
+        // AccessRevoked returns error and sets status.
+        peer.send(&Message::AccessRevoked {
+            reason: "gone".into(),
+        })
+        .unwrap();
+        let err = await_action_ack(
+            &conn,
+            2,
+            &engine,
+            &client.status,
+            &Some(gs.clone()),
+            &client.tripwire,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("access_revoked"));
+        assert_eq!(client.status.read().status, ClientShareStatus::Revoked);
+
+        // TripwireHold returns WouldBlock and sets waiting state.
+        peer.send(&Message::TripwireHold {
+            hold_id: "h1".into(),
+            count: 4,
+        })
+        .unwrap();
+        let err = await_action_ack(
+            &conn,
+            2,
+            &engine,
+            &client.status,
+            &Some(gs.clone()),
+            &client.tripwire,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(err.to_string().contains("tripwire_hold"));
+        assert_eq!(
+            client.tripwire.lock().waiting_inbound_hold,
+            Some(("h1".into(), 4))
+        );
+        assert!(matches!(
+            client.status.read().status,
+            ClientShareStatus::WaitingAdmin { .. }
+        ));
+
+        // Unexpected message returns InvalidData.
+        peer.send(&Message::SyncComplete).unwrap();
+        let err = await_action_ack(
+            &conn,
+            2,
+            &engine,
+            &client.status,
+            &Some(gs.clone()),
+            &client.tripwire,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("expected ActionBatchAck"));
+
+        // TripwireResolved returns Interrupted after handling.
+        client.set_status(ClientShareStatus::WaitingAdmin {
+            hold_id: "h1".into(),
+            count: 4,
+        });
+        peer.send(&Message::TripwireResolved {
+            hold_id: "h1".into(),
+            discard: false,
+            paths: vec![],
+            done: true,
+        })
+        .unwrap();
+        let err = await_action_ack(
+            &conn,
+            2,
+            &engine,
+            &client.status,
+            &Some(gs),
+            &client.tripwire,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(err.to_string().contains("tripwire_resync"));
+        assert!(client.tripwire.lock().waiting_inbound_hold.is_none());
+        assert_eq!(client.status.read().status, ClientShareStatus::Online);
+    }
+
+    #[test]
+    fn await_action_ack_live_receives_and_disconnects() {
+        let dir = tempfile::tempdir().unwrap();
+        let (conn, _peer) = loopback_pair();
+        let (tx, rx) = bounded::<u64>(4);
+        tx.send(1).unwrap();
+        let got = await_action_ack_live(&rx, &conn, 5).unwrap();
+        assert_eq!(got, 1);
+        tx.send(7).unwrap();
+        assert_eq!(await_action_ack_live(&rx, &conn, 5).unwrap(), 7);
+        drop(tx);
+        let err = await_action_ack_live(&rx, &conn, 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        let _ = dir;
+    }
+
+    #[test]
+    fn compute_deletes_to_push_filters_and_sorts() {
+        let mut local_files = HashMap::new();
+        local_files.insert(
+            PathBuf::from("local.txt"),
+            file_meta("local.txt", b"x", 10),
+        );
+        let mut remote_files = HashMap::new();
+        for (path, mtime) in [
+            ("newer_b.txt", 100u64),
+            ("newer_a.txt", 100),
+            ("older.txt", 200),
+        ] {
+            remote_files.insert(PathBuf::from(path), file_meta(path, b"r", mtime));
+        }
+        let local = Manifest {
+            files: local_files,
+            node_id: "l".into(),
+        };
+        let remote = Manifest {
+            files: remote_files,
+            node_id: "r".into(),
+        };
+        let mut ledger = DeletionLedger::new();
+        // local copy present -> skip (even though remote absent)
+        ledger.record(PathBuf::from("local.txt"), 999, "n".into(), None, None);
+        // remote absent -> skip
+        ledger.record(PathBuf::from("only_local.txt"), 999, "n".into(), None, None);
+        // tombstone not newer than remote -> skip
+        ledger.record(PathBuf::from("older.txt"), 200, "n".into(), None, None);
+        // newer -> pushed, sorted by path with deleter preserved
+        ledger.record(
+            PathBuf::from("newer_b.txt"),
+            300,
+            "peer-b".into(),
+            None,
+            None,
+        );
+        ledger.record(
+            PathBuf::from("newer_a.txt"),
+            300,
+            "peer-a".into(),
+            None,
+            None,
+        );
+        let out = compute_deletes_to_push(&local, &remote, &ledger);
+        assert_eq!(
+            out,
+            vec![
+                (PathBuf::from("newer_a.txt"), 300, "peer-a".to_string()),
+                (PathBuf::from("newer_b.txt"), 300, "peer-b".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn decide_upsert_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (client, engine) = test_client(root, "cli");
+        let entry = |op: JournalOp, path: &str, ms: u64| JournalEntry {
+            seq: 1,
+            op,
+            path: PathBuf::from(path),
+            action_ms: ms,
+        };
+
+        // Not writable -> Settled.
+        write_old(root, "ro.txt", b"ro");
+        client.apply_access_changed(vec![("".into(), Role::Viewer)]);
+        assert!(matches!(
+            decide(&engine, "cli", &entry(JournalOp::Upsert, "ro.txt", 10), 2),
+            Decision::Settled
+        ));
+        client.apply_access_changed(vec![("".into(), Role::Editor)]);
+
+        // Missing path -> Settled.
+        assert!(matches!(
+            decide(&engine, "cli", &entry(JournalOp::Upsert, "gone.txt", 10), 0),
+            Decision::Settled
+        ));
+
+        // Held path -> Settled.
+        let held = write_old(root, "held.txt", b"h");
+        engine.record_deletes_batch(
+            &[(held.clone(), None, None)],
+            100,
+            "peer",
+            TombstoneOrigin::Held,
+        );
+        assert!(matches!(
+            decide(&engine, "cli", &entry(JournalOp::Upsert, "held.txt", 10), 1),
+            Decision::Settled
+        ));
+
+        // Unstable (brand new mtime) -> Stop.
+        std::fs::write(root.join("fresh.txt"), b"fresh").unwrap();
+        assert!(matches!(
+            decide(&engine, "cli", &entry(JournalOp::Upsert, "fresh.txt", 10), 5),
+            Decision::Stop
+        ));
+
+        // Tombstone strictly newer than action -> trash local copy, Settled.
+        let beaten = write_old(root, "beaten.txt", b"beaten");
+        engine.scan().unwrap();
+        engine.record_delete(PathBuf::from("beaten.txt"), 200, "peer", None, None);
+        assert!(matches!(
+            decide(&engine, "cli", &entry(JournalOp::Upsert, "beaten.txt", 100), 6),
+            Decision::Settled
+        ));
+        assert!(!root.join("beaten.txt").exists());
+        assert!(engine.ledger_snapshot().contains(&beaten));
+
+        // Normal -> Send(Upsert), stages live action.
+        let ok = write_old(root, "ok.txt", b"ok");
+        engine.scan().unwrap();
+        match decide(&engine, "cli", &entry(JournalOp::Upsert, "ok.txt", 123), 2) {
+            Decision::Send(Wire::Upsert {
+                path,
+                action_ms,
+                size,
+            }) => {
+                assert_eq!(path, ok);
+                assert_eq!(action_ms, 123);
+                assert_eq!(size, 2);
+            }
+            _ => panic!("expected Send Upsert"),
+        }
+        assert_eq!(
+            engine.ledger_snapshot().alive_since(Path::new("ok.txt")),
+            123
+        );
+    }
+
+    #[test]
+    fn decide_rename_and_delete_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (client, engine) = test_client(root, "cli");
+        let entry = |op: JournalOp, path: &str, ms: u64| JournalEntry {
+            seq: 1,
+            op,
+            path: PathBuf::from(path),
+            action_ms: ms,
+        };
+
+        // Rename blocked by read-only policy -> Settled.
+        client.apply_access_changed(vec![("".into(), Role::Viewer)]);
+        assert!(matches!(
+            decide(
+                &engine,
+                "cli",
+                &entry(
+                    JournalOp::Rename {
+                        to: PathBuf::from("b.txt"),
+                    },
+                    "a.txt",
+                    10
+                ),
+                0
+            ),
+            Decision::Settled
+        ));
+        client.apply_access_changed(vec![("".into(), Role::Editor)]);
+
+        // Rename blocked by held source/target -> Settled.
+        engine.record_deletes_batch(
+            &[(PathBuf::from("hsrc"), None, None)],
+            50,
+            "peer",
+            TombstoneOrigin::Held,
+        );
+        assert!(matches!(
+            decide(
+                &engine,
+                "cli",
+                &entry(
+                    JournalOp::Rename {
+                        to: PathBuf::from("hdst"),
+                    },
+                    "hsrc",
+                    10
+                ),
+                0
+            ),
+            Decision::Settled
+        ));
+
+        // Rename target covered by newer tombstone and source still exists:
+        // delete target, keep source, Settled.
+        write_old(root, "src1", b"src1");
+        write_old(root, "dst1", b"dst1");
+        engine.scan().unwrap();
+        engine.record_delete(PathBuf::from("dst1"), 200, "peer", None, None);
+        assert!(matches!(
+            decide(
+                &engine,
+                "cli",
+                &entry(
+                    JournalOp::Rename {
+                        to: PathBuf::from("dst1"),
+                    },
+                    "src1",
+                    100
+                ),
+                0
+            ),
+            Decision::Settled
+        ));
+        assert!(root.join("src1").exists());
+        assert!(!root.join("dst1").exists());
+
+        // Rename target covered by tombstone and source missing:
+        // returns Send(Delete) for the source.
+        write_old(root, "dst2", b"dst2");
+        engine.scan().unwrap();
+        engine.record_delete(PathBuf::from("dst2"), 200, "peer", None, None);
+        match decide(
+            &engine,
+            "cli",
+            &entry(
+                JournalOp::Rename {
+                    to: PathBuf::from("dst2"),
+                },
+                "src2-missing",
+                100
+            ),
+            0,
+        ) {
+            Decision::Send(Wire::Delete { path, action_ms }) => {
+                assert_eq!(path, PathBuf::from("src2-missing"));
+                assert_eq!(action_ms, 100);
+            }
+            _ => panic!("expected Send Delete"),
+        }
+
+        // Normal rename -> Send(Rename), stages live action on target.
+        match decide(
+            &engine,
+            "cli",
+            &entry(
+                JournalOp::Rename {
+                    to: PathBuf::from("dst3"),
+                },
+                "src3",
+                321
+            ),
+            0,
+        ) {
+            Decision::Send(Wire::Rename {
+                from,
+                to,
+                action_ms,
+            }) => {
+                assert_eq!(from, PathBuf::from("src3"));
+                assert_eq!(to, PathBuf::from("dst3"));
+                assert_eq!(action_ms, 321);
+            }
+            _ => panic!("expected Send Rename"),
+        }
+        assert_eq!(
+            engine.ledger_snapshot().alive_since(Path::new("dst3")),
+            321
+        );
+
+        // Delete blocked by read-only -> Settled.
+        client.apply_access_changed(vec![("".into(), Role::Viewer)]);
+        assert!(matches!(
+            decide(&engine, "cli", &entry(JournalOp::Delete, "x", 10), 0),
+            Decision::Settled
+        ));
+        client.apply_access_changed(vec![("".into(), Role::Editor)]);
+
+        // Delete blocked by held path -> Settled.
+        engine.record_deletes_batch(
+            &[(PathBuf::from("held-del"), None, None)],
+            50,
+            "peer",
+            TombstoneOrigin::Held,
+        );
+        assert!(matches!(
+            decide(&engine, "cli", &entry(JournalOp::Delete, "held-del", 10), 0),
+            Decision::Settled
+        ));
+
+        // Delete of recreated/existing path -> keep content, Settled.
+        write_old(root, "recreated.txt", b"r");
+        assert!(matches!(
+            decide(&engine, "cli", &entry(JournalOp::Delete, "recreated.txt", 10), 0),
+            Decision::Settled
+        ));
+
+        // Normal delete -> Send(Delete), stages tombstone.
+        match decide(&engine, "cli", &entry(JournalOp::Delete, "gone.txt", 77), 0) {
+            Decision::Send(Wire::Delete { path, action_ms }) => {
+                assert_eq!(path, PathBuf::from("gone.txt"));
+                assert_eq!(action_ms, 77);
+            }
+            _ => panic!("expected Send Delete"),
+        }
+        assert_eq!(
+            engine
+                .ledger_snapshot()
+                .get(Path::new("gone.txt"))
+                .unwrap()
+                .deleted_at_ms,
+            77
+        );
+    }
+
+    #[test]
+    fn drain_action_journal_empty_stop_partial_and_wire_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (client, engine) = test_client(root, "cli");
+        let _ = client;
+
+        // Empty journal -> default stats.
+        let mut send = |_m: Message| Ok(());
+        let mut ack = |u: u64| Ok(u);
+        let stats = drain_action_journal(&engine, &mut send, &mut ack).unwrap();
+        assert_eq!(stats, DrainStats::default());
+
+        // Unstable file stops the pass without sending/acking.
+        std::fs::write(root.join("fresh.txt"), b"fresh").unwrap();
+        engine.journal().upsert(PathBuf::from("fresh.txt"), 10).unwrap();
+        let mut sent: Vec<Message> = Vec::new();
+        let mut send_err = |m: Message| -> io::Result<()> {
+            sent.push(m);
+            Ok(())
+        };
+        let mut panicky_ack = |_u: u64| -> io::Result<u64> {
+            panic!("must not await ack when stopping unstable");
+        };
+        let stats = drain_action_journal(&engine, &mut send_err, &mut panicky_ack).unwrap();
+        assert!(stats.stopped_unstable);
+        assert_eq!(stats.settled_entries, 0);
+        assert!(sent.is_empty());
+        assert_eq!(engine.journal().len(), 1);
+        engine.journal().forget_paths(&[PathBuf::from("fresh.txt")]).unwrap();
+
+        // Partial ack: only entries <= ack are settled; remainder stays.
+        write_old(root, "p1.txt", b"one");
+        write_old(root, "p2.txt", b"two");
+        engine.scan().unwrap();
+        engine.journal().upsert(PathBuf::from("p1.txt"), 1).unwrap();
+        engine.journal().upsert(PathBuf::from("p2.txt"), 2).unwrap();
+        let seqs: Vec<u64> = engine.journal().snapshot().iter().map(|e| e.seq).collect();
+        assert_eq!(seqs.len(), 2);
+        let (first_seq, last_seq) = (seqs[0], seqs[1]);
+        let mut sent: Vec<Message> = Vec::new();
+        let mut send = |m: Message| -> io::Result<()> {
+            sent.push(m);
+            Ok(())
+        };
+        let mut ack = |_u: u64| -> io::Result<u64> { Ok(first_seq) };
+        let stats = drain_action_journal(&engine, &mut send, &mut ack).unwrap();
+        assert_eq!(stats.settled_entries, 1);
+        assert_eq!(stats.acked_upto, first_seq);
+        assert_eq!(stats.files_sent, 2);
+        assert_eq!(stats.bytes_sent, 6);
+        let remaining: Vec<_> = engine
+            .journal()
+            .snapshot()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(remaining, vec![PathBuf::from("p2.txt")]);
+        let last = sent.last().unwrap();
+        match last {
+            Message::ActionBatchEnd { upto_seq } => assert_eq!(*upto_seq, last_seq),
+            other => panic!("expected ActionBatchEnd, got {other:?}"),
+        }
+        // Ack larger than upto is clamped.
+        let mut send = |_m: Message| Ok(());
+        let mut huge_ack = |_u: u64| -> io::Result<u64> { Ok(999) };
+        let stats = drain_action_journal(&engine, &mut send, &mut huge_ack).unwrap();
+        assert_eq!(stats.settled_entries, 1);
+        assert_eq!(stats.acked_upto, last_seq);
+        assert!(engine.journal().is_empty());
+
+        // Rename/delete ordering: upserts are streamed before each
+        // rename/delete, and ActionBatchEnd closes the chunk.
+        write_old(root, "u.txt", b"u");
+        engine.scan().unwrap();
+        engine.journal().upsert(PathBuf::from("u.txt"), 10).unwrap();
+        engine
+            .journal()
+            .rename(PathBuf::from("rfrom.txt"), PathBuf::from("rto.txt"), 11)
+            .unwrap();
+        engine.journal().delete(PathBuf::from("gone.txt"), 12).unwrap();
+        let mut sent: Vec<Message> = Vec::new();
+        let mut send = |m: Message| -> io::Result<()> {
+            sent.push(m);
+            Ok(())
+        };
+        let mut ack = |u: u64| -> io::Result<u64> { Ok(u) };
+        let stats = drain_action_journal(&engine, &mut send, &mut ack).unwrap();
+        let rename_pos = sent
+            .iter()
+            .position(|m| matches!(m, Message::Rename { .. }))
+            .expect("rename sent");
+        let delete_pos = sent
+            .iter()
+            .position(|m| matches!(m, Message::Delete { .. }))
+            .expect("delete sent");
+        assert!(rename_pos < delete_pos);
+        assert!(matches!(sent.last(), Some(Message::ActionBatchEnd { .. })));
+        assert!(sent[..rename_pos]
+            .iter()
+            .any(|m| matches!(m, Message::Bundle(_))));
+        assert!(stats.settled_entries >= 2);
+        assert_eq!(
+            engine.ledger_snapshot().alive_since(Path::new("rto.txt")),
+            11
+        );
+        assert!(engine.ledger_snapshot().contains(Path::new("gone.txt")));
+    }
+
+    #[test]
+    fn send_paths_to_server_veto_empty_and_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (mut client, engine) = test_client(root, "cli");
+        let bus = MessageBus::new();
+        let rx = bus.subscribe("*", 16);
+        let gs = new_shared_state();
+        gs.write().status = ConnectionStatus::Idle;
+        let (conn, peer) = loopback_pair();
+
+        // Vetoed by covering tombstone -> no send.
+        write_old(root, "veto.txt", b"v");
+        engine.scan().unwrap();
+        engine.record_delete(PathBuf::from("veto.txt"), 2_000_000_000, "peer", None, None);
+        send_paths_to_server(
+            &engine,
+            &conn,
+            &Some(bus.clone()),
+            &Some(gs.clone()),
+            vec![PathBuf::from("veto.txt")],
+        )
+        .unwrap();
+        assert!(recv_none(&peer, Duration::from_millis(100)));
+        assert_eq!(gs.read().files_sent, 0);
+
+        // Empty list -> immediate Ok.
+        send_paths_to_server(&engine, &conn, &None, &None, vec![]).unwrap();
+        assert!(recv_none(&peer, Duration::from_millis(50)));
+
+        // Normal path -> bundle sent, GUI + bus updated.
+        write_old(root, "ok.txt", b"hello");
+        engine.scan().unwrap();
+        send_paths_to_server(
+            &engine,
+            &conn,
+            &Some(bus),
+            &Some(gs.clone()),
+            vec![PathBuf::from("ok.txt")],
+        )
+        .unwrap();
+        let mut got_ok = false;
+        for _ in 0..3 {
+            match recv_msg(&peer) {
+                Message::Bundle(b) => {
+                    if b.files.iter().any(|f| f.metadata.rel_path == Path::new("ok.txt")) {
+                        got_ok = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(got_ok, "expected bundle for ok.txt");
+        let snap = gs.read().clone();
+        assert_eq!(snap.files_sent, 1);
+        assert_eq!(snap.bytes_sent, 5);
+        assert_eq!(snap.status, ConnectionStatus::Syncing);
+        let mut saw_stats = false;
+        while let Ok(msg) = rx.try_recv() {
+            if msg.topic == "filesync.incremental_stats" {
+                assert_eq!(msg.payload["files_changed"], 1);
+                assert_eq!(msg.payload["bytes_sent"], 5);
+                saw_stats = true;
+            }
+        }
+        assert!(saw_stats);
+        client.bus = None;
+    }
+
+    #[test]
+    fn flush_to_server_renames_ready_stable_deletes_and_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_client, engine) = test_client(root, "cli");
+        write_old(root, "ready.txt", b"ready");
+        write_old(root, "stable.txt", b"stable");
+        engine.scan().unwrap();
+        let bus = MessageBus::new();
+        let rx = bus.subscribe("*", 32);
+        let gs = new_shared_state();
+        gs.write().status = ConnectionStatus::Idle;
+        let (conn, peer) = loopback_pair();
+
+        let mut pending = PendingChanges::new();
+        pending
+            .renames
+            .push((PathBuf::from("old.txt"), PathBuf::from("new.txt")));
+        pending.live.push((PathBuf::from("stable.txt"), 123));
+        pending.ready.insert(PathBuf::from("ready.txt"));
+        pending.changes.insert(PathBuf::from("stable.txt"));
+        pending.deletes.insert(PathBuf::from("gone.txt"));
+        flush_to_server(
+            &engine,
+            &conn,
+            &mut pending,
+            &Some(bus.clone()),
+            &Some(gs.clone()),
+        )
+        .unwrap();
+
+        let mut saw_rename = false;
+        let mut saw_bundle_ready = false;
+        let mut saw_bundle_stable = false;
+        let mut saw_delete = false;
+        for _ in 0..8 {
+            match recv_msg(&peer) {
+                Message::Rename {
+                    from,
+                    to,
+                    action_ms,
+                } => {
+                    assert_eq!(from, PathBuf::from("old.txt"));
+                    assert_eq!(to, PathBuf::from("new.txt"));
+                    assert!(action_ms > 0);
+                    saw_rename = true;
+                }
+                Message::Bundle(b) => {
+                    for f in &b.files {
+                        if f.metadata.rel_path == Path::new("ready.txt") {
+                            saw_bundle_ready = true;
+                        }
+                        if f.metadata.rel_path == Path::new("stable.txt") {
+                            saw_bundle_stable = true;
+                        }
+                    }
+                }
+                Message::Delete {
+                    paths,
+                    deleted_at_ms,
+                    deleter,
+                } => {
+                    assert_eq!(paths, vec![PathBuf::from("gone.txt")]);
+                    assert!(deleted_at_ms > 0);
+                    assert_eq!(deleter, engine.node_id());
+                    saw_delete = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_rename && saw_bundle_ready && saw_bundle_stable && saw_delete);
+
+        // Pending drained; ledger has tombstone + live-action records.
+        assert!(pending.ready.is_empty());
+        assert!(pending.changes.is_empty());
+        assert!(pending.deletes.is_empty());
+        assert!(pending.renames.is_empty());
+        let snap = engine.ledger_snapshot();
+        assert!(snap.contains(Path::new("gone.txt")));
+        assert!(snap.alive_since(Path::new("new.txt")) > 0);
+        assert_eq!(snap.alive_since(Path::new("stable.txt")), 123);
+
+        let gui = gs.read().clone();
+        assert_eq!(gui.files_sent, 2);
+        assert_eq!(gui.bytes_sent, 11);
+        assert_eq!(gui.status, ConnectionStatus::Syncing);
+        let mut topics = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            topics.push(msg.topic.clone());
+        }
+        assert!(topics.iter().any(|t| t == "filesync.file_renamed"));
+        assert!(topics.iter().any(|t| t == "filesync.incremental_stats"));
+
+        // Empty pending flush is a no-op with no wire output.
+        let mut empty = PendingChanges::new();
+        flush_to_server(&engine, &conn, &mut empty, &None, &None).unwrap();
+        assert!(recv_none(&peer, Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn apply_access_changed_live_narrow_and_regrant() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_client, engine) = test_client(root, "cli");
+        let status: SharedClientStatus =
+            Arc::new(parking_lot::RwLock::new(ClientStatusInfo::default()));
+        write_old(root, "m.txt", b"m");
+        engine.scan().unwrap();
+        write_old(root, "d.txt", b"d");
+        engine.record_delete(PathBuf::from("dead.txt"), 1, "peer", None, None);
+        engine.journal().upsert(PathBuf::from("j.txt"), 2).unwrap();
+        engine
+            .journal()
+            .rename(PathBuf::from("r1"), PathBuf::from("r2"), 3)
+            .unwrap();
+
+        apply_access_changed_live(
+            &engine,
+            &status,
+            vec![("".into(), Role::Viewer)],
+        );
+        assert!(status.read().read_only);
+        assert_eq!(status.read().status, ClientShareStatus::ReadOnly);
+
+        apply_access_changed_live(&engine, &status, vec![]);
+        assert!(status.read().detached);
+        assert_eq!(status.read().status, ClientShareStatus::Detached);
+        assert!(engine.get_manifest().files.is_empty());
+        assert!(engine.journal().is_empty());
+        assert!(root.join("m.txt").exists());
+        assert!(root.join("d.txt").exists());
+
+        apply_access_changed_live(&engine, &status, vec![("".into(), Role::Editor)]);
+        assert!(engine.policy().is_full());
+        let snap = engine.journal().snapshot();
+        assert!(snap.iter().any(|e| e.path == Path::new("m.txt")));
+        assert!(snap.iter().any(|e| e.path == Path::new("d.txt")));
+        assert_eq!(status.read().status, ClientShareStatus::Detached);
+
+        // Special status preserved.
+        status.write().status = ClientShareStatus::Revoked;
+        apply_access_changed_live(&engine, &status, vec![("".into(), Role::Viewer)]);
+        assert_eq!(status.read().status, ClientShareStatus::Revoked);
+        // WaitingAdmin preserved too.
+        status.write().status = ClientShareStatus::WaitingAdmin {
+            hold_id: "h".into(),
+            count: 9,
+        };
+        apply_access_changed_live(&engine, &status, vec![]);
+        assert!(matches!(
+            status.read().status,
+            ClientShareStatus::WaitingAdmin { .. }
+        ));
+    }
+
+    #[test]
+    fn handle_permission_denied_live_paths_and_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_client, engine) = test_client(root, "cli");
+        let status: SharedClientStatus =
+            Arc::new(parking_lot::RwLock::new(ClientStatusInfo::default()));
+        let gs = new_shared_state();
+
+        handle_permission_denied_live(&engine, &status, &None, "empty", &[]);
+        assert!(status.read().permission_denied.is_empty());
+
+        engine.journal().upsert(PathBuf::from("p"), 1).unwrap();
+        engine.record_delete(PathBuf::from("p"), 1, "cli", None, None);
+        handle_permission_denied_live(
+            &engine,
+            &status,
+            &Some(gs.clone()),
+            "denied",
+            &[PathBuf::from("p")],
+        );
+        assert_eq!(
+            status.read().permission_denied,
+            vec![PathBuf::from("p")]
+        );
+        assert!(engine.journal().is_empty());
+        assert!(engine.ledger_snapshot().is_empty());
+        assert!(gs
+            .read()
+            .log
+            .entries()
+            .iter()
+            .any(|e| e.contains("Permission denied for 1 path(s): denied")));
+    }
+
+    #[test]
+    fn handle_resolved_live_unknown_discard_confirm() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_client, engine) = test_client(root, "cli");
+        let status: SharedClientStatus =
+            Arc::new(parking_lot::RwLock::new(ClientStatusInfo::default()));
+        let tripwire = Arc::new(Mutex::new(ClientTripwireState::default()));
+
+        // Unknown id -> no-op.
+        let (conn0, peer0) = loopback_pair();
+        handle_resolved_live(
+            &engine,
+            &tripwire,
+            &status,
+            &conn0,
+            "unknown",
+            true,
+            vec![],
+            true,
+        );
+        peer0.send(&Message::Ping).unwrap();
+        conn0.shutdown();
+        let _ = peer0.recv_timeout(Duration::from_millis(50));
+
+        // Seed a hold and held tombstone/journal.
+        let deleted: Vec<PathBuf> = (0..20).map(|i| PathBuf::from(format!("f{i:02}"))).collect();
+        engine.record_deletes_batch(
+            &deleted.iter().map(|p| (p.clone(), None, None)).collect::<Vec<_>>(),
+            crate::ledger::now_ms(),
+            "peer",
+            TombstoneOrigin::Held,
+        );
+        engine.journal().upsert(PathBuf::from("f00"), 1).unwrap();
+        {
+            let mut t = tripwire.lock();
+            t.holds.push(ClientHold {
+                hold_id: "hold-d".into(),
+                paths: deleted.clone(),
+                count: 20,
+                old_entries: vec![],
+            });
+            t.pending_discard
+                .insert("hold-d".into(), vec![PathBuf::from("extra")]);
+        }
+        {
+            let mut s = status.write();
+            s.held_paths = deleted.clone();
+            s.status = ClientShareStatus::WaitingAdmin {
+                hold_id: "hold-d".into(),
+                count: 20,
+            };
+        }
+        let (conn1, peer1) = loopback_pair();
+        // discard=false done=false just accumulates.
+        handle_resolved_live(
+            &engine,
+            &tripwire,
+            &status,
+            &conn1,
+            "hold-d",
+            true,
+            vec![PathBuf::from("more")],
+            false,
+        );
+        assert!(engine
+            .ledger_snapshot()
+            .contains(Path::new("f00")));
+        // done=true forgets everything and shuts down.
+        handle_resolved_live(
+            &engine,
+            &tripwire,
+            &status,
+            &conn1,
+            "hold-d",
+            true,
+            vec![],
+            true,
+        );
+        assert!(tripwire.lock().holds.is_empty());
+        assert!(engine.tombstone_paths_with_origin(TombstoneOrigin::Held).is_empty());
+        assert!(engine.journal().is_empty());
+        assert!(status.read().held_paths.is_empty());
+        assert_eq!(status.read().status, ClientShareStatus::Online);
+        wait_closed(&peer1);
+
+        // Confirm path releases hold tombstones to Other.
+        engine.record_deletes_batch(
+            &deleted.iter().map(|p| (p.clone(), None, None)).collect::<Vec<_>>(),
+            crate::ledger::now_ms(),
+            "peer",
+            TombstoneOrigin::Held,
+        );
+        {
+            let mut t = tripwire.lock();
+            t.holds.push(ClientHold {
+                hold_id: "hold-c".into(),
+                paths: deleted.clone(),
+                count: 20,
+                old_entries: vec![],
+            });
+            t.waiting_inbound_hold = Some(("hold-c".into(), 20));
+        }
+        {
+            let mut s = status.write();
+            s.held_paths = deleted.clone();
+            s.status = ClientShareStatus::WaitingAdmin {
+                hold_id: "hold-c".into(),
+                count: 20,
+            };
+        }
+        let (conn2, peer2) = loopback_pair();
+        handle_resolved_live(
+            &engine,
+            &tripwire,
+            &status,
+            &conn2,
+            "hold-c",
+            false,
+            vec![],
+            true,
+        );
+        assert!(tripwire.lock().holds.is_empty());
+        assert!(tripwire.lock().waiting_inbound_hold.is_none());
+        assert!(engine.tombstone_paths_with_origin(TombstoneOrigin::Held).is_empty());
+        assert_eq!(
+            engine
+                .tombstone_paths_with_origin(TombstoneOrigin::Other)
+                .len(),
+            20
+        );
+        assert!(status.read().held_paths.is_empty());
+        assert_eq!(status.read().status, ClientShareStatus::Online);
+        wait_closed(&peer2);
+    }
+
+    #[test]
+    fn push_gui_conflicts_and_format_modified_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_client, engine) = test_client(root, "cli");
+        write_old(root, "sub/file.txt", b"orig");
+        write_old(root, "sub/file.conflict.txt", b"local");
+        assert_eq!(
+            format_modified_safe(&engine, Path::new("sub/file.txt")),
+            format_unix_secs(1_000_000)
+        );
+        // Missing file -> unknown.
+        assert_eq!(
+            format_modified_safe(&engine, Path::new("missing.txt")),
+            "unknown"
+        );
+        // Unsafe relative path -> unknown.
+        assert_eq!(
+            format_modified_safe(&engine, Path::new("../escape")),
+            "unknown"
+        );
+        // Non-existent root -> unknown.
+        let bad_engine = {
+            let ex = Arc::new(Exclusions::compile(&ExclusionConfig::default()));
+            Arc::new(SyncEngine::new(
+                root.join("does-not-exist"),
+                "bad".into(),
+                ex,
+            ))
+        };
+        assert_eq!(
+            format_modified_safe(&bad_engine, Path::new("sub/file.txt")),
+            "unknown"
+        );
+
+        // Empty conflicts is a no-op.
+        let gs = new_shared_state();
+        push_gui_conflicts(&Some(gs.clone()), &engine, &[]);
+        assert!(gs.read().conflicts.is_empty());
+        // None GUI state does not panic.
+        let ci = crate::sync_engine::ConflictInfo {
+            original_path: PathBuf::from("sub/file.txt"),
+            conflict_copy_path: PathBuf::from("sub/file.conflict.txt"),
+        };
+        push_gui_conflicts(&None, &engine, std::slice::from_ref(&ci));
+        // Some GUI state records conflict + event.
+        push_gui_conflicts(&Some(gs.clone()), &engine, &[ci]);
+        let snap = gs.read().clone();
+        assert_eq!(snap.conflicts.len(), 1);
+        assert_eq!(snap.conflicts[0].filename, "file.txt");
+        assert_eq!(
+            snap.conflicts[0].folder_path,
+            root.join("sub").to_string_lossy()
+        );
+        assert_eq!(snap.conflicts[0].local_modified, format_unix_secs(1_000_000));
+        assert_eq!(snap.conflicts[0].remote_modified, format_unix_secs(1_000_000));
+        assert!(snap
+            .log
+            .entries()
+            .iter()
+            .any(|e| e.starts_with("Conflict detected:")));
+    }
+
+    #[test]
+    fn local_disk_files_lists_files_only_and_handles_missing_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/b.txt"), b"b").unwrap();
+        let mut files = local_disk_files(root);
+        files.sort();
+        assert_eq!(
+            files,
+            vec![PathBuf::from("a.txt"), PathBuf::from("sub/b.txt")]
+        );
+        assert!(local_disk_files(&root.join("missing")).is_empty());
+    }
+
+    #[test]
+    fn rescan_into_journal_trips_hold_and_records_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ex = Arc::new(Exclusions::compile(&ExclusionConfig::default()));
+        let engine = Arc::new(SyncEngine::new_configured(
+            root.to_path_buf(),
+            "cli".into(),
+            ex,
+            crate::sync_engine::SyncEngineConfig {
+                full_scan_interval_secs: Some(1),
+                ..Default::default()
+            },
+        ));
+        let status: SharedClientStatus =
+            Arc::new(parking_lot::RwLock::new(ClientStatusInfo::default()));
+        let tripwire = Arc::new(Mutex::new(ClientTripwireState::default()));
+        let (conn, peer) = loopback_pair();
+
+        // Seed 100 files, scan, delete 20 -> trip.
+        for i in 0..100 {
+            write_old(root, &format!("f{i:03}.txt"), b"x");
+        }
+        engine.scan().unwrap();
+        let deleted: Vec<PathBuf> = (0..20)
+            .map(|i| PathBuf::from(format!("f{i:03}.txt")))
+            .collect();
+        for p in &deleted {
+            std::fs::remove_file(root.join(p)).unwrap();
+        }
+        let mut pending = PendingChanges::new();
+        pending.last_full_scan = Instant::now() - Duration::from_secs(5);
+        rescan_into_journal(&engine, &mut pending, &conn, "s1", &tripwire, &status).unwrap();
+        match recv_msg(&peer) {
+            Message::TripwireReport {
+                hold_id,
+                count,
+                sample,
+            } => {
+                assert_eq!(
+                    hold_id,
+                    tripwire::hold_id("s1", HoldOrigin::ClientRescan, &deleted)
+                );
+                assert_eq!(count, 20);
+                assert_eq!(sample.len(), 20);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(tripwire.lock().holds.len(), 1);
+        assert!(matches!(
+            status.read().status,
+            ClientShareStatus::WaitingAdmin { .. }
+        ));
+        assert_eq!(
+            engine.tombstone_paths_with_origin(TombstoneOrigin::Held).len(),
+            20
+        );
+        // Held deletes are not journalled as deletions.
+        assert!(engine.journal().is_empty());
+
+        // Non-trip rescan: one changed + one deleted path get journalled.
+        let root2 = tempfile::tempdir().unwrap();
+        let ex2 = Arc::new(Exclusions::compile(&ExclusionConfig::default()));
+        let engine2 = Arc::new(SyncEngine::new_configured(
+            root2.path().to_path_buf(),
+            "cli2".into(),
+            ex2,
+            crate::sync_engine::SyncEngineConfig {
+                full_scan_interval_secs: Some(1),
+                ..Default::default()
+            },
+        ));
+        write_old(root2.path(), "keep.txt", b"k");
+        write_old(root2.path(), "gone.txt", b"g");
+        engine2.scan().unwrap();
+        write_old(root2.path(), "changed.txt", b"c2");
+        std::fs::remove_file(root2.path().join("gone.txt")).unwrap();
+        let mut pending2 = PendingChanges::new();
+        pending2.last_full_scan = Instant::now() - Duration::from_secs(5);
+        let (conn2, _peer2) = loopback_pair();
+        let status2: SharedClientStatus =
+            Arc::new(parking_lot::RwLock::new(ClientStatusInfo::default()));
+        let tripwire2 = Arc::new(Mutex::new(ClientTripwireState::default()));
+        rescan_into_journal(
+            &engine2,
+            &mut pending2,
+            &conn2,
+            "s1",
+            &tripwire2,
+            &status2,
+        )
+        .unwrap();
+        let snap = engine2.journal().snapshot();
+        assert!(snap.iter().any(|e| e.path == Path::new("changed.txt")));
+        assert!(snap.iter().any(|e| e.path == Path::new("gone.txt")
+            && matches!(e.op, crate::action_journal::JournalOp::Delete)));
+        // No changes -> early Ok.
+        let mut pending3 = PendingChanges::new();
+        pending3.last_full_scan = Instant::now() - Duration::from_secs(5);
+        rescan_into_journal(
+            &engine2,
+            &mut pending3,
+            &conn2,
+            "s1",
+            &tripwire2,
+            &status2,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn wait_wake_and_retry_signal_and_stop_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, _engine) = test_client(dir.path(), "cli");
+        // Armed wake returns immediately true.
+        client.signal_retry();
+        assert!(client.wait_wake(Some(Duration::from_secs(1))));
+        // Timeout with no signal returns false quickly.
+        assert!(!client.wait_wake(Some(Duration::from_millis(20))));
+        // Shutdown arms the wake once, then the stopped check returns false.
+        client.shutdown();
+        assert!(client.wait_wake(None));
+        assert!(!client.wait_wake(None));
+        // Retry calls force_disconnect safely when no active conn.
+        client.retry();
+        assert!(client.stopped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stop_flag_short_circuits_session_and_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (client, engine) = test_client(dir.path(), "cli");
+        client.shutdown();
+        assert!(client.session().is_ok());
+        client.run();
+        assert!(engine.get_manifest().files.is_empty());
+    }
+}
+
