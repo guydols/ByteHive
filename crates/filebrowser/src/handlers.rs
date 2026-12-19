@@ -881,7 +881,9 @@ impl FileBrowserApp {
         }
 
         let rel_path = rp.as_path().to_path_buf();
-        inner.trash_manager.move_to_trash_rel(&rel_path, "filebrowser");
+        if let Err(e) = inner.trash_manager.move_to_trash_rel(&rel_path, "filebrowser") {
+            return HttpResponse::internal_error(e);
+        }
         // Removal changes parent + ancestors (purge covers both directions).
         let abs = safe.abs_path(&rp);
         invalidate_dir_cache(&self.dir_size_cache, &abs);
@@ -1053,7 +1055,10 @@ impl FileBrowserApp {
                     }
                     let abs = safe.abs_path(&rp);
                     let rel_path = rp.as_path().to_path_buf();
-                    inner.trash_manager.move_to_trash_rel(&rel_path, who);
+                    if let Err(e) = inner.trash_manager.move_to_trash_rel(&rel_path, who) {
+                        failed.push(json!({"path": rel, "error": e}));
+                        continue;
+                    }
                     if matches!(safe.kind(&rp), Ok(Some(_))) {
                         failed.push(json!({"path": rel, "error": "could not move to trash"}));
                     } else {

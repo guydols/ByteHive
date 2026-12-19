@@ -98,6 +98,26 @@ impl AuthContext {
     pub fn is_admin(&self) -> bool {
         self.groups.iter().any(|g| g == GROUP_ADMIN)
     }
+    /// Whether this context grants write access (admin or user group).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bytehive_core::users::{AuthContext, AuthMethod};
+    ///
+    /// let viewer = AuthContext {
+    ///     username: "alice".into(),
+    ///     display_name: "Alice".into(),
+    ///     groups: vec!["readonly".into()],
+    ///     method: AuthMethod::Session,
+    /// };
+    /// assert!(!viewer.is_admin());
+    /// assert!(!viewer.can_write());
+    ///
+    /// let admin = AuthContext::dev_admin();
+    /// assert!(admin.is_admin());
+    /// assert!(admin.can_write());
+    /// ```
     pub fn can_write(&self) -> bool {
         self.groups
             .iter()
@@ -211,6 +231,17 @@ impl UserStore {
         })
     }
 
+    /// Create an in-memory user store with no users or persisted config.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bytehive_core::users::UserStore;
+    ///
+    /// let store = UserStore::empty();
+    /// assert!(store.needs_setup());
+    /// assert!(!store.has_users());
+    /// ```
     pub fn empty() -> Arc<Self> {
         Self::new(vec![], vec![], vec![], "", None, String::new())
     }

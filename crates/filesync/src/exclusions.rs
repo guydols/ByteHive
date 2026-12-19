@@ -122,3 +122,7 @@ fn glob_to_regex(pat: &str) -> String {
     re.push('$');
     re
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_exclusions.rs"]
+mod tests;

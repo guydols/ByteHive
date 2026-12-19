@@ -43,6 +43,39 @@ fn load_window_icon() -> Option<window::Icon> {
     window::icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
+fn create_dashboard(cfg: GuiConfig) -> DashboardState {
+    let shared = new_shared_state();
+    let manager = Arc::new(SyncManager::new(shared.clone()));
+    let snapshot = shared.read().clone();
+    manager.start(cfg.clone());
+    let file_tree = cfg
+        .primary_local()
+        .map(|p| scan_file_tree(p))
+        .unwrap_or_default();
+    DashboardState {
+        config: cfg,
+        manager,
+        state: shared,
+        snapshot,
+        log_expanded: false,
+        file_tree,
+        active_tab: SideTab::Stats,
+        had_conflicts: false,
+        last_tree_refresh: Instant::now(),
+        trash_dests: HashMap::new(),
+        trash_error: None,
+        trash_info: None,
+    }
+}
+
+fn save_gui_config(cfg: &GuiConfig) -> std::io::Result<()> {
+    cfg.save()
+}
+
+fn open_path_in_file_manager(path: &std::path::Path) {
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
 struct SetupState {
     step: SetupStep,
     folder_input: String,
@@ -108,6 +141,13 @@ struct FileSyncGui {
     screen: Screen,
     tray: Arc<Mutex<TrayHandle>>,
     window_id: Option<window::Id>,
+    /// Production defaults to true (exit immediately); tests can disable the
+    /// hard exit and inspect `exit_requested` instead.
+    exit_immediately: bool,
+    exit_requested: bool,
+    open_path: fn(&std::path::Path),
+    save_config: fn(&GuiConfig) -> std::io::Result<()>,
+    build_dashboard: fn(GuiConfig) -> DashboardState,
 }
 
 #[derive(Debug, Clone)]
@@ -167,30 +207,7 @@ pub enum Message {
 impl FileSyncGui {
     fn init(tray: Arc<Mutex<TrayHandle>>) -> (Self, Task<Message>) {
         let screen = match GuiConfig::load() {
-            Some(cfg) if cfg.is_complete() => {
-                let shared = new_shared_state();
-                let manager = Arc::new(SyncManager::new(shared.clone()));
-                let snapshot = shared.read().clone();
-                manager.start(cfg.clone());
-                let file_tree = cfg
-                    .primary_local()
-                    .map(|p| scan_file_tree(p))
-                    .unwrap_or_default();
-                Screen::Dashboard(DashboardState {
-                    config: cfg,
-                    manager,
-                    state: shared,
-                    snapshot,
-                    log_expanded: false,
-                    file_tree,
-                    active_tab: SideTab::Stats,
-                    had_conflicts: false,
-                    last_tree_refresh: Instant::now(),
-                    trash_dests: HashMap::new(),
-                    trash_error: None,
-                    trash_info: None,
-                })
-            }
+            Some(cfg) if cfg.is_complete() => Screen::Dashboard(create_dashboard(cfg)),
             _ => Screen::Setup(SetupState::default()),
         };
         (
@@ -198,6 +215,11 @@ impl FileSyncGui {
                 screen,
                 tray,
                 window_id: None,
+                exit_immediately: true,
+                exit_requested: false,
+                open_path: open_path_in_file_manager,
+                save_config: save_gui_config,
+                build_dashboard: create_dashboard,
             },
             Task::none(),
         )
@@ -362,48 +384,36 @@ impl FileSyncGui {
             }
 
             Message::SetupConnect => {
-                if let Screen::Setup(s) = &mut self.screen {
-                    let cfg = match s.parsed_config.clone() {
+                let cfg = match &self.screen {
+                    Screen::Setup(s) => match s.parsed_config.clone() {
                         Some(c) => c,
                         None => return Task::none(),
-                    };
-                    if let Err(e) = cfg.save() {
+                    },
+                    _ => return Task::none(),
+                };
+                if let Err(e) = (self.save_config)(&cfg) {
+                    if let Screen::Setup(s) = &mut self.screen {
                         s.error = Some(format!("Failed to save config: {e}"));
-                        return Task::none();
                     }
-                    let shared = new_shared_state();
-                    let manager = Arc::new(SyncManager::new(shared.clone()));
-                    let snapshot = shared.read().clone();
-                    manager.start(cfg.clone());
-                    let file_tree = cfg
-                        .primary_local()
-                        .map(|p| scan_file_tree(p))
-                        .unwrap_or_default();
-                    self.screen = Screen::Dashboard(DashboardState {
-                        config: cfg,
-                        manager,
-                        state: shared,
-                        snapshot,
-                        log_expanded: false,
-                        file_tree,
-                        active_tab: SideTab::Stats,
-                        had_conflicts: false,
-                        last_tree_refresh: Instant::now(),
-                        trash_dests: HashMap::new(),
-                        trash_error: None,
-                        trash_info: None,
-                    });
+                    return Task::none();
                 }
+                let dashboard = (self.build_dashboard)(cfg);
+                self.screen = Screen::Dashboard(dashboard);
                 Task::none()
             }
 
             // Dashboard messages
             Message::Tick => {
+                let mut tray_event = None;
                 if let Ok(handle) = self.tray.lock() {
-                    while let Ok(ev) = handle.events.try_recv() {
-                        match ev {
-                            TrayEvent::Show => return self.do_show_window(),
-                            TrayEvent::Quit => std::process::exit(0),
+                    tray_event = handle.events.try_recv().ok();
+                }
+                if let Some(ev) = tray_event {
+                    match ev {
+                        TrayEvent::Show => return self.do_show_window(),
+                        TrayEvent::Quit => {
+                            self.request_exit();
+                            return Task::none();
                         }
                     }
                 }
@@ -453,9 +463,7 @@ impl FileSyncGui {
             Message::OpenSyncFolder => {
                 if let Screen::Dashboard(d) = &self.screen {
                     if let Some(local) = d.config.primary_local() {
-                        let _ = std::process::Command::new("xdg-open")
-                            .arg(local)
-                            .spawn();
+                        (self.open_path)(local);
                     }
                 }
                 Task::none()
@@ -481,9 +489,7 @@ impl FileSyncGui {
             Message::OpenConflictFolder(id) => {
                 if let Screen::Dashboard(d) = &self.screen {
                     if let Some(conflict) = d.snapshot.conflicts.iter().find(|c| c.id == id) {
-                        let _ = std::process::Command::new("xdg-open")
-                            .arg(&conflict.folder_path)
-                            .spawn();
+                        (self.open_path)(std::path::Path::new(&conflict.folder_path));
                     }
                 }
                 Task::none()
@@ -705,7 +711,17 @@ impl FileSyncGui {
 
             Message::ShowWindow => self.do_show_window(),
 
-            Message::Quit => std::process::exit(0),
+            Message::Quit => {
+                self.request_exit();
+                Task::none()
+            }
+        }
+    }
+
+    fn request_exit(&mut self) {
+        self.exit_requested = true;
+        if self.exit_immediately {
+            std::process::exit(0);
         }
     }
 
@@ -855,7 +871,7 @@ fn view_setup_folder(s: &SetupState) -> Element<'_, Message> {
 }
 
 fn view_setup_server(s: &SetupState) -> Element<'_, Message> {
-    let mut inner = column![
+    let inner = column![
         text("Server Connection")
             .size(18)
             .style(|_: &Theme| iced::widget::text::Style {
@@ -1207,8 +1223,22 @@ fn dest_input_override(d: &DashboardState, id: &str) -> Option<PathBuf> {
 /// tab. The overwrite guard (`already exists` / 409) never overwrites —
 /// it shows a plain message asking the user to pick a different place.
 fn do_restore(d: &mut DashboardState, id: &str, dest_override: Option<PathBuf>) {
+    let manager = d.manager.clone();
+    do_restore_with(d, id, dest_override, |id, dest| {
+        manager.restore_trash_entry(id, dest)
+    });
+}
+
+fn do_restore_with<F>(
+    d: &mut DashboardState,
+    id: &str,
+    dest_override: Option<PathBuf>,
+    restore: F,
+) where
+    F: FnOnce(&str, Option<&std::path::Path>) -> Result<PathBuf, String>,
+{
     let dest_ref = dest_override.as_deref();
-    match d.manager.restore_trash_entry(id, dest_ref) {
+    match restore(id, dest_ref) {
         Ok(final_dest) => {
             d.snapshot = d.state.read().clone();
             prune_trash_dests(d);
@@ -1381,7 +1411,23 @@ fn refresh_file_tree(old_tree: &[FileNode], root: &std::path::Path) -> Vec<FileN
 
 /// Escapes a bare string value for embedding inside a TOML double-quoted string.
 fn toml_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Generates the pre-filled, commented TOML template shown in the Configure step.
@@ -1477,3 +1523,7 @@ fn hspace(pixels: u16) -> Space {
 fn hspace_fill() -> Space {
     Space::new().width(Length::Fill)
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/unit_test_gui_app.rs"]
+mod tests;

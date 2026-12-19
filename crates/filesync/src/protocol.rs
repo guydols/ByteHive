@@ -9,6 +9,12 @@ pub const BUNDLE_MAX_FILES: usize = 500;
 pub const LARGE_FILE_THRESHOLD: u64 = 8 * 1024 * 1024;
 pub const FILE_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// Upper bound on the decompressed payload size (the 4-byte little-endian LZ4
+/// length prefix inside a frame body). Both `read_message` and the transport
+/// `FrameReader` reject a larger declared size *before* allocating or
+/// decompressing, so a peer cannot force a huge allocation / CPU burn with a
+/// tiny compressed frame.
+pub const MAX_DECOMPRESSED_BYTES: usize = MAX_FRAME_BYTES;
 pub const PROTOCOL_VERSION: u32 = 11;
 /// Seconds a connection may stay in the pre-ShareBind phase (Hello/ShareList).
 pub const PRE_BIND_TIMEOUT_SECS: u64 = 15;
@@ -262,6 +268,29 @@ pub fn write_message(w: &mut impl Write, msg: &Message) -> io::Result<()> {
     write_frame(w, &frame)
 }
 
+/// Decode an LZ4-compressed bincode message body (without the outer 4-byte
+/// big-endian frame-length header). Shared by the blocking `read_message`
+/// codec and `transport::FrameReader::poll` so both enforce the same frame and
+/// decompressed-size limits and produce identical errors.
+pub(crate) fn decode_frame_body(body: &[u8]) -> io::Result<Message> {
+    let (uncompressed_len, payload) = lz4_flex::block::uncompressed_size(body)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+
+    if uncompressed_len > MAX_DECOMPRESSED_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "decompressed payload {uncompressed_len} B exceeds MAX_DECOMPRESSED_BYTES {MAX_DECOMPRESSED_BYTES} B"
+            ),
+        ));
+    }
+
+    let raw = lz4_flex::block::decompress(payload, uncompressed_len)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+
+    bincode::deserialize(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 pub fn read_message(r: &mut impl Read) -> io::Result<Message> {
     let mut hdr = [0u8; 4];
     r.read_exact(&mut hdr)?;
@@ -277,8 +306,13 @@ pub fn read_message(r: &mut impl Read) -> io::Result<Message> {
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
 
-    let raw = lz4_flex::decompress_size_prepended(&buf)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-
-    bincode::deserialize(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    decode_frame_body(&buf)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_protocol_properties.rs"]
+mod property_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_protocol_wire.rs"]
+mod wire_tests;

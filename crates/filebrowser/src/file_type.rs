@@ -161,3 +161,7 @@ pub fn monaco_language(path: &str) -> &'static str {
         _ => "plaintext",
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_file_type.rs"]
+mod unit_file_type_tests;

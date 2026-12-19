@@ -417,56 +417,9 @@ impl DeletionLedger {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "../tests/unit/unit_test_ledger.rs"]
+mod tests;
 
-    fn tomb(path: &str, at: u64) -> (PathBuf, u64, String, Option<String>, Option<u64>) {
-        (
-            PathBuf::from(path),
-            at,
-            "peer".to_string(),
-            None,
-            None,
-        )
-    }
-
-    #[test]
-    fn covering_tombstone_finds_parent_prefix() {
-        let mut l = DeletionLedger::new();
-        let (p, at, node, ph, pm) = tomb("docs", 100);
-        l.record(p, at, node, ph, pm);
-        let cover = l
-            .covering_tombstone(Path::new("docs/a.txt"))
-            .expect("child must be covered by parent tombstone");
-        assert_eq!(cover.path, PathBuf::from("docs"));
-        assert!(l.has_newer_than_prefix(Path::new("docs/a.txt"), 50));
-        assert!(!l.has_newer_than_prefix(Path::new("docs/a.txt"), 150));
-    }
-
-    #[test]
-    fn covering_tombstone_prefers_nearest_ancestor() {
-        let mut l = DeletionLedger::new();
-        let (p, at, node, ph, pm) = tomb("docs", 100);
-        l.record(p, at, node, ph, pm);
-        let (p2, at2, node2, ph2, pm2) = tomb("docs/sub", 200);
-        l.record(p2, at2, node2, ph2, pm2);
-        let cover = l
-            .covering_tombstone(Path::new("docs/sub/a.txt"))
-            .expect("must find nearest cover");
-        assert_eq!(cover.path, PathBuf::from("docs/sub"));
-        assert_eq!(cover.deleted_at_ms, 200);
-    }
-
-    #[test]
-    fn covering_tombstone_exact_wins_and_miss_returns_none() {
-        let mut l = DeletionLedger::new();
-        let (p, at, node, ph, pm) = tomb("docs/a.txt", 100);
-        l.record(p, at, node, ph, pm);
-        let exact = l
-            .covering_tombstone(Path::new("docs/a.txt"))
-            .expect("exact match must be returned");
-        assert_eq!(exact.path, PathBuf::from("docs/a.txt"));
-        assert!(l.covering_tombstone(Path::new("other/b.txt")).is_none());
-        assert!(!l.has_newer_than_prefix(Path::new("other/b.txt"), 0));
-    }
-}
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_ledger_properties.rs"]
+mod property_tests;

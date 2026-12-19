@@ -375,3 +375,7 @@ impl HoldRegistry {
         absorbed
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_tripwire.rs"]
+mod tests;

@@ -1725,6 +1725,13 @@ fn strong_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     })
 }
 
+/// Load an existing cert/key pair or generate a fresh one.
+///
+/// Policy (fail-closed):
+/// * both files present: load them (validation happens in the rustls builder);
+/// * exactly one present: return an error — a partial identity is never
+///   regenerated or overwritten;
+/// * neither present: generate a fresh pair and install it atomically.
 fn load_or_generate_identity(
     dir: &Path,
     name: &str,
@@ -1732,42 +1739,131 @@ fn load_or_generate_identity(
     let cert_path = dir.join(format!("{name}.der"));
     let key_path = dir.join(format!("{name}.key.der"));
 
-    if cert_path.exists() && key_path.exists() {
-        let cert_bytes =
-            std::fs::read(&cert_path).map_err(|e| format!("cannot read {cert_path:?}: {e}"))?;
-        let key_bytes =
-            std::fs::read(&key_path).map_err(|e| format!("cannot read {key_path:?}: {e}"))?;
+    let cert_exists = cert_path.exists();
+    let key_exists = key_path.exists();
 
-        let fp = cert_fingerprint(&cert_bytes);
-        log::debug!(
-            "filesync: loaded {name} identity from disk (fp: {}…)",
-            &fp[..16]
-        );
+    match (cert_exists, key_exists) {
+        (true, true) => {
+            let cert_bytes = std::fs::read(&cert_path)
+                .map_err(|e| format!("cannot read {cert_path:?}: {e}"))?;
+            let key_bytes = std::fs::read(&key_path)
+                .map_err(|e| format!("cannot read {key_path:?}: {e}"))?;
 
-        Ok((
-            CertificateDer::from(cert_bytes),
-            PrivatePkcs8KeyDer::from(key_bytes),
-        ))
-    } else {
-        let (cert, key) = generate_self_signed_cert()?;
+            let fp = cert_fingerprint(&cert_bytes);
+            log::debug!(
+                "filesync: loaded {name} identity from disk (fp: {}…)",
+                &fp[..16]
+            );
 
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            return Err(format!("cannot create dir {dir:?}: {e}"));
+            Ok((
+                CertificateDer::from(cert_bytes),
+                PrivatePkcs8KeyDer::from(key_bytes),
+            ))
         }
-        std::fs::write(&cert_path, cert.as_ref())
-            .map_err(|e| format!("cannot write {cert_path:?}: {e}"))?;
-        std::fs::write(&key_path, key.secret_pkcs8_der())
-            .map_err(|e| format!("cannot write {key_path:?}: {e}"))?;
+        (true, false) => Err(format!(
+            "incomplete {name} identity in {dir:?}: {cert_path:?} exists but {key_path:?} \
+             is missing — refusing to regenerate or overwrite the partial identity; restore \
+             the missing file or remove both files to generate a new identity"
+        )),
+        (false, true) => Err(format!(
+            "incomplete {name} identity in {dir:?}: {key_path:?} exists but {cert_path:?} \
+             is missing — refusing to regenerate or overwrite the partial identity; restore \
+             the missing file or remove both files to generate a new identity"
+        )),
+        (false, false) => {
+            let (cert, key) = generate_self_signed_cert()?;
 
-        let fp = cert_fingerprint(cert.as_ref());
-        log::info!(
-            "filesync: generated new {name} identity certificate \
-             (fp: {}…) at {cert_path:?}",
-            &fp[..16]
-        );
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                return Err(format!("cannot create dir {dir:?}: {e}"));
+            }
+            write_identity_pair_atomic(
+                dir,
+                &cert_path,
+                &key_path,
+                cert.as_ref(),
+                key.secret_pkcs8_der(),
+            )?;
 
-        Ok((cert, key))
+            let fp = cert_fingerprint(cert.as_ref());
+            log::info!(
+                "filesync: generated new {name} identity certificate \
+                 (fp: {}…) at {cert_path:?}",
+                &fp[..16]
+            );
+
+            Ok((cert, key))
+        }
     }
+}
+
+/// Write both identity halves via same-directory temp files, then rename them
+/// into place. Failed writes clean up their temps; a failure between the two
+/// renames removes the newly-installed cert so the pair is not left half-new.
+fn write_identity_pair_atomic(
+    dir: &Path,
+    cert_path: &Path,
+    key_path: &Path,
+    cert_bytes: &[u8],
+    key_bytes: &[u8],
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let cert_name = cert_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("identity.der");
+    let key_name = key_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("identity.key.der");
+    let cert_tmp = dir.join(format!(".{cert_name}.tmp-{pid}-{seq}"));
+    let key_tmp = dir.join(format!(".{key_name}.tmp-{pid}-{seq}"));
+
+    fn write_tmp(temp: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(temp)
+            .map_err(|e| format!("cannot write {final_path:?}: {e}"))?;
+        if let Err(e) = file.write_all(bytes) {
+            let _ = std::fs::remove_file(temp);
+            return Err(format!("cannot write {final_path:?}: {e}"));
+        }
+        if let Err(e) = file.sync_all() {
+            let _ = std::fs::remove_file(temp);
+            return Err(format!("cannot write {final_path:?}: {e}"));
+        }
+        Ok(())
+    }
+
+    let cleanup = || {
+        let _ = std::fs::remove_file(&cert_tmp);
+        let _ = std::fs::remove_file(&key_tmp);
+    };
+
+    if let Err(e) = write_tmp(&cert_tmp, cert_path, cert_bytes) {
+        cleanup();
+        return Err(e);
+    }
+    if let Err(e) = write_tmp(&key_tmp, key_path, key_bytes) {
+        cleanup();
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&cert_tmp, cert_path) {
+        cleanup();
+        return Err(format!("cannot write {cert_path:?}: {e}"));
+    }
+    if let Err(e) = std::fs::rename(&key_tmp, key_path) {
+        let _ = std::fs::remove_file(cert_path);
+        cleanup();
+        return Err(format!("cannot write {key_path:?}: {e}"));
+    }
+    Ok(())
 }
 
 fn generate_self_signed_cert(
@@ -1931,3 +2027,7 @@ impl rustls::server::danger::ClientCertVerifier for AcceptAnyClientCert {
             .supported_schemes()
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_app_config_properties.rs"]
+mod app_config_property_tests;

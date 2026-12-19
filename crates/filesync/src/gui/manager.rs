@@ -46,11 +46,18 @@ impl SyncManager {
     }
 
     pub fn start(&self, cfg: GuiConfig) {
+        self.start_with_config_root(cfg, GuiConfig::config_dir());
+    }
+
+    /// Start shares using an explicit config root instead of the process-wide
+    /// `GuiConfig::config_dir()`. Used by tests to stay hermetic, and by any
+    /// caller that manages its own config location.
+    pub fn start_with_config_root(&self, cfg: GuiConfig, config_root: PathBuf) {
         let exclusions = Arc::new(Exclusions::compile(&ExclusionConfig {
             exclude_patterns: cfg.exclude_patterns.clone(),
             exclude_regex: cfg.exclude_regex.clone(),
         }));
-        let identity_dir: PathBuf = GuiConfig::config_dir().join("filesync");
+        let identity_dir: PathBuf = config_root.join("filesync");
         let mut order = Vec::new();
         for share in cfg.shares.clone() {
             let engine = match self.build_engine(&share, exclusions.clone()) {
@@ -77,12 +84,13 @@ impl SyncManager {
                 },
             );
             client.set_adopt_requested(share.adopt);
-            client.set_share_cache_callback(Arc::new(|name: &str, id: &str| {
-                if let Some(mut cfg) = GuiConfig::load() {
+            let cache_root = config_root.clone();
+            client.set_share_cache_callback(Arc::new(move |name: &str, id: &str| {
+                if let Some(mut cfg) = GuiConfig::load_from_dir(&cache_root) {
                     if let Some(s) = cfg.shares.iter_mut().find(|s| s.name == name) {
                         if s.share_id != id {
                             s.share_id = id.to_string();
-                            if let Err(e) = cfg.save() {
+                            if let Err(e) = cfg.save_to_dir(&cache_root) {
                                 log::warn!("gui: cache share_id failed: {e}");
                             }
                         }

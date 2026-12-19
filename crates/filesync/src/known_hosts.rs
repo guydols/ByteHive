@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn now_ms() -> u64 {
@@ -38,8 +41,8 @@ pub struct KnownClient {
     pub addr: String,
     pub first_seen_ms: u64,
     pub last_seen_ms: u64,
-    /// Optional user binding assigned at approval time (used for admission in
-    /// a later phase; cleared when the user is deleted).
+    /// Optional user binding assigned at approval time (cleared when the user
+    /// is deleted).
     #[serde(default)]
     pub bound_user: Option<String>,
 }
@@ -66,6 +69,17 @@ pub const MAX_LABEL_CHARS: usize = 64;
 ///   separators and bidi override/isolate characters are rejected, because labels
 ///   are echoed verbatim into log lines.
 /// * More than [`MAX_LABEL_CHARS`] characters is rejected.
+///
+/// # Examples
+///
+/// ```
+/// use bytehive_filesync::known_hosts::validate_label;
+///
+/// assert_eq!(validate_label("  Alice laptop  ").unwrap(), "Alice laptop");
+/// assert_eq!(validate_label("   ").unwrap(), "");
+/// assert!(validate_label("bad\nlabel").is_err());
+/// assert!(validate_label(&"x".repeat(65)).is_err());
+/// ```
 pub fn validate_label(raw: &str) -> Result<String, String> {
     let label = raw.trim();
 
@@ -90,6 +104,18 @@ fn is_unsafe_label_char(c: char) -> bool {
 
 /// Render a client for log output: `"Alice laptop" (node-id)` when labelled,
 /// otherwise just the node id.
+///
+/// # Examples
+///
+/// ```
+/// use bytehive_filesync::known_hosts::client_ref;
+///
+/// assert_eq!(
+///     client_ref("node-1", "Alice laptop"),
+///     "\"Alice laptop\" (node-1)"
+/// );
+/// assert_eq!(client_ref("node-1", ""), "node-1");
+/// ```
 pub fn client_ref(node_id: &str, label: &str) -> String {
     if label.is_empty() {
         node_id.to_string()
@@ -340,7 +366,7 @@ pub struct KnownServer {
     pub first_seen_ms: u64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct KnownServersFile {
     #[serde(default)]
     servers: Vec<KnownServer>,
@@ -349,30 +375,56 @@ struct KnownServersFile {
 pub struct KnownServers {
     path: PathBuf,
     inner: KnownServersFile,
+    /// Set when an existing file could not be read or parsed. A non-`None`
+    /// value puts the store in a fail-closed state: callers must refuse to
+    /// trust/pin servers instead of silently treating the store as empty.
+    load_error: Option<(io::ErrorKind, String)>,
 }
 
 impl KnownServers {
     pub fn load_or_create(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let inner = if path.exists() {
-            match std::fs::read_to_string(&path) {
-                Ok(s) => toml::from_str(&s)
-                    .map_err(|e| {
-                        log::warn!(
-                            "filesync: known_servers parse error ({path:?}): {e} — starting empty"
-                        );
-                    })
-                    .unwrap_or_default(),
+        let mut load_error = None;
+        let inner = match fs::read_to_string(&path) {
+            Ok(s) => match toml::from_str::<KnownServersFile>(&s) {
+                Ok(inner) => inner,
                 Err(e) => {
-                    log::warn!("filesync: cannot read {path:?}: {e} — starting empty");
+                    let msg = format!("known_servers parse error ({path:?}): {e}");
+                    log::error!("filesync: {msg}");
+                    load_error = Some((io::ErrorKind::InvalidData, msg));
                     KnownServersFile::default()
                 }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => KnownServersFile::default(),
+            Err(e) => {
+                let msg = format!("cannot read {path:?}: {e}");
+                log::error!("filesync: {msg}");
+                load_error = Some((e.kind(), msg));
+                KnownServersFile::default()
             }
-        } else {
-            KnownServersFile::default()
         };
 
-        Self { path, inner }
+        Self {
+            path,
+            inner,
+            load_error,
+        }
+    }
+
+    /// Error message when an existing `known_servers.toml` could not be
+    /// read/parsed; `None` for a healthy (or not-yet-created) store.
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_ref().map(|(_, msg)| msg.as_str())
+    }
+
+    /// Error kind associated with [`Self::load_error`].
+    pub fn load_error_kind(&self) -> Option<io::ErrorKind> {
+        self.load_error.as_ref().map(|(kind, _)| *kind)
+    }
+
+    /// True when the store failed closed on an unreadable/corrupt file.
+    pub fn is_corrupt(&self) -> bool {
+        self.load_error.is_some()
     }
 
     pub fn get_fingerprint(&self, addr: &str) -> Option<&str> {
@@ -387,7 +439,17 @@ impl KnownServers {
         &self.inner.servers
     }
 
-    pub fn pin(&mut self, addr: &str, fingerprint: &str) {
+    /// Pin a server fingerprint, returning an error if the store is in a
+    /// fail-closed state or the new file cannot be persisted atomically.
+    /// On write failure the in-memory state is left unchanged.
+    pub fn try_pin(&mut self, addr: &str, fingerprint: &str) -> io::Result<()> {
+        if let Some((kind, msg)) = &self.load_error {
+            return Err(io::Error::new(
+                *kind,
+                format!("refusing to pin {addr}: known_servers store is unusable ({msg})"),
+            ));
+        }
+        let previous = self.inner.clone();
         if let Some(s) = self.inner.servers.iter_mut().find(|s| s.addr == addr) {
             s.fingerprint = fingerprint.to_string();
         } else {
@@ -397,137 +459,116 @@ impl KnownServers {
                 first_seen_ms: now_ms(),
             });
         }
-        self.save();
+        if let Err(e) = self.save() {
+            self.inner = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Best-effort pin: logs on failure. Prefer [`Self::try_pin`] where the
+    /// caller can surface the error.
+    pub fn pin(&mut self, addr: &str, fingerprint: &str) {
+        if let Err(e) = self.try_pin(addr, fingerprint) {
+            log::error!(
+                "filesync: failed to pin known_servers {addr} at {:?}: {e}",
+                self.path
+            );
+        }
     }
 
     pub fn remove(&mut self, addr: &str) -> bool {
+        if self.load_error.is_some() {
+            log::error!(
+                "filesync: refusing to modify corrupt/unreadable known_servers {:?}",
+                self.path
+            );
+            return false;
+        }
+        let previous = self.inner.clone();
         let before = self.inner.servers.len();
         self.inner.servers.retain(|s| s.addr != addr);
         let changed = self.inner.servers.len() != before;
         if changed {
-            self.save();
+            if let Err(e) = self.save() {
+                self.inner = previous;
+                log::error!(
+                    "filesync: failed to write known_servers {:?}: {e}",
+                    self.path
+                );
+                return false;
+            }
         }
         changed
     }
 
-    fn save(&self) {
-        if let Some(parent) = self.path.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                log::error!(
-                    "filesync: cannot create directory {:?} for known_servers: {e}",
-                    parent
-                );
-                return;
-            }
-        }
-        match toml::to_string_pretty(&self.inner) {
-            Ok(s) => {
-                if let Err(e) = std::fs::write(&self.path, &s) {
-                    log::error!(
-                        "filesync: failed to write known_servers {:?}: {e}",
-                        self.path
-                    );
-                }
-            }
-            Err(e) => {
-                log::error!("filesync: failed to serialize known_servers: {e}");
-            }
-        }
+    fn save(&self) -> io::Result<()> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot create directory {parent:?} for known_servers: {e}"),
+            )
+        })?;
+        let content = toml::to_string_pretty(&self.inner)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        write_atomic_file(&self.path, content.as_bytes())
     }
+}
+
+fn tmp_sibling_path(target: &Path) -> PathBuf {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("known_servers.toml");
+    target.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), n))
+}
+
+fn sync_dir(dir: &Path) {
+    if let Ok(f) = fs::File::open(dir) {
+        let _ = f.sync_all();
+    }
+}
+
+/// Write `content` to `target` via a unique sibling temp file: write + fsync +
+/// rename + best-effort directory fsync. On failure the temp file is removed
+/// and `target` is left untouched.
+fn write_atomic_file(target: &Path, content: &[u8]) -> io::Result<()> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = tmp_sibling_path(target);
+    let perms = fs::metadata(target).ok().map(|m| m.permissions());
+
+    let result = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        if let Some(p) = perms {
+            let _ = fs::set_permissions(&tmp, p);
+        }
+        fs::rename(&tmp, target)?;
+        sync_dir(parent);
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]
-mod label_tests {
-    use super::*;
-
-    #[test]
-    fn validate_trims_surrounding_whitespace() {
-        assert_eq!(validate_label("  Alice laptop \t").unwrap(), "Alice laptop");
-    }
-
-    #[test]
-    fn validate_empty_clears_label() {
-        assert_eq!(validate_label("").unwrap(), "");
-    }
-
-    #[test]
-    fn validate_whitespace_only_clears_label() {
-        assert_eq!(validate_label("   ").unwrap(), "");
-    }
-
-    #[test]
-    fn validate_accepts_exactly_max_length() {
-        let s = "a".repeat(MAX_LABEL_CHARS);
-        assert_eq!(validate_label(&s).unwrap(), s);
-    }
-
-    #[test]
-    fn validate_rejects_one_over_max_length() {
-        let s = "a".repeat(MAX_LABEL_CHARS + 1);
-        assert!(validate_label(&s).is_err());
-    }
-
-    #[test]
-    fn validate_counts_characters_not_bytes() {
-        // 64 two-byte chars: 128 bytes, but within the 64-character limit.
-        let s = "é".repeat(MAX_LABEL_CHARS);
-        assert_eq!(validate_label(&s).unwrap(), s);
-        let too_long = "é".repeat(MAX_LABEL_CHARS + 1);
-        assert!(validate_label(&too_long).is_err());
-    }
-
-    #[test]
-    fn validate_length_is_checked_after_trim() {
-        let padded = format!("  {}  ", "a".repeat(MAX_LABEL_CHARS));
-        assert_eq!(
-            validate_label(&padded).unwrap(),
-            "a".repeat(MAX_LABEL_CHARS)
-        );
-    }
-
-    #[test]
-    fn validate_rejects_embedded_newline() {
-        assert!(validate_label("Alice\nFAKE LOG LINE").is_err());
-    }
-
-    #[test]
-    fn validate_rejects_embedded_tab_and_nul() {
-        assert!(validate_label("a\tb").is_err());
-        assert!(validate_label("a\0b").is_err());
-    }
-
-    #[test]
-    fn validate_rejects_del_and_c1_controls() {
-        assert!(validate_label("a\u{7f}b").is_err());
-        assert!(validate_label("a\u{9b}b").is_err());
-    }
-
-    #[test]
-    fn validate_rejects_line_separators_and_bidi_overrides() {
-        assert!(validate_label("a\u{2028}b").is_err());
-        assert!(validate_label("a\u{2029}b").is_err());
-        assert!(validate_label("evil\u{202E}txt.exe").is_err());
-        assert!(validate_label("a\u{2066}b").is_err());
-    }
-
-    #[test]
-    fn validate_accepts_ordinary_unicode_and_punctuation() {
-        assert_eq!(
-            validate_label("Søren's “MacBook” #2").unwrap(),
-            "Søren's “MacBook” #2"
-        );
-    }
-
-    #[test]
-    fn client_ref_without_label_is_node_id() {
-        assert_eq!(client_ref("gui-18dd", ""), "gui-18dd");
-    }
-
-    #[test]
-    fn client_ref_with_label_shows_both() {
-        assert_eq!(
-            client_ref("gui-18dd", "Alice laptop"),
-            "\"Alice laptop\" (gui-18dd)"
-        );
-    }
-}
+#[path = "../tests/unit/unit_test_known_hosts_label.rs"]
+mod label_tests;

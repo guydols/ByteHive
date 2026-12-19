@@ -15,4 +15,5 @@ uuid              = { version = "1", features = ["v4"] }
 zip = "2"
 
 [dev-dependencies]
+insta = { version = "1", features = ["json"] }
 tempfile = "3"

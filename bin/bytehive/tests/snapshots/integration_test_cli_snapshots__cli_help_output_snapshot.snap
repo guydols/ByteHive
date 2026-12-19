@@ -1,0 +1,11 @@
+---
+source: bin/bytehive/tests/integration_test_cli_snapshots.rs
+expression: stdout
+---
+ByteHive personal cloud framework
+
+Usage: bytehive [OPTIONS]
+
+Options:
+  -c, --config <CONFIG>  [default: config.toml]
+  -h, --help             Print help

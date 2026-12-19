@@ -1,0 +1,11 @@
+---
+source: bin/bytehive/tests/integration_test_cli_snapshots.rs
+expression: normalized
+---
+error: config file <TMP>/config.toml is invalid (config error: <TMP>/config.toml: TOML parse error: TOML parse error at line 1, column 11
+  |
+1 | [framework
+  |           ^
+invalid table header
+expected `.`, `]`
+) — refusing to start
