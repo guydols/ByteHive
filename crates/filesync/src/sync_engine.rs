@@ -324,7 +324,7 @@ impl SyncEngine {
         let trash_manager = TrashManager::new(root.clone(), config.trash_expiry_days);
         let ledger = DeletionLedger::load(&root);
         let journal = Arc::new(ActionJournal::open(&root));
-        Self {
+        let engine = Self {
             manifest: RwLock::new(Manifest {
                 files: HashMap::new(),
                 node_id: node_id.clone(),
@@ -348,7 +348,65 @@ impl SyncEngine {
             policy: RwLock::new(PathPolicy::default()),
             live_delete_tags: RwLock::new(HashSet::new()),
             scan_report: Mutex::new(None),
+        };
+        // Fresh engine => no live in-progress transfers. Any `.part` staging
+        // file left in `transfers/` is debris from a previous process that
+        // crashed (or was killed) before commit/abort; reclaim it so stale
+        // staging data never accumulates. Active transfers in this live
+        // engine are protected by `cleanup_stale_staging`.
+        let reclaimed = engine.cleanup_stale_staging();
+        if reclaimed > 0 {
+            log::info!("filesync: reclaimed {reclaimed} stale large-file staging file(s) on startup");
         }
+        engine
+    }
+
+    /// Remove `.part` staging files under `<root>/.bh_filesync/transfers`
+    /// that are not owned by an active in-progress assembly of this engine.
+    /// Returns the number removed.
+    fn cleanup_stale_staging(&self) -> usize {
+        let Ok(safe) = SafeRoot::open(&self.root) else {
+            return 0;
+        };
+        let Ok(transfers_rel) = RelPath::parse(crate::protocol::TMP_DIR) else {
+            return 0;
+        };
+        let entries = match safe.read_dir(&transfers_rel) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return 0,
+            Err(e) => {
+                warn!("filesync: cannot read transfers dir for stale cleanup: {e}");
+                return 0;
+            }
+        };
+        let active: HashSet<PathBuf> = self
+            .in_progress
+            .read()
+            .values()
+            .map(|a| a.tmp_path.as_path().to_path_buf())
+            .collect();
+        let mut removed = 0usize;
+        for entry in entries {
+            if entry.kind != EntryKind::File {
+                continue;
+            }
+            let name = entry.name.to_string_lossy();
+            if !name.ends_with(".part") {
+                continue;
+            }
+            let Ok(rel) = RelPath::parse(&format!("{}/{}", crate::protocol::TMP_DIR, name)) else {
+                continue;
+            };
+            if active.contains(rel.as_path()) {
+                continue;
+            }
+            match safe.remove_file(&rel) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => warn!("filesync: failed to remove stale staging {:?}: {e}", rel),
+            }
+        }
+        removed
     }
 
     /// Configure the share id this engine expects in `<root>/.bh_filesync/share-id`.
@@ -718,6 +776,9 @@ impl SyncEngine {
         // manifest. Never let an empty result diff into mass deletions.
         let safe = SafeRoot::open(&self.root)?;
         safe.read_dir_root()?;
+        // Reclaim crash leftovers in `transfers/` without touching staging
+        // files owned by in-progress transfers of this live engine.
+        let _ = self.cleanup_stale_staging();
         let cache = ManifestCache::load(&self.root);
         let prior_cache_for_tripwire = cache.clone();
         let (mut m, mut updated, stats) = manifest::build_manifest(
@@ -1409,6 +1470,46 @@ impl SyncEngine {
         let mut result = ApplyResult::default();
         let mut dir_mtimes: Vec<(RelPath, u64)> = Vec::new();
 
+        let outcome = self.apply_bundle_files(
+            &safe,
+            bundle,
+            &mut written,
+            &mut result,
+            &mut dir_mtimes,
+        );
+
+        // Even on a partial failure: persist admitted ledger records, stamp
+        // the directories of entries that already landed, and schedule the
+        // suppression lift for every path we touched. Otherwise a later watch
+        // event for a successfully written file would be ignored forever and
+        // the in-memory ledger change would be lost.
+        self.flush_ledger();
+
+        dir_mtimes.sort_by(|a, b| {
+            b.0.as_path()
+                .components()
+                .count()
+                .cmp(&a.0.as_path().components().count())
+        });
+        for (rp, modified_ms) in dir_mtimes {
+            let (sec, nsec) = mtime_from_ms(modified_ms);
+            if let Err(e) = safe.set_mtime(&rp, sec, nsec) {
+                warn!("failed to set mtime on dir {:?}: {e}", rp);
+            }
+        }
+
+        self.schedule_unsuppress(written);
+        outcome.map(|()| result)
+    }
+
+    fn apply_bundle_files(
+        &self,
+        safe: &SafeRoot,
+        bundle: &FileBundle,
+        written: &mut Vec<PathBuf>,
+        result: &mut ApplyResult,
+        dir_mtimes: &mut Vec<(RelPath, u64)>,
+    ) -> std::io::Result<()> {
         for fd in &bundle.files {
             let Some(rp) = engine_rel(&fd.metadata.rel_path) else {
                 warn!("rejected unsafe path: {:?}", fd.metadata.rel_path);
@@ -1455,9 +1556,11 @@ impl SyncEngine {
                 // is written. Local-only files are never touched (not in the
                 // incoming bundle). Local deletes simply re-download.
                 if matches!(safe.kind(&rp)?, Some(EntryKind::File)) {
-                    let local_hash = hash_file_safe(&safe, &rp);
+                    let local_hash = hash_file_safe(safe, &rp);
                     if local_hash != Some(fd.metadata.hash) {
-                        self.trash_manager.move_to_trash_rel(&fd.metadata.rel_path, &self.node_id);
+                        self.trash_manager
+                            .move_to_trash_rel(&fd.metadata.rel_path, &self.node_id)
+                            .map_err(io::Error::other)?;
                         log::info!(
                             "policy: read-only {:?} diverged — local copy moved to trash, server wins",
                             fd.metadata.rel_path
@@ -1467,7 +1570,7 @@ impl SyncEngine {
             }
             if !fd.metadata.is_dir && !read_only {
                 if let Some(_ancestor_hash) =
-                    self.detect_conflict(&safe, &fd.metadata.rel_path, &rp, &fd.metadata.hash)
+                    self.detect_conflict(safe, &fd.metadata.rel_path, &rp, &fd.metadata.hash)
                 {
                     let unix_secs = SystemTime::now()
                         .duration_since(SystemTime::UNIX_EPOCH)
@@ -1539,24 +1642,7 @@ impl SyncEngine {
                 .insert(fd.metadata.rel_path.clone(), fd.metadata.clone());
             result.written += 1;
         }
-
-        self.flush_ledger();
-
-        dir_mtimes.sort_by(|a, b| {
-            b.0.as_path()
-                .components()
-                .count()
-                .cmp(&a.0.as_path().components().count())
-        });
-        for (rp, modified_ms) in dir_mtimes {
-            let (sec, nsec) = mtime_from_ms(modified_ms);
-            if let Err(e) = safe.set_mtime(&rp, sec, nsec) {
-                warn!("failed to set mtime on dir {:?}: {e}", rp);
-            }
-        }
-
-        self.schedule_unsuppress(written);
-        Ok(result)
+        Ok(())
     }
 
     /// Catch-up form of [`SyncEngine::begin_large_file_with_action`].
@@ -1727,6 +1813,36 @@ impl SyncEngine {
                 return Ok(FinishResult::Committed);
             }
         };
+        let outcome = self.commit_large_file_inner(path, &asm, final_hash);
+        if outcome.is_err() {
+            // Failure consistency: drop this transfer's staging file and
+            // release suppression so a partial `.part` can't linger and later
+            // watch events for the path aren't ignored forever.
+            match SafeRoot::open(&self.root) {
+                Ok(safe) => {
+                    if let Err(e) = safe.remove_file(&asm.tmp_path) {
+                        if e.kind() != io::ErrorKind::NotFound {
+                            warn!("commit_large_file: removing tmp for {path:?}: {e}");
+                        }
+                    }
+                }
+                Err(e) => warn!("commit_large_file: cannot open root for cleanup: {e}"),
+            }
+        }
+        self.flush_ledger();
+        self.schedule_unsuppress(vec![
+            path.clone(),
+            asm.tmp_path.as_path().to_path_buf(),
+        ]);
+        outcome
+    }
+
+    fn commit_large_file_inner(
+        &self,
+        path: &PathBuf,
+        asm: &LargeFileAssembly,
+        final_hash: [u8; 32],
+    ) -> std::io::Result<FinishResult> {
         let safe = SafeRoot::open(&self.root)?;
 
         // Re-check the resurrection guard at commit time: a tombstone may
@@ -1772,7 +1888,9 @@ impl SyncEngine {
             if matches!(safe.kind(&asm.dst)?, Some(EntryKind::File)) {
                 let local_hash = hash_file_safe(&safe, &asm.dst);
                 if local_hash != Some(final_hash) {
-                    self.trash_manager.move_to_trash_rel(path, &self.node_id);
+                    self.trash_manager
+                        .move_to_trash_rel(path, &self.node_id)
+                        .map_err(io::Error::other)?;
                     log::info!(
                         "policy: read-only large file {path:?} diverged — local copy moved to trash"
                     );
@@ -1863,8 +1981,6 @@ impl SyncEngine {
         };
         self.manifest.write().files.insert(path.clone(), file_meta);
 
-        let tmp_rel = asm.tmp_path.as_path().to_path_buf();
-        self.schedule_unsuppress(vec![path.clone(), tmp_rel]);
         if let Some(ci) = conflict {
             Ok(FinishResult::CommittedWithConflict(ci))
         } else {
@@ -1890,18 +2006,36 @@ impl SyncEngine {
     }
 
     pub fn clear_in_progress(&self) {
-        let mut map = self.in_progress.write();
-        let Ok(safe) = SafeRoot::open(&self.root) else {
-            map.clear();
-            return;
+        let drained: Vec<(PathBuf, LargeFileAssembly)> = {
+            let mut map = self.in_progress.write();
+            map.drain().collect()
         };
-        for (path, asm) in map.drain() {
-            if let Err(e) = safe.remove_file(&asm.tmp_path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    warn!("clear_in_progress: removing tmp for {path:?}: {e}");
+        let mut suppressed = Vec::with_capacity(drained.len() * 2);
+        match SafeRoot::open(&self.root) {
+            Ok(safe) => {
+                for (path, asm) in &drained {
+                    if let Err(e) = safe.remove_file(&asm.tmp_path) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            warn!("clear_in_progress: removing tmp for {path:?}: {e}");
+                        }
+                    }
+                    suppressed.push(path.clone());
+                    suppressed.push(asm.tmp_path.as_path().to_path_buf());
+                }
+            }
+            Err(e) => {
+                warn!("clear_in_progress: cannot open root: {e}");
+                for (path, asm) in &drained {
+                    suppressed.push(path.clone());
+                    suppressed.push(asm.tmp_path.as_path().to_path_buf());
                 }
             }
         }
+        // Also reclaim any untracked `.part` debris left in `transfers/`; the
+        // in-progress map is now empty so every remaining staging file is
+        // stale.
+        let _ = self.cleanup_stale_staging();
+        self.schedule_unsuppress(suppressed);
     }
 
     /// Catch-up/legacy form of [`SyncEngine::apply_rename_at`] stamped now.
@@ -2097,6 +2231,49 @@ impl SyncEngine {
         let mut tombstones: Vec<(PathBuf, Option<String>, Option<u64>)> =
             Vec::with_capacity(paths.len());
 
+        let outcome = self.apply_deletes_inner(
+            &safe,
+            paths,
+            deleted_at_ms,
+            &mut removed,
+            &mut count,
+            &mut tombstones,
+        );
+
+        // Persist tombstones for whatever was processed (even on a partial
+        // failure) and release delete-suppression so later events aren't lost.
+        if !tombstones.is_empty() {
+            self.ledger_mut(|l| {
+                for (path, prev_hash, prev_mtime_ms) in tombstones {
+                    l.record(
+                        path,
+                        deleted_at_ms,
+                        deleter.to_string(),
+                        prev_hash,
+                        prev_mtime_ms,
+                    );
+                }
+                true
+            });
+            self.flush_ledger();
+        }
+
+        removed.sort();
+        removed.dedup();
+        self.schedule_unsuppress_deletes(removed);
+        outcome.map(|()| count)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_deletes_inner(
+        &self,
+        safe: &SafeRoot,
+        paths: &[PathBuf],
+        deleted_at_ms: u64,
+        removed: &mut Vec<PathBuf>,
+        count: &mut usize,
+        tombstones: &mut Vec<(PathBuf, Option<String>, Option<u64>)>,
+    ) -> std::io::Result<()> {
         for rel in paths {
             let Some(rel_rp) = engine_rel(rel) else {
                 continue;
@@ -2165,13 +2342,17 @@ impl SyncEngine {
                     }
                 }
                 if kind == Some(EntryKind::Dir) {
-                    self.trash_manager.move_to_trash_rel(rel, &self.node_id);
+                    self.trash_manager
+                        .move_to_trash_rel(rel, &self.node_id)
+                        .map_err(io::Error::other)?;
                     let mut m = self.manifest.write();
                     for child in &subtree {
                         m.files.remove(child);
                     }
                 } else {
-                    self.trash_manager.move_to_trash_rel(rel, &self.node_id);
+                    self.trash_manager
+                        .move_to_trash_rel(rel, &self.node_id)
+                        .map_err(io::Error::other)?;
                     self.manifest.write().files.remove(rel);
                 }
             } else {
@@ -2204,7 +2385,8 @@ impl SyncEngine {
                     self.suppressed_deletes.write().insert(target.clone());
                     removed.push(target.clone());
                     self.trash_manager
-                        .move_to_trash_rel(&target, &self.node_id);
+                        .move_to_trash_rel(&target, &self.node_id)
+                        .map_err(io::Error::other)?;
                     self.manifest
                         .write()
                         .files
@@ -2218,29 +2400,9 @@ impl SyncEngine {
             // may still hold the file and would otherwise resurrect it).
             // `record` ignores the tombstone when a newer live action exists.
             tombstones.push((rel.clone(), prev_hash, prev_mtime_ms));
-            count += 1;
+            *count += 1;
         }
-
-        if !tombstones.is_empty() {
-            self.ledger_mut(|l| {
-                for (path, prev_hash, prev_mtime_ms) in tombstones {
-                    l.record(
-                        path,
-                        deleted_at_ms,
-                        deleter.to_string(),
-                        prev_hash,
-                        prev_mtime_ms,
-                    );
-                }
-                true
-            });
-            self.flush_ledger();
-        }
-
-        removed.sort();
-        removed.dedup();
-        self.schedule_unsuppress_deletes(removed);
-        Ok(count)
+        Ok(())
     }
 
     fn schedule_unsuppress(&self, paths: Vec<PathBuf>) {
@@ -2273,121 +2435,5 @@ impl SyncEngine {
 }
 
 #[cfg(test)]
-mod trash_tests {
-    use super::*;
-    use crate::exclusions::{ExclusionConfig, Exclusions};
-
-    fn test_engine_with_expiry(expiry: Option<u64>) -> (tempfile::TempDir, SyncEngine) {
-        let dir = tempfile::tempdir().unwrap();
-        let ex = Arc::new(Exclusions::compile(&ExclusionConfig::default()));
-        let eng = SyncEngine::new_configured(
-            dir.path().to_path_buf(),
-            "test-node".to_string(),
-            ex,
-            SyncEngineConfig {
-                trash_expiry_days: expiry,
-                full_scan_interval_secs: None,
-            },
-        );
-        (dir, eng)
-    }
-
-    #[test]
-    fn restore_to_new_place_with_overwrite_guard() {
-        let (dir, eng) = test_engine_with_expiry(None);
-        std::fs::write(dir.path().join("a.txt"), b"hello").unwrap();
-        eng.scan().unwrap();
-        let t = crate::ledger::now_ms() + 5_000;
-        eng.apply_deletes(&[PathBuf::from("a.txt")], t, "test-node")
-            .unwrap();
-        assert!(!dir.path().join("a.txt").exists());
-        assert!(eng.ledger.read().contains(Path::new("a.txt")));
-
-        let id = eng.list_trash()[0].id.clone();
-        let dest = eng
-            .restore_trash_entry_with_dest(&id, Some(Path::new("restored/b.txt")))
-            .expect("restore to new place");
-        assert_eq!(dest, PathBuf::from("restored/b.txt"));
-        assert_eq!(
-            std::fs::read(dir.path().join("restored/b.txt")).unwrap(),
-            b"hello"
-        );
-        assert!(!dir.path().join("a.txt").exists());
-        // Original-prefix tombstone lifted on restore.
-        assert!(!eng.ledger.read().contains(Path::new("a.txt")));
-        assert!(crate::ledger::DeletionLedger::load(dir.path()).is_empty());
-    }
-
-    #[test]
-    fn restore_to_existing_dest_is_refused() {
-        let (dir, eng) = test_engine_with_expiry(None);
-        std::fs::write(dir.path().join("a.txt"), b"aaa").unwrap();
-        std::fs::write(dir.path().join("taken.txt"), b"taken").unwrap();
-        eng.scan().unwrap();
-        let t = crate::ledger::now_ms() + 5_000;
-        eng.apply_deletes(&[PathBuf::from("a.txt")], t, "test-node")
-            .unwrap();
-        let id = eng.list_trash()[0].id.clone();
-        let err = eng
-            .restore_trash_entry_with_dest(&id, Some(Path::new("taken.txt")))
-            .expect_err("existing dest must be refused");
-        assert!(
-            err.contains("already exists"),
-            "overwrite guard message, got: {err}"
-        );
-        // Entry still in trash; nothing overwritten.
-        assert_eq!(eng.list_trash().len(), 1);
-        assert_eq!(
-            std::fs::read(dir.path().join("taken.txt")).unwrap(),
-            b"taken"
-        );
-    }
-
-    #[test]
-    fn purge_clears_tombstone_exact_and_children() {
-        let (dir, eng) = test_engine_with_expiry(None);
-        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
-        std::fs::write(dir.path().join("docs/a.txt"), b"a").unwrap();
-        eng.scan().unwrap();
-        let t = crate::ledger::now_ms() + 5_000;
-        eng.apply_deletes(&[PathBuf::from("docs")], t, "test-node")
-            .unwrap();
-        // Child tombstone recorded separately (e.g. prior delete) must also
-        // lift when the covering trash entry is purged.
-        eng.record_delete(
-            PathBuf::from("docs/a.txt"),
-            t,
-            "test-node",
-            None,
-            None,
-        );
-        assert!(eng.ledger.read().contains(Path::new("docs")));
-        assert!(eng.ledger.read().contains(Path::new("docs/a.txt")));
-
-        let id = eng.list_trash()[0].id.clone();
-        eng.purge_trash_entry(&id).unwrap();
-        assert!(eng.list_trash().is_empty());
-        assert!(eng.ledger.read().is_empty());
-        assert!(crate::ledger::DeletionLedger::load(dir.path()).is_empty());
-    }
-
-    #[test]
-    fn empty_trash_clears_all_covering_tombstones() {
-        let (dir, eng) = test_engine_with_expiry(None);
-        std::fs::write(dir.path().join("x.txt"), b"x").unwrap();
-        std::fs::write(dir.path().join("y.txt"), b"y").unwrap();
-        eng.scan().unwrap();
-        let t = crate::ledger::now_ms() + 5_000;
-        eng.apply_deletes(
-            &[PathBuf::from("x.txt"), PathBuf::from("y.txt")],
-            t,
-            "test-node",
-        )
-        .unwrap();
-        assert_eq!(eng.ledger.read().len(), 2);
-        let n = eng.empty_trash();
-        assert_eq!(n, 2);
-        assert!(eng.ledger.read().is_empty());
-        assert!(crate::ledger::DeletionLedger::load(dir.path()).is_empty());
-    }
-}
+#[path = "../tests/unit/unit_test_sync_engine_trash.rs"]
+mod trash_tests;

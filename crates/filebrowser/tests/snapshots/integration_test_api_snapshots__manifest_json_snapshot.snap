@@ -1,0 +1,23 @@
+---
+source: crates/filebrowser/tests/integration_test_api_snapshots.rs
+expression: payload
+---
+{
+  "description": "Web file browser — browse, upload, download and share files.",
+  "http_prefix": "/api/filebrowser",
+  "name": "filebrowser",
+  "nav_icon": "🗂",
+  "nav_label": "Files",
+  "publishes": [
+    "filebrowser.share_created",
+    "filebrowser.share_accessed",
+    "share.created",
+    "share.deleted",
+    "grant_added",
+    "grant_revoked"
+  ],
+  "show_in_nav": true,
+  "subscriptions": [],
+  "ui_prefix": "/apps/filebrowser",
+  "version": "0.1.0"
+}

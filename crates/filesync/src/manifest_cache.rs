@@ -190,3 +190,7 @@ impl ManifestCache {
         self.entries.is_empty()
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_manifest_cache.rs"]
+mod tests;

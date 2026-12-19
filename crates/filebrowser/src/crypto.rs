@@ -20,3 +20,7 @@ pub fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_crypto.rs"]
+mod unit_crypto_tests;

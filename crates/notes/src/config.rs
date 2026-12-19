@@ -52,6 +52,23 @@ impl NotesConfig {
 /// Normalise a user-supplied notes folder. Rejects absolute paths, `..`,
 /// `.bh_filesync`, NUL and control characters. Repeated/`.` components and
 /// leading/trailing slashes are collapsed; an empty result means share root.
+///
+/// # Examples
+///
+/// ```
+/// use bytehive_notes::config::normalize_folder;
+///
+/// let folder = normalize_folder(" Notes//sub/ ").unwrap().unwrap();
+/// assert_eq!(folder.to_string(), "Notes/sub");
+///
+/// // An empty folder means the share root itself.
+/// assert!(normalize_folder("").unwrap().is_none());
+///
+/// // Absolute paths, traversal and the internal metadata dir are rejected.
+/// assert!(normalize_folder("/Notes").is_err());
+/// assert!(normalize_folder("Notes/../secret").is_err());
+/// assert!(normalize_folder(".bh_filesync").is_err());
+/// ```
 pub fn normalize_folder(raw: &str) -> Result<Option<RelPath>, String> {
     let raw = raw.trim();
     if raw.contains('\0') || raw.chars().any(|c| c.is_control()) {
@@ -82,40 +99,9 @@ pub fn normalize_folder(raw: &str) -> Result<Option<RelPath>, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "../tests/unit/unit_test_config.rs"]
+mod tests;
 
-    #[test]
-    fn defaults_are_sane() {
-        let c = NotesConfig::default();
-        assert!(c.target_share().is_none());
-        assert_eq!(c.folder, "Notes");
-        assert_eq!(c.max_bytes(), DEFAULT_MAX_NOTE_BYTES);
-        assert_eq!(
-            c.folder_rel().unwrap().unwrap().to_string_lossy(),
-            "Notes"
-        );
-    }
-
-    #[test]
-    fn normalize_folder_rules() {
-        assert_eq!(normalize_folder("").unwrap(), None);
-        assert_eq!(normalize_folder("   ").unwrap(), None);
-        assert!(normalize_folder(" / ").is_err());
-        assert_eq!(
-            normalize_folder("Notes/").unwrap().unwrap().to_string_lossy(),
-            "Notes"
-        );
-        assert_eq!(
-            normalize_folder("a/./b//c").unwrap().unwrap().to_string_lossy(),
-            "a/b/c"
-        );
-        assert!(normalize_folder("/abs").is_err());
-        assert!(normalize_folder("../up").is_err());
-        assert!(normalize_folder("a/../b").is_err());
-        assert!(normalize_folder(".bh_filesync").is_err());
-        assert!(normalize_folder("a/.bh_filesync/b").is_err());
-        assert!(normalize_folder("a\0b").is_err());
-        assert!(normalize_folder("a\nb").is_err());
-    }
-}
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_config_properties.rs"]
+mod property_tests;

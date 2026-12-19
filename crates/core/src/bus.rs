@@ -148,50 +148,5 @@ fn topic_matches(pattern: &str, topic: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn drop_counter_counts_queue_full_drops() {
-        let bus = MessageBus::new();
-        let rx = bus.subscribe("t", 4);
-        for i in 0..10 {
-            bus.publish("s", "t", json!(i));
-        }
-        let mut received = 0u64;
-        while rx.try_recv().is_ok() {
-            received += 1;
-        }
-        assert_eq!(received, 4);
-        assert_eq!(rx.dropped(), 6);
-        assert_eq!(received + rx.dropped(), 10);
-    }
-
-    #[test]
-    fn large_queue_absorbs_burst_without_drops() {
-        let bus = MessageBus::new();
-        let rx = bus.subscribe("*", 16_384);
-        for i in 0..10_000u64 {
-            bus.publish("s", "burst.topic", json!({ "i": i }));
-        }
-        assert_eq!(rx.dropped(), 0);
-        let mut received = 0u64;
-        while rx.try_recv().is_ok() {
-            received += 1;
-        }
-        assert_eq!(received, 10_000);
-    }
-
-    #[test]
-    fn drop_counter_is_per_subscriber() {
-        let bus = MessageBus::new();
-        let small = bus.subscribe("*", 1);
-        let big = bus.subscribe("*", 100);
-        for i in 0..5 {
-            bus.publish("s", "t", json!(i));
-        }
-        assert_eq!(small.dropped(), 4);
-        assert_eq!(big.dropped(), 0);
-    }
-}
+#[path = "../tests/unit/unit_test_bus.rs"]
+mod tests;

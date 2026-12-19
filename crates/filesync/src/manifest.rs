@@ -509,90 +509,9 @@ pub fn diff_manifests(old: &Manifest, new: &Manifest) -> (Vec<PathBuf>, Vec<Path
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::protocol::FileMetadata;
+#[path = "../tests/unit/unit_test_manifest.rs"]
+mod tests;
 
-    fn meta(path: &str, byte: u8, mtime: u64) -> FileMetadata {
-        FileMetadata {
-            rel_path: PathBuf::from(path),
-            size: 1,
-            hash: [byte; 32],
-            modified_ms: mtime,
-            change_sequence: 0,
-            is_dir: false,
-        }
-    }
-
-    fn dir_meta(path: &str, mtime: u64) -> FileMetadata {
-        FileMetadata {
-            rel_path: PathBuf::from(path),
-            size: 0,
-            hash: [0; 32],
-            modified_ms: mtime,
-            change_sequence: 0,
-            is_dir: true,
-        }
-    }
-
-    fn manifest_with(entries: Vec<FileMetadata>) -> Manifest {
-        Manifest {
-            files: entries.into_iter().map(|m| (m.rel_path.clone(), m)).collect(),
-            node_id: "test".to_string(),
-        }
-    }
-
-    fn ledger_with(path: &str, deleted_at: u64) -> DeletionLedger {
-        let mut l = DeletionLedger::new();
-        l.record(
-            PathBuf::from(path),
-            deleted_at,
-            "peer".to_string(),
-            None,
-            None,
-        );
-        l
-    }
-
-    #[test]
-    fn child_file_vetoed_by_parent_tombstone() {
-        // Dir delete tombstones only the top path; the stale child must veto.
-        let local = manifest_with(vec![meta("docs/a.txt", 0xAA, 50)]);
-        let ledger = ledger_with("docs", 100);
-        let (to_send, resurrected) = filter_resurrected(
-            vec![PathBuf::from("docs/a.txt")],
-            &local,
-            Some(&ledger),
-        );
-        assert!(to_send.is_empty(), "stale child must be vetoed");
-        assert!(resurrected.is_empty());
-    }
-
-    #[test]
-    fn child_recreate_with_newer_mtime_allowed() {
-        // Legitimate recreate wins: child mtime newer than parent delete.
-        let local = manifest_with(vec![meta("docs/a.txt", 0xBB, 150)]);
-        let ledger = ledger_with("docs", 100);
-        let (to_send, resurrected) = filter_resurrected(
-            vec![PathBuf::from("docs/a.txt")],
-            &local,
-            Some(&ledger),
-        );
-        assert_eq!(to_send, vec![PathBuf::from("docs/a.txt")]);
-        assert_eq!(resurrected, vec![PathBuf::from("docs/a.txt")]);
-    }
-
-    #[test]
-    fn stale_dir_entry_vetoed_by_parent_tombstone() {
-        // Directory entries carry hash == [0; 32]; a stale subdir must veto.
-        let local = manifest_with(vec![dir_meta("docs/sub", 50)]);
-        let ledger = ledger_with("docs", 100);
-        let (to_send, resurrected) = filter_resurrected(
-            vec![PathBuf::from("docs/sub")],
-            &local,
-            Some(&ledger),
-        );
-        assert!(to_send.is_empty(), "stale dir child must be vetoed");
-        assert!(resurrected.is_empty());
-    }
-}
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_manifest_properties.rs"]
+mod manifest_property_tests;

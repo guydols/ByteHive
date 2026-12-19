@@ -163,6 +163,38 @@ pub struct ApiServer {
     web_root: String,
 }
 
+/// Control handle for a server started with graceful shutdown enabled.
+///
+/// Dropping the handle signals axum to stop accepting connections, finish
+/// in-flight requests, and waits for the server thread to exit. This avoids
+/// leaking the server's runtime worker threads in test harnesses.
+pub struct ApiServerHandle {
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ApiServerHandle {
+    /// Signal graceful shutdown and block until the server thread joins.
+    pub fn shutdown(mut self) {
+        self.shutdown_internal();
+    }
+
+    fn shutdown_internal(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for ApiServerHandle {
+    fn drop(&mut self) {
+        self.shutdown_internal();
+    }
+}
+
 impl ApiServer {
     pub fn new(
         addr: impl Into<String>,
@@ -189,6 +221,62 @@ impl ApiServer {
     }
 
     pub fn start(self) -> Result<std::thread::JoinHandle<()>, std::io::Error> {
+        self.start_internal(None, false).map(|(join, _)| join)
+    }
+
+    /// Start the API server on an already-bound listener.
+    ///
+    /// This avoids the drop/rebind race of `start()`: callers (tests) can bind
+    /// `127.0.0.1:0`, read the actual address, and hand the listener over
+    /// without releasing the port. The listener is switched to non-blocking
+    /// mode here and adopted by the spawned runtime.
+    pub fn start_with_listener(
+        self,
+        listener: std::net::TcpListener,
+    ) -> Result<std::thread::JoinHandle<()>, std::io::Error> {
+        listener.set_nonblocking(true)?;
+        self.start_internal(Some(listener), false).map(|(join, _)| join)
+    }
+
+    /// Start the API server with graceful shutdown control.
+    ///
+    /// Returns an [`ApiServerHandle`] whose `shutdown()` (or drop) signals the
+    /// axum server to stop and joins the runtime thread, releasing its worker
+    /// threads. `start()`/`start_with_listener()` keep their original
+    /// detached-thread behavior for production and callers that need it.
+    pub fn start_with_shutdown(self) -> Result<ApiServerHandle, std::io::Error> {
+        self.start_internal(None, true)
+            .map(|(join, shutdown_tx)| ApiServerHandle {
+                shutdown_tx,
+                join: Some(join),
+            })
+    }
+
+    /// Start the API server on an already-bound listener with graceful
+    /// shutdown control (see [`ApiServer::start_with_shutdown`]).
+    pub fn start_with_listener_shutdown(
+        self,
+        listener: std::net::TcpListener,
+    ) -> Result<ApiServerHandle, std::io::Error> {
+        listener.set_nonblocking(true)?;
+        self.start_internal(Some(listener), true)
+            .map(|(join, shutdown_tx)| ApiServerHandle {
+                shutdown_tx,
+                join: Some(join),
+            })
+    }
+
+    fn start_internal(
+        self,
+        listener: Option<std::net::TcpListener>,
+        graceful: bool,
+    ) -> Result<
+        (
+            std::thread::JoinHandle<()>,
+            Option<tokio::sync::oneshot::Sender<()>>,
+        ),
+        std::io::Error,
+    > {
         let Self {
             addr,
             registry,
@@ -208,7 +296,13 @@ impl ApiServer {
             settings,
             web_root,
         };
-        std::thread::Builder::new()
+        let (shutdown_tx, shutdown_rx) = if graceful {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let join = std::thread::Builder::new()
             .name("http-api".into())
             .spawn(move || {
                 // Route handlers (`route_http`) are synchronous and do blocking
@@ -229,14 +323,28 @@ impl ApiServer {
                     .expect("tokio runtime");
                 rt.block_on(async move {
                     let router = build_router(state);
-                    let listener = tokio::net::TcpListener::bind(&addr)
-                        .await
-                        .unwrap_or_else(|e| panic!("bind {addr}: {e}"));
+                    let listener = match listener {
+                        Some(listener) => tokio::net::TcpListener::from_std(listener)
+                            .unwrap_or_else(|e| panic!("adopt listener {addr}: {e}")),
+                        None => tokio::net::TcpListener::bind(&addr)
+                            .await
+                            .unwrap_or_else(|e| panic!("bind {addr}: {e}")),
+                    };
                     log::info!("ByteHive portal -> http://{addr}/");
                     log::info!("ByteHive admin  -> http://{addr}/admin");
-                    axum::serve(listener, router).await.expect("axum serve");
+                    let server = axum::serve(listener, router);
+                    match shutdown_rx {
+                        Some(rx) => server
+                            .with_graceful_shutdown(async move {
+                                let _ = rx.await;
+                            })
+                            .await
+                            .expect("axum serve"),
+                        None => server.await.expect("axum serve"),
+                    }
                 });
-            })
+            })?;
+        Ok((join, shutdown_tx))
     }
 }
 
@@ -1328,94 +1436,9 @@ pub fn mime_for_path(path: &str) -> &'static str {
 }
 
 #[cfg(test)]
-mod export_tests {
-    use super::*;
-    use crate::config::FrameworkConfig;
-    use std::path::PathBuf;
+#[path = "../tests/unit/unit_test_http_export.rs"]
+mod export_tests;
 
-    fn state_with(users: Arc<UserStore>) -> ApiState {
-        let bus = MessageBus::new();
-        let cfg = Arc::new(FrameworkConfig::default());
-        let shares = ShareStore::from_config(&cfg, None);
-        let registry = AppRegistry::new(
-            bus.clone(),
-            cfg,
-            Arc::clone(&users),
-            PathBuf::from("config.toml"),
-            Arc::clone(&shares),
-        );
-        ApiState {
-            registry,
-            bus,
-            auth: Arc::new(Auth::new("")),
-            users,
-            shares,
-            settings: SettingsStore::new(std::env::temp_dir()),
-            web_root: String::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn export_includes_shares_grants_and_spaces() {
-        let raw = r#"
-[framework]
-http_addr = "127.0.0.1:9000"
-
-[spaces]
-base_dirs = ["/srv/data", "/mnt/cloud"]
-
-[[shares]]
-id = "s1"
-name = "Docs"
-path = "/srv/data/docs"
-owner = "admin"
-
-[[grants]]
-share_id = "s1"
-principal_type = "user"
-principal = "alice"
-role = "editor"
-prefix = "team/"
-"#;
-        let users = UserStore::new(vec![], vec![], vec![], "", None, raw.to_string());
-        let state = state_with(users);
-        let resp = export_config_handler(State(state)).await.into_response();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let body = String::from_utf8_lossy(&bytes);
-
-        assert!(body.contains("[spaces]"), "body: {body}");
-        assert!(body.contains("\"/srv/data\""), "body: {body}");
-        assert!(body.contains("[[shares]]"), "body: {body}");
-        assert!(body.contains("id = \"s1\""), "body: {body}");
-        assert!(body.contains("[[grants]]"), "body: {body}");
-        assert!(body.contains("principal = \"alice\""), "body: {body}");
-        assert!(body.contains("prefix = \"team/\""), "body: {body}");
-
-        // Exported non-auth sections remain valid TOML.
-        let parsed: toml::Value = toml::from_str(&body).expect("export is valid TOML");
-        assert_eq!(
-            parsed["spaces"]["base_dirs"][0].as_str(),
-            Some("/srv/data")
-        );
-        assert_eq!(parsed["shares"][0]["name"].as_str(), Some("Docs"));
-        assert_eq!(parsed["grants"][0]["role"].as_str(), Some("editor"));
-    }
-
-    #[tokio::test]
-    async fn export_without_shares_is_still_valid() {
-        let users = UserStore::empty();
-        let state = state_with(users);
-        let resp = export_config_handler(State(state)).await.into_response();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let body = String::from_utf8_lossy(&bytes);
-        assert!(!body.contains("[[shares]]"));
-        assert!(!body.contains("[spaces]"));
-        let _: toml::Value = toml::from_str(&body).expect("export is valid TOML");
-    }
-}
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_http_router.rs"]
+mod router_tests;

@@ -40,3 +40,7 @@ impl PublicLink {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_share.rs"]
+mod unit_share_tests;

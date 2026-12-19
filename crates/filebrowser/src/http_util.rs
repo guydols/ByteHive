@@ -56,3 +56,7 @@ pub fn share_password_page(token: &str, wrong: bool) -> HttpResponse {
         .replace("{err}", err);
     HttpResponse::ok_html(html)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_http_util.rs"]
+mod unit_http_util_tests;

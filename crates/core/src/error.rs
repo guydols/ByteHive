@@ -32,3 +32,7 @@ impl From<std::io::Error> for CoreError {
         CoreError::Io(e)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_error.rs"]
+mod unit_error_tests;

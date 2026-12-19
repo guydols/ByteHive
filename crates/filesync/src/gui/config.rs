@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "bytehive-filesync";
 
@@ -43,21 +43,32 @@ impl GuiConfig {
             .join(APP_NAME)
     }
 
-    pub fn config_path() -> PathBuf {
-        Self::config_dir().join("config.toml")
+    pub fn config_path_in(dir: &Path) -> PathBuf {
+        dir.join("config.toml")
     }
 
-    pub fn load() -> Option<Self> {
-        let content = fs::read_to_string(Self::config_path()).ok()?;
+    pub fn config_path() -> PathBuf {
+        Self::config_path_in(&Self::config_dir())
+    }
+
+    pub fn load_from_dir(dir: &Path) -> Option<Self> {
+        let content = fs::read_to_string(Self::config_path_in(dir)).ok()?;
         toml::from_str(&content).ok()
     }
 
-    pub fn save(&self) -> io::Result<()> {
-        let dir = Self::config_dir();
-        fs::create_dir_all(&dir)?;
+    pub fn load() -> Option<Self> {
+        Self::load_from_dir(&Self::config_dir())
+    }
+
+    pub fn save_to_dir(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
         let content = toml::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        fs::write(Self::config_path(), content)
+        fs::write(Self::config_path_in(dir), content)
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        self.save_to_dir(&Self::config_dir())
     }
 
     pub fn is_complete(&self) -> bool {
@@ -97,3 +108,7 @@ impl From<&crate::app::ClientShareConfig> for GuiShareConfig {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/unit_test_gui_config.rs"]
+mod tests;

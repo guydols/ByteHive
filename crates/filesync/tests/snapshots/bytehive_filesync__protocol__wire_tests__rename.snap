@@ -1,0 +1,5 @@
+---
+source: crates/filesync/src/../tests/unit/unit_test_protocol_wire.rs
+expression: hex(&frame)
+---
+0000002b34000000620e0000000c000100c9646f63732f6f6c642e7478741400306e65771400809210000000000000

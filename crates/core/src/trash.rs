@@ -144,80 +144,78 @@ impl TrashManager {
         entries
     }
 
-    fn save_index(&self, index: &[TrashEntry]) {
-        let Ok(safe) = self.safe_root() else {
-            log::warn!("trash: cannot open root for index write");
-            return;
-        };
+    fn save_index(&self, index: &[TrashEntry]) -> io::Result<()> {
+        let safe = self.safe_root()?;
         let trash_rel = RelPath::parse(TRASH_DIR).expect("static trash dir");
-        if let Err(e) = safe.create_dir_all(&trash_rel) {
-            log::warn!("trash: cannot create trash dir: {e}");
-            return;
-        }
-        match serde_json::to_string_pretty(index) {
-            Ok(json) => {
-                if let Err(e) = safe.write_atomic(&index_rel(), json.as_bytes()) {
-                    log::warn!("trash: atomic index write failed: {e}");
-                }
-            }
-            Err(e) => log::warn!("trash: failed to serialize index: {e}"),
-        }
+        safe.create_dir_all(&trash_rel)?;
+        let json = serde_json::to_string_pretty(index)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        safe.write_atomic(&index_rel(), json.as_bytes())
     }
 
-    pub fn move_to_trash(&self, full_path: &Path, rel: &Path, deleted_by: &str) {
+    pub fn move_to_trash(
+        &self,
+        full_path: &Path,
+        rel: &Path,
+        deleted_by: &str,
+    ) -> Result<(), String> {
         // Derive/share the root-relative path; never trust a path outside root.
         let rel = match full_path.strip_prefix(&self.root) {
             Ok(r) if !r.as_os_str().is_empty() => r.to_path_buf(),
             _ => rel.to_path_buf(),
         };
-        self.move_to_trash_rel(&rel, deleted_by);
+        self.move_to_trash_rel(&rel, deleted_by)
     }
 
     /// Move `rel` (root-relative) into the trash. Symlinks and `.bh_filesync`
     /// paths are never followed or moved.
-    pub fn move_to_trash_rel(&self, rel: &Path, deleted_by: &str) {
+    ///
+    /// A failure to persist the trash index rolls the move back and returns an
+    /// error, so a file is never left silently orphaned in the trash (or
+    /// silently missing from its original path) without an index record.
+    pub fn move_to_trash_rel(&self, rel: &Path, deleted_by: &str) -> Result<(), String> {
         if validate_rel(rel).is_err() {
             log::warn!("trash: refusing unsafe path {rel:?}");
-            return;
+            return Ok(());
         }
         let Ok(rel_rp) = RelPath::new(rel) else {
             log::warn!("trash: refusing unsafe path {rel:?}");
-            return;
+            return Ok(());
         };
         let Ok(safe) = self.safe_root() else {
             log::warn!("trash: cannot open root for {rel:?}");
-            return;
+            return Ok(());
         };
         let meta = match safe.metadata(&rel_rp) {
             Ok(Some(m)) => m,
-            Ok(None) => return,
+            Ok(None) => return Ok(()),
             Err(e) => {
                 log::warn!("trash: stat failed for {rel:?}: {e}");
-                return;
+                return Ok(());
             }
         };
         if meta.is_symlink() {
             // Never follow or store symlinks; just remove the link itself.
             let _ = safe.remove_file(&rel_rp);
-            return;
+            return Ok(());
         }
         let id = trash_id();
         let Ok(dest_rel) = trash_rel_for(&id, &rel_rp.to_string_lossy()) else {
             log::warn!("trash: invalid destination for {rel:?}");
-            return;
+            return Ok(());
         };
         let Some(dest_parent) = dest_rel.parent() else {
             log::warn!("trash: missing destination parent for {rel:?}");
-            return;
+            return Ok(());
         };
         let Ok(entry_dir_rel) = entry_dir_rel(&id) else {
-            return;
+            return Ok(());
         };
 
         if let Err(e) = safe.create_dir_all(&dest_parent) {
             log::warn!("trash: cannot create entry dir for {rel:?}: {e}; hard-deleting");
             remove_path(&safe, &rel_rp, meta.kind);
-            return;
+            return Ok(());
         }
 
         let size = if meta.is_dir() { 0u64 } else { meta.size };
@@ -241,7 +239,7 @@ impl TrashManager {
             log::warn!("trash: move failed for {rel:?}; hard-deleting");
             remove_path(&safe, &rel_rp, meta.kind);
             let _ = safe.remove_dir_all(&entry_dir_rel);
-            return;
+            return Ok(());
         }
 
         let unix_ms = SystemTime::now()
@@ -263,7 +261,22 @@ impl TrashManager {
         let _guard = self.lock.lock();
         let mut index = self.load_index();
         index.push(entry);
-        self.save_index(&index);
+        if let Err(e) = self.save_index(&index) {
+            // Roll the payload back to its original location so the trash
+            // index and the on-disk state agree, and surface the failure.
+            match move_payload_back(&safe, &dest_rel, &rel_rp, meta.kind) {
+                Ok(()) => {
+                    let _ = safe.remove_dir_all(&entry_dir_rel);
+                    return Err(format!("save trash index: {e}"));
+                }
+                Err(re) => {
+                    return Err(format!(
+                        "save trash index: {e}; rollback of {rel:?} failed: {re}"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn list_trash(&self) -> Vec<TrashEntry> {
@@ -395,12 +408,25 @@ impl TrashManager {
             remove_path(&safe, &trash_full_rel, trash_meta.kind);
         }
 
-        if let Ok(entry_dir_rel) = entry_dir_rel(&entry.id) {
-            let _ = safe.remove_dir_all(&entry_dir_rel);
+        index.remove(pos);
+        if let Err(e) = self.save_index(&index) {
+            // The index still lists this entry; move the payload back into
+            // the trash so the persisted index remains accurate.
+            if let Err(re) = move_payload_back(&safe, &dest_rp, &trash_full_rel, trash_meta.kind) {
+                return Err(TrashRestoreError::Io(format!(
+                    "save trash index: {e}; rollback failed: {re}"
+                )));
+            }
+            return Err(TrashRestoreError::Io(format!("save trash index: {e}")));
         }
 
-        index.remove(pos);
-        self.save_index(&index);
+        if let Ok(entry_dir_rel) = entry_dir_rel(&entry.id) {
+            if let Err(e) = safe.remove_dir_all(&entry_dir_rel) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    log::warn!("trash: failed to remove restored entry dir: {e}");
+                }
+            }
+        }
         Ok(dest_rel)
     }
 
@@ -415,17 +441,26 @@ impl TrashManager {
             .ok_or_else(|| format!("no trash entry with id {id:?}"))?;
         validate_trash_rel(&index[pos].trash_rel_path)?;
 
-        let id = index[pos].id.clone();
+        let entry = index.remove(pos);
         let safe = self.safe_root().map_err(|e| format!("open root: {e}"))?;
-        let entry_dir = entry_dir_rel(&id)?;
+        // Persist the index removal before deleting the payload: if the index
+        // write fails, the trash entry stays fully intact and the error is
+        // reported instead of silently losing data.
+        if let Err(e) = self.save_index(&index) {
+            return Err(format!("save trash index: {e}"));
+        }
+        let entry_dir = entry_dir_rel(&entry.id)?;
         if let Err(e) = safe.remove_dir_all(&entry_dir) {
             if e.kind() != io::ErrorKind::NotFound {
+                // Restore the index record so it still matches the leftover
+                // payload directory, then surface the delete failure.
+                let mut restored = index;
+                let insert_at = pos.min(restored.len());
+                restored.insert(insert_at, entry);
+                let _ = self.save_index(&restored);
                 return Err(format!("delete failed: {e}"));
             }
         }
-
-        index.remove(pos);
-        self.save_index(&index);
         Ok(())
     }
 
@@ -443,44 +478,60 @@ impl TrashManager {
         let cutoff_ms = now_ms.saturating_sub(expiry_days * 24 * 3600 * 1000);
 
         let _guard = self.lock.lock();
-        let mut index = self.load_index();
+        let index = self.load_index();
         let Ok(safe) = self.safe_root() else {
             return 0;
         };
-        let mut count = 0usize;
-
-        index.retain(|e| {
-            if e.deleted_at_ms < cutoff_ms {
-                if validate_id(&e.id).is_ok() {
-                    if let Ok(rel) = entry_dir_rel(&e.id) {
-                        if let Err(err) = safe.remove_dir_all(&rel) {
-                            if err.kind() != io::ErrorKind::NotFound {
-                                log::warn!("trash: failed to purge {:?}: {err}", e.id);
-                            }
+        let mut expired_ids = Vec::new();
+        let retained: Vec<TrashEntry> = index
+            .into_iter()
+            .filter(|e| {
+                if e.deleted_at_ms < cutoff_ms {
+                    expired_ids.push(e.id.clone());
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        let count = expired_ids.len();
+        if count == 0 {
+            return 0;
+        }
+        // Persist first so an index write failure leaves expired entries
+        // intact instead of deleting payloads that the index still references.
+        if let Err(e) = self.save_index(&retained) {
+            log::warn!("trash: failed to save index during expiry: {e}");
+            return 0;
+        }
+        for id in expired_ids {
+            if validate_id(&id).is_ok() {
+                if let Ok(rel) = entry_dir_rel(&id) {
+                    if let Err(err) = safe.remove_dir_all(&rel) {
+                        if err.kind() != io::ErrorKind::NotFound {
+                            log::warn!("trash: failed to purge {:?}: {err}", id);
                         }
                     }
                 }
-                count += 1;
-                false
-            } else {
-                true
             }
-        });
-
-        if count > 0 {
-            self.save_index(&index);
-            log::info!("trash: purged {count} expired entry/entries");
         }
+        log::info!("trash: purged {count} expired entry/entries");
         count
     }
 
     pub fn empty(&self) -> usize {
         let _guard = self.lock.lock();
-        let mut index = self.load_index();
+        let index = self.load_index();
         let Ok(safe) = self.safe_root() else {
             return 0;
         };
         let count = index.len();
+        // Persist the cleared index before deleting payloads; on failure keep
+        // both the payloads and their index entries consistent.
+        if let Err(e) = self.save_index(&[]) {
+            log::warn!("trash: failed to save index while emptying: {e}");
+            return 0;
+        }
         for e in &index {
             if validate_id(&e.id).is_ok() {
                 if let Ok(rel) = entry_dir_rel(&e.id) {
@@ -492,8 +543,6 @@ impl TrashManager {
                 }
             }
         }
-        index.clear();
-        self.save_index(&index);
         count
     }
 }
@@ -561,6 +610,25 @@ fn remove_path(safe: &SafeRoot, rel: &RelPath, kind: EntryKind) {
             let _ = safe.remove_file(rel);
         }
     }
+}
+
+/// Move a payload from `from` back to `to` (rename, with cross-device copy
+/// fallback). Used to roll back a move/restore when the index write fails.
+fn move_payload_back(
+    safe: &SafeRoot,
+    from: &RelPath,
+    to: &RelPath,
+    kind: EntryKind,
+) -> io::Result<()> {
+    if safe.rename(from, to).is_ok() {
+        return Ok(());
+    }
+    if let Some(parent) = to.parent() {
+        safe.create_dir_all(&parent)?;
+    }
+    copy_tree_safe(safe, from, to, kind)?;
+    remove_path(safe, from, kind);
+    Ok(())
 }
 
 /// Path of the filesync deletion ledger for a given sync root.

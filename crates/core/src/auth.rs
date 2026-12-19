@@ -37,3 +37,7 @@ impl Auth {
         diff == 0
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_auth.rs"]
+mod unit_auth_tests;
