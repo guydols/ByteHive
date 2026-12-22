@@ -1,6 +1,7 @@
 use crate::auth::Auth;
 use crate::bus::{BusMessage, MessageBus};
 use crate::config::FrameworkSection;
+use crate::config_store::ConfigStore;
 use crate::html::{
     ADMIN_DASHBOARD_HTML, APP_CORE_JS, APP_FILES_JS, APP_NOTES_JS, APP_OPS_JS,
     BYTEHIVE_ICON_32_PNG, BYTEHIVE_ICON_64_PNG, PORTAL_HTML, SETUP_HTML,
@@ -376,6 +377,8 @@ fn build_router(state: ApiState) -> Router {
         .route("/config/export", get(export_config_handler))
         .route("/status", get(core_status_handler))
         .route("/apps", get(list_apps_handler))
+        .route("/onboarding", get(onboarding_get_handler))
+        .route("/onboarding/complete", post(onboarding_complete_handler))
         .route("/shares", get(list_shares_handler))
         .route("/shares/:id/folders", get(list_share_folders_handler))
         .route("/apps/:name", get(app_info_handler))
@@ -948,12 +951,68 @@ async fn core_status_handler(State(s): State<ApiState>) -> impl IntoResponse {
     Json(json!({
         "status": "ok",
         "framework": env!("CARGO_PKG_VERSION"),
-        "apps": s.registry.all_app_infos(),
+        "apps": s.registry.available_app_infos(),
     }))
 }
 
 async fn list_apps_handler(State(s): State<ApiState>) -> impl IntoResponse {
-    Json(json!({"apps": s.registry.all_app_infos()}))
+    Json(json!({"apps": s.registry.available_app_infos()}))
+}
+
+/// Read onboarding completion state from the raw config file.
+///
+/// * Missing/empty/unparseable config or absent marker: `false`, except
+///   legacy installs with a non-empty `[apps]` table are treated as already
+///   onboarded.
+/// * `onboarding.completed` present as a bool: its value.
+pub fn onboarding_completed(config_path: &std::path::Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return false;
+    };
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let Ok(value) = toml::from_str::<toml::Value>(&raw) else {
+        return false;
+    };
+    if let Some(completed) = value
+        .get("onboarding")
+        .and_then(|v| v.get("completed"))
+        .and_then(|v| v.as_bool())
+    {
+        return completed;
+    }
+    value
+        .get("apps")
+        .and_then(|v| v.as_table())
+        .map(|apps| !apps.is_empty())
+        .unwrap_or(false)
+}
+
+async fn onboarding_get_handler(State(s): State<ApiState>) -> impl IntoResponse {
+    let completed = onboarding_completed(s.registry.config_path());
+    Json(json!({"completed": completed}))
+}
+
+async fn onboarding_complete_handler(State(s): State<ApiState>) -> Response {
+    let store = ConfigStore::new(s.registry.config_path().to_path_buf());
+    let result = tokio::task::spawn_blocking(move || {
+        store.splice_sections(&["onboarding"], "[onboarding]\ncompleted = true\n")
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Json(json!({"ok": true, "completed": true})).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "task panicked"})),
+        )
+            .into_response(),
+    }
 }
 
 async fn list_shares_handler(State(s): State<ApiState>) -> impl IntoResponse {
@@ -1141,7 +1200,7 @@ async fn list_share_folders_handler(
 }
 
 async fn app_info_handler(State(s): State<ApiState>, Path(name): Path<String>) -> Response {
-    match s.registry.app_info(&name) {
+    match s.registry.available_app_info(&name) {
         Some(i) => Json(i).into_response(),
         None => (
             StatusCode::NOT_FOUND,

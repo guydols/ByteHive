@@ -1299,6 +1299,341 @@ async fn apps_lifecycle_proxy_injection_share_and_panic_routes() {
 // ───────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
+async fn onboarding_get_legacy_heuristic_and_explicit_marker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config_path = tmp.path().join("config.toml");
+    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), "", |_| {});
+    let (cookie, _, _) = login(&router, "admin", "adminpass123").await;
+
+    let get_completed = |router: Router, cookie: String| async move {
+        let resp = send(
+            &router,
+            with_cookie(request(Method::GET, "/api/core/onboarding"), &cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        response_json(resp).await
+    };
+
+    // Missing config file -> false.
+    let body = get_completed(router.clone(), cookie.clone()).await;
+    assert_eq!(body, json!({"completed": false}));
+
+    // Empty config file -> false.
+    std::fs::write(&config_path, "").unwrap();
+    let body = get_completed(router.clone(), cookie.clone()).await;
+    assert_eq!(body, json!({"completed": false}));
+
+    // Framework section only (no [apps]) -> false.
+    std::fs::write(
+        &config_path,
+        "# comment\n[framework]\nhttp_addr = \"127.0.0.1:9000\"\n",
+    )
+    .unwrap();
+    let body = get_completed(router.clone(), cookie.clone()).await;
+    assert_eq!(body, json!({"completed": false}));
+
+    // Legacy install with a non-empty [apps] table -> true.
+    std::fs::write(&config_path, "[apps.notes]\nfolder = \"docs\"\n").unwrap();
+    let body = get_completed(router.clone(), cookie.clone()).await;
+    assert_eq!(body, json!({"completed": true}));
+
+    // Explicit onboarding.completed marker wins (false overrides heuristic).
+    std::fs::write(
+        &config_path,
+        "[apps.notes]\nfolder = \"docs\"\n\n[onboarding]\ncompleted = false\n",
+    )
+    .unwrap();
+    let body = get_completed(router.clone(), cookie.clone()).await;
+    assert_eq!(body, json!({"completed": false}));
+
+    // Unparseable config -> false (no error).
+    std::fs::write(&config_path, "[framework\nnot valid").unwrap();
+    let body = get_completed(router, cookie).await;
+    assert_eq!(body, json!({"completed": false}));
+}
+
+#[tokio::test]
+async fn onboarding_complete_preserves_config_and_requires_admin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config_path = tmp.path().join("config.toml");
+    let initial = "# top-level comment\n[framework]\n# framework comment\nhttp_addr = \"127.0.0.1:9000\"\n\n# users comment\n[[users]]\nusername = \"admin\"\npassword_hash = \"hash\"\n\n# apps comment\n[apps.notes]\nfolder = \"docs\"\n\n# trailing comment\n";
+    std::fs::write(&config_path, initial).unwrap();
+
+    let users = users_with_roles();
+    let (router, _state, _bus, _shares) = router_with(&tmp, users, "", |_| {});
+    let (bob_cookie, _, _) = login(&router, "bob", "bobpass123").await;
+    let (admin_cookie, _, _) = login(&router, "admin", "adminpass123").await;
+
+    // Unauthenticated and non-admin requests are rejected by admin middleware.
+    for (cookie, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(bob_cookie.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        for (method, path) in [
+            (Method::GET, "/api/core/onboarding"),
+            (Method::POST, "/api/core/onboarding/complete"),
+        ] {
+            let mut req = request(method.clone(), path);
+            if let Some(c) = cookie {
+                req = with_cookie(req, c);
+            }
+            let resp = send(&router, req).await;
+            assert_eq!(resp.status(), expected, "{path}");
+            assert!(response_json(resp).await["error"].is_string());
+        }
+    }
+
+    // Legacy heuristic sees the configured [apps.notes] table as complete.
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/onboarding"), &admin_cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(response_json(resp).await, json!({"completed": true}));
+
+    // POST complete writes the marker and returns ok JSON.
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::POST, "/api/core/onboarding/complete"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(resp).await,
+        json!({"ok": true, "completed": true})
+    );
+
+    let raw = std::fs::read_to_string(&config_path).unwrap();
+    for needle in [
+        "# top-level comment",
+        "# framework comment",
+        "http_addr = \"127.0.0.1:9000\"",
+        "# users comment",
+        "[[users]]",
+        "username = \"admin\"",
+        "# apps comment",
+        "[apps.notes]",
+        "folder = \"docs\"",
+        "# trailing comment",
+        "[onboarding]",
+        "completed = true",
+    ] {
+        assert!(raw.contains(needle), "missing {needle:?} in:\n{raw}");
+    }
+    let parsed: toml::Value = toml::from_str(&raw).expect("valid TOML");
+    assert_eq!(parsed["onboarding"]["completed"].as_bool(), Some(true));
+
+    // Subsequent GET reports completion from the persisted marker.
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/onboarding"), &admin_cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(response_json(resp).await, json!({"completed": true}));
+}
+
+#[tokio::test]
+async fn catalog_app_http_routes_available_config_start_failure_retry() {
+    use crate::AppFactory;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = EchoApp::new("catalogmock", "/api/catalogmock", "/apps/catalogmock");
+    let factory_mock = mock.clone();
+    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), "", |reg| {
+        let factory: AppFactory = Arc::new(move |_fw: &FrameworkConfig| -> Arc<dyn App> {
+            let app: Arc<dyn App> = factory_mock.clone();
+            app
+        });
+        reg.define_app(factory);
+    });
+    let (cookie, _, _) = login(&router, "admin", "adminpass123").await;
+
+    // Available endpoints include the unconfigured catalog app; slot-only
+    // endpoints stay empty.
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/apps"), &cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    let apps = body["apps"].as_array().unwrap();
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0]["name"], "catalogmock");
+    assert_eq!(apps[0]["status"], "not_configured");
+    assert_eq!(apps[0]["status_detail"], "Not configured");
+
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/status"), &cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body["apps"][0]["status"], "not_configured");
+
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/apps/catalogmock"), &cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let info = response_json(resp).await;
+    assert_eq!(info["status"], "not_configured");
+    assert_eq!(info["config_json"], json!({}));
+
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/auth/me/apps"), &cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(response_json(resp).await["apps"], json!([]));
+
+    // Start before any config section fails clearly and leaves no slot.
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::POST, "/api/core/apps/catalogmock/start"),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let err = response_json(resp).await["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("not configured"), "{err}");
+    assert!(err.contains("apps.catalogmock"), "{err}");
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/apps/catalogmock"), &cookie),
+    )
+    .await;
+    assert_eq!(response_json(resp).await["status"], "not_configured");
+
+    // Config PUT persists for the catalog app and info reflects stopped.
+    let resp = send(
+        &router,
+        with_cookie(
+            json_request(
+                Method::PUT,
+                "/api/core/apps/catalogmock/config",
+                json!({"toml": "theme = \"dark\""}),
+            ),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(response_json(resp).await["ok"], true);
+    assert!(std::fs::read_to_string(tmp.path().join("config.toml"))
+        .unwrap()
+        .contains("[apps.catalogmock]"));
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/apps/catalogmock"), &cookie),
+    )
+    .await;
+    let info = response_json(resp).await;
+    assert_eq!(info["status"], "stopped");
+    assert_eq!(info["status_detail"], "Not started");
+    assert_eq!(info["config_json"]["theme"], "dark");
+
+    // Failed start is retained as failed with detail; retry succeeds.
+    mock.fail_start.store(true, Ordering::SeqCst);
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::POST, "/api/core/apps/catalogmock/start"),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(response_json(resp).await["error"]
+        .as_str()
+        .unwrap()
+        .contains("intentional start failure"));
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/apps/catalogmock"), &cookie),
+    )
+    .await;
+    let info = response_json(resp).await;
+    assert_eq!(info["status"], "failed");
+    assert!(info["status_detail"]
+        .as_str()
+        .unwrap()
+        .contains("intentional start failure"));
+
+    mock.fail_start.store(false, Ordering::SeqCst);
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::POST, "/api/core/apps/catalogmock/start"),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/apps/catalogmock"), &cookie),
+    )
+    .await;
+    assert_eq!(response_json(resp).await["status"], "running");
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/auth/me/apps"), &cookie),
+    )
+    .await;
+    let apps = response_json(resp).await;
+    assert_eq!(apps["apps"][0]["name"], "catalogmock");
+    assert_eq!(apps["apps"][0]["status"], "running");
+
+    // Stop and restart work through the HTTP lifecycle routes.
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::POST, "/api/core/apps/catalogmock/stop"),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/apps/catalogmock"), &cookie),
+    )
+    .await;
+    assert_eq!(response_json(resp).await["status"], "stopped");
+
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::POST, "/api/core/apps/catalogmock/restart"),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/apps/catalogmock"), &cookie),
+    )
+    .await;
+    assert_eq!(response_json(resp).await["status"], "running");
+}
+
+#[tokio::test]
 async fn static_files_icons_not_found_and_method_validation() {
     let tmp = tempfile::tempdir().unwrap();
     let web_root = tmp.path().join("web");

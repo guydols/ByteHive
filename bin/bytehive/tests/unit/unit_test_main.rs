@@ -190,7 +190,15 @@ fn register_notes_logs_failure_for_invalid_folder() {
     let cfg = Arc::new(cfg);
     let registry = test_registry(&cfg, cfg_path);
     register_notes(&registry, &cfg);
-    assert!(registry.app_info("notes").is_none());
+    let info = registry.app_info("notes").expect("failed app retained");
+    assert_eq!(info.status, bytehive_core::AppStatus::Failed);
+    assert!(
+        info.status_detail
+            .as_deref()
+            .map(|d| !d.is_empty())
+            .unwrap_or(false),
+        "failed registration should keep a detail message"
+    );
     registry.stop_all();
 }
 
@@ -203,7 +211,15 @@ fn register_filesync_logs_failure_for_invalid_config() {
     let cfg = Arc::new(cfg);
     let registry = test_registry(&cfg, cfg_path);
     register_filesync(&registry, &cfg);
-    assert!(registry.app_info("filesync").is_none());
+    let info = registry.app_info("filesync").expect("failed app retained");
+    assert_eq!(info.status, bytehive_core::AppStatus::Failed);
+    assert!(
+        info.status_detail
+            .as_deref()
+            .map(|d| !d.is_empty())
+            .unwrap_or(false),
+        "failed registration should keep a detail message"
+    );
     registry.stop_all();
 }
 
@@ -238,7 +254,63 @@ fn register_filebrowser_logs_failure_for_unusable_root() {
     let cfg = Arc::new(cfg);
     let registry = test_registry(&cfg, cfg_path);
     register_filebrowser(&registry, &cfg);
-    assert!(registry.app_info("filebrowser").is_none());
+    let info = registry
+        .app_info("filebrowser")
+        .expect("failed app retained");
+    assert_eq!(info.status, bytehive_core::AppStatus::Failed);
+    assert!(
+        info.status_detail
+            .as_deref()
+            .map(|d| !d.is_empty())
+            .unwrap_or(false),
+        "failed registration should keep a detail message"
+    );
     registry.stop_all();
     drop(d);
+}
+
+#[test]
+fn builtin_catalog_lists_unconfigured_apps_without_registering() {
+    let (_d, cfg_path) = tmp_file("config.toml", None);
+    let cfg = Arc::new(FrameworkConfig::default());
+    let registry = test_registry(&cfg, cfg_path);
+    define_builtin_apps(&registry);
+
+    // Missing/empty config: catalog is populated but nothing is registered
+    // or started.
+    assert!(registry.all_app_infos().is_empty());
+    for name in ["filesync", "filebrowser", "notes"] {
+        assert!(
+            registry.app_info(name).is_none(),
+            "{name} must not be registered without config"
+        );
+    }
+
+    let infos = registry.available_app_infos();
+    let names: Vec<&str> = infos.iter().map(|i| i.name).collect();
+    assert_eq!(names, ["filesync", "filebrowser", "notes"]);
+    for info in &infos {
+        assert_eq!(info.status, bytehive_core::AppStatus::NotConfigured);
+        assert_eq!(
+            serde_json::to_value(&info.status).unwrap(),
+            serde_json::json!("not_configured"),
+            "catalog status should serialize as not_configured"
+        );
+    }
+    assert_eq!(
+        registry
+            .available_app_info("notes")
+            .expect("catalog info")
+            .status,
+        bytehive_core::AppStatus::NotConfigured
+    );
+    assert!(registry.available_app_info("ghost").is_none());
+
+    // Existing startup registration gating is unchanged: missing sections
+    // still skip registration/startup.
+    register_filesync(&registry, &cfg);
+    register_filebrowser(&registry, &cfg);
+    register_notes(&registry, &cfg);
+    assert!(registry.all_app_infos().is_empty());
+    registry.stop_all();
 }
