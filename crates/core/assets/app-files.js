@@ -1,4 +1,4 @@
-/* ByteHive Quiet Ledger — Files module (production File Browser integration) */
+/* ByteHive — Files module (production File Browser integration) */
 (function () {
   'use strict';
 

@@ -8,7 +8,7 @@
 <title>ByteHive</title>
 <style>
 /* ==========================================================================
-   Concept 04 — Quiet Ledger (Round 3 · winning design)
+   Concept 04 (Round 3 · winning design)
    Graphite base + ByteHive amber. Restrained, typographic, calm.
    Web-apps-only Home, admin-only Ops with Settings, bottom console.
    ========================================================================== */
@@ -179,7 +179,6 @@ kbd{
 }
 .sb-btn:hover{background:var(--panel-3);color:var(--t1)}
 .sb-btn .dot{width:5px;height:5px}
-.sb-concept{color:var(--t3);padding-left:9px;margin-left:6px;border-left:1px solid var(--line)}
 
 /* ---------- View + shared blocks ---------- */
 .view{flex:1;min-height:0;overflow:auto;position:relative;scroll-behavior:smooth}
@@ -830,7 +829,7 @@ pre.preview-pre{margin:0;padding:12px 16px 16px;overflow:auto;font:400 12px/1.65
   .note-pane{overflow:visible;min-height:420px}
 }
 /* ==========================================================================
-   Round 2 · Quiet Ledger additions
+   Round 2 additions
    ========================================================================== */
 .rail-bottom{
   display:flex;flex-direction:column;align-items:center;gap:4px;width:100%;
@@ -1089,7 +1088,7 @@ body.settings-open:not(.console-open) .toasts{bottom:calc(var(--sb-h) + 72px)}
 .set-head .pill.hold{height:19px}
 .statusbar .sb-r{margin-left:auto}
 
-/* ---------- Quiet Ledger responsive ---------- */
+/* ---------- responsive ---------- */
 @media (max-width:1180px){
   .ov-grid.ops-split{grid-template-columns:minmax(0,1fr);gap:26px}
 }
@@ -1192,9 +1191,8 @@ body.settings-open:not(.console-open) .toasts{bottom:calc(var(--sb-h) + 72px)}
       <svg class="login-logo" viewBox="0 0 41.62 46.28" aria-hidden="true" focusable="false"><use href="#bhLogoMark"/></svg>
       <span>ByteHive</span>
     </div>
-    <div class="kicker"><span class="folio">BH</span><span class="k-strong">Sign in</span><span class="k-sep">/</span><span>Quiet Ledger</span></div>
+    <div class="kicker"><span class="folio">BH</span><span class="k-strong">Sign in</span></div>
     <h1 class="login-title">Sign in</h1>
-    <p class="login-sub">Use your ByteHive account to continue.</p>
     <form id="loginForm" novalidate autocomplete="on">
       <div class="field">
         <label class="set-key mono" for="loginUser">username</label>
@@ -1207,8 +1205,7 @@ body.settings-open:not(.console-open) .toasts{bottom:calc(var(--sb-h) + 72px)}
       <p class="set-err login-err" id="loginErr" role="alert" hidden></p>
       <button class="btn btn-primary login-btn" id="loginSubmit" type="submit">Sign in</button>
     </form>
-    <p class="login-foot">Sessions use an <span class="mono">HttpOnly</span> cookie. Ask an administrator if you need access.</p>
-  </main>
+</main>
 </div>
 
 <div class="app" id="appShell" hidden>
@@ -1247,7 +1244,6 @@ body.settings-open:not(.console-open) .toasts{bottom:calc(var(--sb-h) + 72px)}
       <div class="sb-r">
         <button class="sb-btn" type="button" id="sbLive" data-action="toggle-live" title="Pause or resume the event stream (P)"></button>
         <button class="sb-btn" type="button" id="sbDensity" data-action="toggle-density" title="Toggle row density (D)"></button>
-        <span class="sb-concept">Quiet Ledger</span>
       </div>
     </footer>
   </div>

@@ -1,4 +1,4 @@
-/* ByteHive Quiet Ledger — Ops module (Overview, Events, Security, Settings) */
+/* ByteHive — Ops module (Overview, Events, Security, Settings) */
 (function () {
   'use strict';
 

@@ -1,4 +1,4 @@
-/* ByteHive Quiet Ledger production module — Notes
+/* ByteHive production module — Notes
  * Registers BH.views.notes against the real /api/notes/* endpoints.
  * No demo data, no external requests.
  */

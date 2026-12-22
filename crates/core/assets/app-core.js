@@ -1,4 +1,4 @@
-/* ByteHive Quiet Ledger — production core module.
+/* ByteHive — production core module.
  * Owns helpers, API client, auth/login, shell chrome, hash router, Home,
  * shared SSE event store + Console, command palette, menus, modals, toasts,
  * help and global keyboard shortcuts. Real APIs only, no sample data or synthetic events.
@@ -107,7 +107,7 @@
   }
 
   /* ==========================================================================
-     Icons (inline stroke, same set as Quiet Ledger R3 + aliases)
+     Icons (inline stroke, same set as R3 + aliases)
      ========================================================================== */
   const IC = {
     home: '<path d="M4 11.2 12 4.5l8 6.7v8.3h-5.5v-5.5h-5v5.5H4z"/>',
@@ -189,14 +189,11 @@
     '.kicker{display:flex;align-items:center;gap:7px;font:500 9.5px/1 var(--mono);letter-spacing:.13em;text-transform:uppercase;color:var(--t3)}' +
     '.kicker .k-strong{color:var(--t2)}.kicker .k-sep{color:#57636e}' +
     '.login-title{font:500 25px/1.12 var(--sans);letter-spacing:-.028em;color:var(--t1);margin:2px 0 -6px}' +
-    '.login-sub{font-size:12px;line-height:1.5;color:var(--t2)}' +
     '#loginForm{display:flex;flex-direction:column;gap:12px}' +
     '.field{display:flex;flex-direction:column;gap:6px}' +
     '.login-inp{height:34px;padding:0 10px;font-size:13px}' +
     '.login-btn{height:34px;margin-top:2px;font-size:12.5px}' +
     '.login-err{margin:0}' +
-    '.login-foot{font-size:11px;line-height:1.55;color:var(--t3);text-align:center;margin-top:2px}' +
-    '.login-foot .mono{color:var(--t2);font-size:10.5px}' +
     '.toast.err{border-left-color:var(--red)}.toast.err .ic{color:var(--red)}' +
     '.menu-item:disabled{opacity:.45;cursor:not-allowed}.menu-item:disabled:hover{background:none}' +
     '.menu-item:disabled:hover .ic{color:var(--t3)}' +
