@@ -1,0 +1,4062 @@
+/* ByteHive Quiet Ledger — Ops module (Overview, Events, Security, Settings) */
+(function () {
+  'use strict';
+
+  var BH = window.BH;
+  if (!BH) return;
+
+  /* ==========================================================================
+     Constants and module state
+     ========================================================================== */
+  var TAB_DEFS = [
+    { id: 'overview', label: 'Overview' },
+    { id: 'events', label: 'Events' },
+    { id: 'security', label: 'Security' },
+    { id: 'settings', label: 'Settings' }
+  ];
+  var TAB_IDS = TAB_DEFS.map(function (t) { return t.id; });
+
+  var SEC_TAB_DEFS = [
+    { id: 'clients', label: 'Known Clients' },
+    { id: 'users', label: 'Users' },
+    { id: 'groups', label: 'Groups' },
+    { id: 'keys', label: 'API Keys' },
+    { id: 'holds', label: 'Delete Holds' }
+  ];
+  var SEC_TAB_IDS = SEC_TAB_DEFS.map(function (t) { return t.id; });
+
+  var SCOPE_DEFS = [
+    { id: 'framework', label: 'Framework', tag: '[framework]', icon: 'ops', web: false, desc: 'Core HTTP server, portal, and runtime configuration.' },
+    { id: 'filesync', label: 'FileSync', tag: '[apps.filesync]', icon: 'refresh', web: false, desc: 'Bidirectional filesystem sync over TLS 1.3.' },
+    { id: 'filebrowser', label: 'File Browser', tag: '[apps.filebrowser]', icon: 'files', web: true, desc: 'Web file manager — browse, upload, download, share.' },
+    { id: 'notes', label: 'Notes', tag: '[apps.notes]', icon: 'notes', web: true, desc: 'Markdown notes stored on the server.' }
+  ];
+  var SCOPE_IDS = SCOPE_DEFS.map(function (s) { return s.id; });
+
+  var RESTART_LABEL = {
+    framework: 'the server',
+    filesync: 'FileSync',
+    filebrowser: 'File Browser',
+    notes: 'Notes'
+  };
+
+  var SETTINGS_HELP = {
+    'framework.http_addr': 'HTTP listen address for the core server. Restart required.',
+    'framework.web_root': 'Optional custom static root for <code>/web/*</code>.',
+    'framework.log_level': 'Minimum log level written by the framework.',
+    'framework.http_token': 'Static admin bearer token. Prefer named API keys in Security.',
+    'filesync.mode': 'Server listens for TLS clients; client syncs shares to a remote server.',
+    'filesync.bind_addr': 'Address the sync server listens on. Restart required.',
+    'filesync.exclude_patterns': 'Glob excludes, one entry per line. Blank lines are ignored.',
+    'filesync.exclude_regex': 'Regex excludes, one entry per line. Blank lines are ignored.',
+    'filesync.trash_expiry_days': 'Auto-purge trash older than N days. 0 keeps trash forever.',
+    'filesync.full_scan_interval_secs': 'Interval between periodic full rescans, in seconds.',
+    'filebrowser.root': 'Served directory. Must be absolute; symlinks are rejected.',
+    'filebrowser.max_upload_mb': 'Maximum size of a single upload, in MiB.',
+    'filebrowser.allow_delete': 'Allow delete in the Files UI. Off rejects delete requests.',
+    'notes.storage_mode': 'Notes are kept in <code>notes.json</code> next to <code>config.toml</code>.',
+    'notes.share_id': 'Share that holds the notes folder.',
+    'notes.folder': 'Folder relative to the share root. Leave empty for the share root.',
+    'notes.max_note_bytes': 'Maximum size per note write, in bytes (1,000,000 ≈ 0.95 MiB).'
+  };
+
+  var HOSTPORT_RE = /^(?:\[[0-9a-fA-F:]+\]|[^\s:\/]+):(\d{1,5})$/;
+  var CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
+  function makeScopeState() {
+    return {
+      loaded: false,
+      loading: false,
+      error: '',
+      draft: null,
+      saved: null,
+      raw: null,
+      notice: false,
+      saveError: ''
+    };
+  }
+
+  var st = {
+    active: false,
+    host: null,
+    seq: 0,
+    docAttached: false,
+    tab: 'overview',
+    secTab: 'clients',
+    pending: new Set(),
+    overview: {
+      loaded: false,
+      loading: false,
+      req: 0,
+      statusLoaded: false,
+      framework: '',
+      apps: [],
+      statusErr: '',
+      clients: [],
+      clientsMode: '',
+      clientsNote: '',
+      clientsErr: '',
+      shares: [],
+      sharesErr: '',
+      spaces: [],
+      spacesErr: '',
+      holds: [],
+      holdErr: '',
+      expanded: new Set()
+    },
+    events: {
+      topic: 'all',
+      search: '',
+      open: new Set(),
+      unsub: null
+    },
+    security: {
+      loaded: false,
+      loading: false,
+      req: 0,
+      errors: { clients: '', users: '', groups: '', keys: '', holds: '' },
+      clients: [],
+      clientsMode: '',
+      clientsNote: '',
+      users: [],
+      groups: [],
+      keys: [],
+      spaces: [],
+      holds: [],
+      holdsNote: ''
+    },
+    settings: {
+      scope: 'framework',
+      status: null,
+      metaLoaded: false,
+      metaLoading: false,
+      metaError: '',
+      shares: [],
+      sharesError: '',
+      saving: false,
+      scopes: {
+        framework: makeScopeState(),
+        filesync: makeScopeState(),
+        filebrowser: makeScopeState(),
+        notes: makeScopeState()
+      }
+    }
+  };
+
+  function blankScopeState() {
+    return makeScopeState();
+  }
+
+  /* ==========================================================================
+     Small shared helpers
+     ========================================================================== */
+  function esc(v) {
+    if (typeof BH.esc === 'function') return BH.esc(v == null ? '' : String(v));
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function ic(name, cls) {
+    if (typeof BH.icon !== 'function') return '';
+    try {
+      return cls ? BH.icon(name, cls) : BH.icon(name);
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function toast(msg, kind) {
+    if (typeof BH.toast !== 'function') return;
+    try { BH.toast(String(msg == null ? '' : msg), kind); } catch (e) { /* ignore */ }
+  }
+
+  function errorText(res) {
+    if (!res) return 'Request failed.';
+    var e = res.error;
+    if ((e == null || e === '') && res.data && typeof res.data === 'object') {
+      e = res.data.error || res.data.message;
+    } else if ((e == null || e === '') && typeof res.data === 'string' && res.data.trim()) {
+      e = res.data.trim().slice(0, 300);
+    }
+    if (e && typeof e === 'object') {
+      try { e = e.message || JSON.stringify(e); } catch (err) { e = String(e); }
+    }
+    if (e != null && String(e).trim() !== '') return String(e);
+    return 'Request failed' + (res.status ? ' (' + res.status + ')' : '') + '.';
+  }
+
+  async function apiCall(method, path, body) {
+    try {
+      var opts = {};
+      if (body !== undefined) opts.body = body;
+      var res = await BH.api(method, path, opts);
+      if (!res) return { ok: false, status: 0, error: 'No response from server.' };
+      if (!res.ok) {
+        return { ok: false, status: res.status || 0, data: res.data, error: errorText(res) };
+      }
+      return res;
+    } catch (e) {
+      return { ok: false, status: 0, error: (e && e.message) ? e.message : String(e) };
+    }
+  }
+
+  function isPlainObject(v) {
+    return !!v && typeof v === 'object' && !Array.isArray(v);
+  }
+
+  function cloneJson(v) {
+    if (v === undefined) return undefined;
+    try { return JSON.parse(JSON.stringify(v)); } catch (e) { return null; }
+  }
+
+  function str(v) {
+    return v == null ? '' : String(v);
+  }
+
+  function trim(v) {
+    return str(v).trim();
+  }
+
+  function pad2(n) {
+    return (n < 10 ? '0' : '') + n;
+  }
+
+  function toMs(v) {
+    if (typeof v === 'number' && isFinite(v)) return v;
+    if (typeof v === 'string' && /^\d+$/.test(v)) return Number(v);
+    return NaN;
+  }
+
+  var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  function fmtAbs(ms) {
+    ms = toMs(ms);
+    if (!isFinite(ms) || ms <= 0) return '—';
+    var d = new Date(ms);
+    if (isNaN(d.getTime())) return '—';
+    var now = new Date();
+    var date = MONTHS[d.getMonth()] + ' ' + d.getDate() + (d.getFullYear() !== now.getFullYear() ? ', ' + d.getFullYear() : '');
+    return date + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+
+  function fmtSpan(ms) {
+    var s = Math.max(1, Math.round(ms / 1000));
+    if (s < 60) return s + 's';
+    var m = Math.round(s / 60);
+    if (m < 60) return m + 'm';
+    var h = Math.round(m / 60);
+    if (h < 48) return h + 'h';
+    return Math.round(h / 24) + 'd';
+  }
+
+  function fmtAgo(ms) {
+    ms = toMs(ms);
+    if (!isFinite(ms) || ms <= 0) return '—';
+    var diff = Date.now() - ms;
+    if (diff < 0) return 'in ' + fmtSpan(-diff);
+    if (diff < 45000) return 'just now';
+    if (diff < 3600000) return Math.round(diff / 60000) + 'm ago';
+    if (diff < 86400000) return Math.round(diff / 3600000) + 'h ago';
+    if (diff < 14 * 86400000) return Math.round(diff / 86400000) + 'd ago';
+    return fmtAbs(ms);
+  }
+
+  function fmtExpiry(ms) {
+    if (ms == null) return 'never';
+    ms = toMs(ms);
+    if (!isFinite(ms)) return 'never';
+    var diff = ms - Date.now();
+    if (diff <= 0) return 'expired';
+    return 'in ' + fmtSpan(diff);
+  }
+
+  function fmtUptime(secs) {
+    if (secs == null || secs === '') return '—';
+    if (typeof BH.fmtUptime === 'function') {
+      try {
+        var out = BH.fmtUptime(Number(secs));
+        if (out) return out;
+      } catch (e) { /* fall through */ }
+    }
+    var n = Number(secs);
+    if (!isFinite(n) || n < 0) return '—';
+    var d = Math.floor(n / 86400);
+    var h = Math.floor((n % 86400) / 3600);
+    var m = Math.floor((n % 3600) / 60);
+    if (d) return d + 'd ' + pad2(h) + 'h ' + pad2(m) + 'm';
+    return pad2(h) + 'h ' + pad2(m) + 'm';
+  }
+
+  function fmtClock(ms) {
+    ms = toMs(ms);
+    if (!isFinite(ms)) return '—';
+    if (typeof BH.fmtTime === 'function') {
+      try {
+        var t = BH.fmtTime(ms);
+        if (t) return t;
+      } catch (e) { /* fall through */ }
+    }
+    var d = new Date(ms);
+    if (isNaN(d.getTime())) return '—';
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+
+  function cleanLines(v) {
+    return str(v).split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean).join('\n');
+  }
+
+  function linesToArray(v) {
+    var c = cleanLines(v);
+    return c ? c.split('\n') : [];
+  }
+
+  function arrToLines(v) {
+    if (!Array.isArray(v)) return '';
+    return v.filter(function (x) { return typeof x === 'string' || typeof x === 'number'; }).map(String).join('\n');
+  }
+
+  function isValidHostPort(v) {
+    var s = trim(v);
+    if (!s || CONTROL_RE.test(s)) return false;
+    var m = HOSTPORT_RE.exec(s);
+    if (!m) return false;
+    var p = Number(m[1]);
+    return p >= 1 && p <= 65535;
+  }
+
+  function isWholeNumber(v) {
+    var s = trim(v);
+    if (!/^\d+$/.test(s)) return false;
+    return Number.isSafeInteger(Number(s));
+  }
+
+  function isPositiveWhole(v) {
+    return isWholeNumber(v) && Number(trim(v)) > 0;
+  }
+
+  function emptyHtml(iconName, title, desc, extraHtml) {
+    return '<div class="empty">' + ic(iconName) + '<b>' + esc(title) + '</b>' +
+      (desc ? '<span>' + esc(desc) + '</span>' : '') +
+      (extraHtml ? '<div class="row">' + extraHtml + '</div>' : '') +
+      '</div>';
+  }
+
+  function errNoteHtml(text, retryLabel, retryAction) {
+    return '<div class="bh-ops-errnote" role="alert">' + ic('alert') + '<span>' + esc(text) +
+      (retryLabel ? ' <button class="link" type="button" data-ops-action="' + esc(retryAction || '') + '">' + esc(retryLabel) + '</button>' : '') +
+      '</span></div>';
+  }
+
+  function pendingCall(key, btn, fn) {
+    if (st.pending.has(key)) return Promise.resolve({ ok: false, skipped: true });
+    st.pending.add(key);
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+    }
+    return Promise.resolve()
+      .then(fn)
+      .then(function (res) {
+        st.pending.delete(key);
+        if (btn && btn.isConnected) {
+          btn.disabled = false;
+          btn.removeAttribute('aria-busy');
+        }
+        return res;
+      }, function (err) {
+        st.pending.delete(key);
+        if (btn && btn.isConnected) {
+          btn.disabled = false;
+          btn.removeAttribute('aria-busy');
+        }
+        return { ok: false, status: 0, error: (err && err.message) ? err.message : String(err) };
+      });
+  }
+
+  function isBusy(key) {
+    return st.pending.has(key);
+  }
+
+  function busyAttr(key) {
+    return isBusy(key) ? ' disabled' : '';
+  }
+
+  function notifyAttentionChanged() {
+    try {
+      if (typeof BH.refreshAttentionBadge === 'function') {
+        var r = BH.refreshAttentionBadge();
+        if (r && typeof r.catch === 'function') r.catch(function () {});
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  async function askConfirm(opts) {
+    if (typeof BH.confirm !== 'function') return false;
+    try { return await BH.confirm(opts); } catch (e) { return false; }
+  }
+
+  async function askPrompt(opts) {
+    if (typeof BH.prompt !== 'function') return null;
+    try {
+      var v = await BH.prompt(opts);
+      return v == null ? null : String(v);
+    } catch (e) { return null; }
+  }
+
+  async function copyText(text) {
+    if (typeof BH.copyText === 'function') {
+      try {
+        var ok = await BH.copyText(String(text == null ? '' : text));
+        return ok !== false;
+      } catch (e) { return false; }
+    }
+    try {
+      await navigator.clipboard.writeText(String(text == null ? '' : text));
+      return true;
+    } catch (e) { return false; }
+  }
+
+  async function copyShareLink(token) {
+    if (!token) return;
+    try {
+      var out;
+      if (typeof BH.copyShareUrl === 'function') out = await BH.copyShareUrl(token);
+      else out = await copyText(window.location.origin + '/s/' + encodeURIComponent(token));
+      if (out === false) toast('Could not copy share link', 'err');
+    } catch (e) {
+      toast('Could not copy share link', 'err');
+    }
+  }
+
+  function openOpsModal(html, opts) {
+    if (typeof BH.openModal !== 'function') return;
+    opts = opts || {};
+    var marker = '<span data-ops-modal hidden></span>';
+    var o = {};
+    if (opts.className) o.className = opts.className;
+    if (typeof opts.onOpen === 'function') o.onOpen = opts.onOpen;
+    try { BH.openModal(marker + html, o); } catch (e) { /* ignore */ }
+  }
+
+  function closeOpsModal() {
+    if (typeof BH.closeModal === 'function') {
+      try { BH.closeModal(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function focusEl(id) {
+    var el = document.getElementById(id);
+    if (el && typeof el.focus === 'function') {
+      try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); }
+    }
+  }
+
+  /* ==========================================================================
+     Style injection + palette registration
+     ========================================================================== */
+  var OPS_CSS =
+    '.bh-ops-errnote{display:flex;align-items:flex-start;gap:7px;margin:9px 0;font-size:11.5px;line-height:1.5;color:var(--red)}' +
+    '.bh-ops-errnote .ic{width:13px;height:13px;margin-top:2px;flex:none}' +
+    '.bh-ops-errnote .link{color:var(--accent)}' +
+    '.bh-ops-check{display:flex;align-items:center;gap:7px;margin-top:8px;font:500 11.5px/1.4 var(--sans);color:var(--t2);cursor:pointer}' +
+    '.bh-ops-check input{margin:0}' +
+    '.bh-ops-checks{display:flex;flex-direction:column;gap:7px;max-height:170px;overflow:auto;padding:8px 9px;border:1px solid var(--line);border-radius:var(--r);background:var(--inset)}' +
+    '.bh-ops-check-row{display:flex;align-items:center;gap:8px;font:400 12px/1.4 var(--sans);color:var(--t2);cursor:pointer}' +
+    '.bh-ops-gpill-x{padding:0;margin:0 0 0 4px;border:0;background:none;color:var(--t3);font:500 11px/1 var(--mono);cursor:pointer}' +
+    '.bh-ops-gpill-x:hover{color:var(--red)}' +
+    '.bh-ops-stack{display:flex;flex-direction:column;gap:12px}' +
+    '.bh-ops-inline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}';
+
+  function injectStyle() {
+    try {
+      if (typeof BH.addStyle === 'function') BH.addStyle(OPS_CSS, 'bh-ops-css');
+    } catch (e) { /* ignore */ }
+  }
+
+  function registerPalette() {
+    if (typeof BH.registerPalette !== 'function') return;
+    try {
+      BH.registerPalette(function () {
+        if (typeof BH.isAdmin !== 'function' || !BH.isAdmin()) return [];
+        return SCOPE_DEFS.map(function (def) {
+          return {
+            group: 'Settings',
+            label: 'Settings › ' + def.label,
+            icon: def.icon,
+            hint: def.tag,
+            run: function () {
+              if (typeof BH.go === 'function') BH.go('ops', { tab: 'settings', scope: def.id });
+            }
+          };
+        });
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ==========================================================================
+     Shell, chrome, lifecycle
+     ========================================================================== */
+  function isTabAlive(tab) {
+    return !!(st.active && st.tab === tab && st.host && st.host.isConnected);
+  }
+
+  function syncShellClasses() {
+    var main = document.getElementById('main');
+    if (main) main.classList.toggle('ops-mode', !!st.active);
+    if (document.body) document.body.classList.toggle('settings-open', !!(st.active && st.tab === 'settings'));
+  }
+
+  function opsShellHtml() {
+    return '<div class="ops-wrap">' + opsBarHtml() + '<div class="ops-content" id="opsContent"></div></div>';
+  }
+
+  function tabMarkHtml(id) {
+    if (id === 'events') {
+      return eventsLive() ? '<i class="tdot t-filesync" aria-hidden="true"></i>' : '';
+    }
+    if (id === 'security') {
+      return attentionCountCached() > 0 ? '<i class="tab-dot" aria-hidden="true"></i><span class="sr">needs attention</span>' : '';
+    }
+    return '';
+  }
+
+  function opsBarHtml() {
+    var tabs = TAB_DEFS.map(function (t) {
+      var on = st.tab === t.id;
+      return '<button class="tab" type="button" role="tab" id="opstab-' + t.id + '" data-ops-action="ops-tab" data-tab="' + t.id + '" aria-selected="' + on + '" aria-controls="opsContent" tabindex="' + (on ? '0' : '-1') + '">' +
+        esc(t.label) + '<span class="ops-tab-mark" id="opsMark-' + t.id + '">' + tabMarkHtml(t.id) + '</span></button>';
+    }).join('');
+    return '<div class="ops-bar" id="opsBar">' +
+      '<div class="ops-bar-l">' +
+        '<div class="ops-title">Operations</div>' +
+        '<div class="tabs ops-tabs" id="opsTabs" role="tablist" aria-label="Operations sections">' + tabs + '</div>' +
+      '</div>' +
+      '<button class="ops-back" type="button" data-ops-action="ops-home" title="Back to Home">' + ic('arrowLeft') + '<span>Back to Home</span></button>' +
+      '</div>';
+  }
+
+  function updateOpsBarMarks() {
+    if (!st.active) return;
+    var em = document.getElementById('opsMark-events');
+    if (em) em.innerHTML = eventsLive() ? '<i class="tdot t-filesync" aria-hidden="true"></i>' : '';
+    var sm = document.getElementById('opsMark-security');
+    if (sm) {
+      var n = attentionCountCached();
+      sm.innerHTML = n > 0 ? '<i class="tab-dot" aria-hidden="true"></i><span class="sr">needs attention</span>' : '';
+    }
+  }
+
+  function attentionCountCached() {
+    var pending = 0;
+    var holds = 0;
+    if (st.security.loaded) {
+      pending = pendingClients(st.security.clients).length;
+      holds = st.security.holds.length;
+    } else if (st.overview.loaded) {
+      pending = pendingClients(st.overview.clients).length;
+      holds = st.overview.holds.length;
+    }
+    return pending + holds;
+  }
+
+  function pendingClients(list) {
+    return (Array.isArray(list) ? list : []).filter(function (c) {
+      return normClientStatus(c.status) === 'pending';
+    });
+  }
+
+  function normClientStatus(s) {
+    var v = String(s == null ? '' : s).toLowerCase();
+    return v === 'pending' || v === 'allowed' || v === 'rejected' ? v : v || 'unknown';
+  }
+
+  function renderOps(host, opts) {
+    opts = opts || {};
+    detachDoc();
+    unsubscribeEvents();
+
+    if (typeof BH.isAdmin !== 'function' || !BH.isAdmin()) {
+      st.active = false;
+      st.tab = 'overview';
+      st.host = host;
+      syncShellClasses();
+      if (host) {
+        host.innerHTML = '<div class="view-inner"><div class="empty">' + ic('shield') +
+          '<b>Administrator access required.</b><span>Operations is available to administrators only.</span></div></div>';
+      }
+      return;
+    }
+
+    st.active = true;
+    st.host = host;
+    st.seq += 1;
+
+    var tab = opts && typeof opts.tab === 'string' && TAB_IDS.indexOf(opts.tab) !== -1 ? opts.tab : 'overview';
+    st.tab = tab;
+
+    if (opts && typeof opts.scope === 'string' && SCOPE_IDS.indexOf(opts.scope) !== -1) {
+      st.settings.scope = opts.scope;
+    }
+    if (opts && typeof opts.secTab === 'string' && SEC_TAB_IDS.indexOf(opts.secTab) !== -1) {
+      st.secTab = opts.secTab;
+    }
+    if (opts && typeof opts.topic === 'string') st.events.topic = opts.topic || 'all';
+    if (opts && typeof opts.search === 'string') st.events.search = opts.search;
+
+    attachDoc();
+    subscribeEvents();
+
+    host.innerHTML = opsShellHtml();
+    if (typeof BH.setChrome === 'function') {
+      try { BH.setChrome({ title: 'Operations', folio: 'OPS' }); } catch (e) { /* ignore */ }
+    }
+    syncShellClasses();
+    updateOpsBarMarks();
+    enterCurrentTab();
+  }
+
+  function enterCurrentTab() {
+    if (!st.active) return;
+    if (st.tab === 'overview') {
+      loadOverview();
+    } else if (st.tab === 'events') {
+      renderEvents();
+    } else if (st.tab === 'security') {
+      renderSecurity();
+      loadSecurity();
+    } else if (st.tab === 'settings') {
+      renderSettings();
+      ensureSettingsMeta();
+      ensureScope(st.settings.scope);
+    }
+  }
+
+  function cleanupOps() {
+    st.active = false;
+    st.seq += 1;
+    unsubscribeEvents();
+    detachDoc();
+    var root = document.getElementById('modalRoot');
+    if (root && root.querySelector('[data-ops-modal]')) closeOpsModal();
+    syncShellClasses();
+    st.host = null;
+  }
+
+  function gotoOpsTab(tab, focus) {
+    if (TAB_IDS.indexOf(tab) === -1) return;
+    if (tab === st.tab) {
+      if (focus) focusActiveOpsTab();
+      return;
+    }
+    var beforeSeq = st.seq;
+    if (typeof BH.go === 'function') {
+      try { BH.go('ops', { tab: tab }); } catch (e) { /* fall through */ }
+    }
+    if (st.seq === beforeSeq && st.active && st.host && st.host.isConnected) {
+      // Core did not re-render (for example while running as an embedded test stub).
+      st.tab = tab;
+      st.host.innerHTML = opsShellHtml();
+      syncShellClasses();
+      updateOpsBarMarks();
+      enterCurrentTab();
+    }
+    if (focus) focusActiveOpsTab();
+  }
+
+  function focusActiveOpsTab() {
+    var tabs = document.querySelectorAll('#opsTabs .tab');
+    for (var i = 0; i < tabs.length; i++) {
+      if (tabs[i].getAttribute('aria-selected') === 'true') {
+        try { tabs[i].focus({ preventScroll: true }); } catch (e) { tabs[i].focus(); }
+        return;
+      }
+    }
+  }
+
+  /* ==========================================================================
+     Overview
+     ========================================================================== */
+  function appStatusInfo(status) {
+    var s = String(status == null ? '' : status).toLowerCase();
+    if (s === 'running') return { key: 'running', label: 'Running', cls: 'ok' };
+    if (s === 'stopped') return { key: 'stopped', label: 'Stopped', cls: 'off' };
+    if (s === 'failed') return { key: 'failed', label: 'Failed', cls: 'err' };
+    return { key: s || 'unknown', label: s ? (s.charAt(0).toUpperCase() + s.slice(1)) : 'Unknown', cls: 'off' };
+  }
+
+  function shortFp(fp) {
+    var s = str(fp);
+    if (!s) return '';
+    return s.length > 18 ? s.slice(0, 20) + '…' : s;
+  }
+
+  function holdSample(h) {
+    if (!h) return '';
+    if (Array.isArray(h.sample)) {
+      for (var i = 0; i < h.sample.length; i++) {
+        if (h.sample[i] != null && String(h.sample[i]) !== '') return String(h.sample[i]);
+      }
+    } else if (typeof h.sample === 'string' && h.sample) {
+      return h.sample;
+    }
+    return '';
+  }
+
+  function holdCount(h) {
+    if (!h) return 0;
+    if (typeof h.paths_count === 'number' && isFinite(h.paths_count)) return h.paths_count;
+    if (typeof h.count === 'number' && isFinite(h.count)) return h.count;
+    if (Array.isArray(h.sample)) return h.sample.length;
+    return 0;
+  }
+
+  function holdLabel(h) {
+    var s = holdSample(h);
+    if (s) return s;
+    if (h && h.hold_id) return 'Hold ' + h.hold_id;
+    return 'Held deletion';
+  }
+
+  function holdSpaceLabel(h) {
+    if (!h) return 'share';
+    return h.spaceName || h.spaceId || h.share_id || 'share';
+  }
+
+  function holdDevice(h) {
+    if (!h) return 'unknown device';
+    return h.device || h.node_id || h.fingerprint || 'unknown device';
+  }
+
+  function appRowHtml(a) {
+    var name = str(a.name);
+    var open = st.overview.expanded.has(name);
+    var info = appStatusInfo(a.status);
+    var statusDetail = trim(a.status_detail);
+    var uptime = info.key === 'running' ? fmtUptime(a.uptime_secs) : '—';
+    var desc = str(a.description);
+    var html = '<tr class="r' + (open ? ' open' : '') + '" tabindex="0" data-ops-action="toggle-app" data-app="' + esc(name) + '" aria-expanded="' + open + '"' + (open ? ' aria-controls="app-d-' + esc(name) + '"' : '') + '>' +
+      '<td class="caret">' + ic('chevR', 'chev') + '</td>' +
+      '<td><span class="cellname"><b class="mono">' + esc(name) + '</b><span class="mono" style="color:var(--t3);font-size:11px">' + esc(str(a.version)) + '</span></span></td>' +
+      '<td class="hide-sm" style="max-width:430px"><span style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(desc) + '">' + esc(desc || '—') + '</span></td>' +
+      '<td><span class="st ' + info.cls + '"><i class="dot ' + info.cls + '"></i>' + esc(info.label) + '</span></td>' +
+      '<td class="num mono">' + esc(uptime) + '</td></tr>';
+
+    if (open) {
+      var kv = [];
+      kv.push(['Status', info.label]);
+      if (statusDetail) kv.push(['Detail', statusDetail]);
+      kv.push(['Version', str(a.version) || '—']);
+      kv.push(['Uptime', uptime]);
+      if (a.http_prefix) kv.push(['HTTP prefix', str(a.http_prefix)]);
+      if (a.ui_prefix) kv.push(['UI prefix', str(a.ui_prefix)]);
+      if (a.nav_label) kv.push(['Nav label', str(a.nav_label)]);
+      var configToml = str(a.config_toml);
+      var busyAny = isBusy('app:' + name + ':start') || isBusy('app:' + name + ':stop') || isBusy('app:' + name + ':restart');
+      var disAny = busyAny ? ' disabled' : '';
+      var startCls = info.key === 'running' ? 'btn-secondary' : 'btn-primary';
+      html += '<tr class="detail"><td colspan="5"><div class="detail-in" id="app-d-' + esc(name) + '">' +
+        '<div class="kv-grid">' + kv.map(function (item) {
+          return '<div class="kv"><span class="k">' + esc(item[0]) + '</span><span class="v">' + esc(item[1]) + '</span></div>';
+        }).join('') + '</div>' +
+        '<div class="ev-body-in">' +
+          '<div class="ev-body-head"><span class="cap">config.toml</span>' +
+            '<button class="tt" type="button" data-ops-action="copy-app-config" data-app="' + esc(name) + '">' + ic('copy', 'ico-inline') + 'Copy TOML</button>' +
+          '</div>' +
+          '<pre class="json">' + (configToml ? esc(configToml) : '<span class="dex">No configuration.</span>') + '</pre>' +
+        '</div>' +
+        '<div class="detail-acts">' +
+          '<button class="btn ' + startCls + ' sm" type="button" data-ops-action="app-op" data-app="' + esc(name) + '" data-op="start"' + (info.key === 'running' ? ' disabled' : disAny) + '>' + ic('play') + 'Start</button>' +
+          '<button class="btn btn-danger sm" type="button" data-ops-action="app-op" data-app="' + esc(name) + '" data-op="stop"' + (info.key !== 'running' ? ' disabled' : disAny) + '>' + ic('stop') + 'Stop</button>' +
+          '<button class="btn btn-secondary sm" type="button" data-ops-action="app-op" data-app="' + esc(name) + '" data-op="restart"' + disAny + '>' + ic('refresh') + 'Restart</button>' +
+          '<span class="spacer"></span>' +
+          (a.ui_prefix && (name === 'filebrowser' || name === 'notes')
+            ? '<button class="btn btn-ghost sm" type="button" data-ops-action="open-view" data-view="' + (name === 'notes' ? 'notes' : 'files') + '">' + ic(name === 'notes' ? 'notes' : 'files') + (name === 'notes' ? 'Open notes' : 'Open files') + '</button>'
+            : '') +
+        '</div>' +
+      '</div></td></tr>';
+    }
+    return html;
+  }
+
+  function clientPendingRowHtml(c) {
+    var fp = str(c.fingerprint);
+    var label = c.label || c.node_id || 'Client';
+    var addr = str(c.addr);
+    var bound = str(c.bound_user);
+    var busyKey = function (op) { return 'client:' + fp + ':' + op; };
+    var anyBusy = ['approve', 'reject', 'delete', 'label'].some(function (op) { return isBusy(busyKey(op)); });
+    return '<div class="attn">' +
+      '<span class="attn-ic">' + ic('shield') + '</span>' +
+      '<div class="attn-body">' +
+        '<div class="attn-t"><b>' + esc(label) + '</b><span>wants to connect</span></div>' +
+        '<div class="attn-m">' +
+          (addr ? '<span class="mono">' + esc(addr) + '</span><span>·</span>' : '') +
+          '<span class="mono" title="' + esc(fp) + '">fp ' + esc(shortFp(fp) || '—') + '</span>' +
+          (bound ? '<span>·</span><span>bound to ' + esc(bound) + '</span>' : '') +
+          (c.first_seen_ms ? '<span>·</span><span>first seen ' + esc(fmtAgo(c.first_seen_ms)) + '</span>' : '') +
+        '</div>' +
+      '</div>' +
+      '<div class="attn-acts">' +
+        '<button class="btn btn-ghost sm" type="button" data-ops-action="client-op" data-op="reject" data-fp="' + esc(fp) + '"' + (anyBusy || isBusy(busyKey('reject')) ? ' disabled' : '') + '>Reject</button>' +
+        '<button class="btn btn-primary sm" type="button" data-ops-action="client-op" data-op="approve" data-fp="' + esc(fp) + '"' + (anyBusy || isBusy(busyKey('approve')) ? ' disabled' : '') + '>' + ic('check') + 'Approve</button>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function holdAttnRowHtml(h) {
+    var spaceId = str(h.spaceId || h.share_id);
+    var holdId = str(h.hold_id);
+    var count = holdCount(h);
+    var device = holdDevice(h);
+    var user = str(h.bound_user || h.user);
+    var sample = holdSample(h);
+    var busyKey = function (d) { return 'hold:' + spaceId + ':' + holdId + ':' + d; };
+    var anyBusy = isBusy(busyKey('confirm')) || isBusy(busyKey('discard'));
+    return '<div class="attn">' +
+      '<span class="attn-ic">' + ic('trash') + '</span>' +
+      '<div class="attn-body">' +
+        '<div class="attn-t"><b>' + esc(holdLabel(h)) + '</b><span class="pill hold">' + esc(String(count)) + ' ' + (count === 1 ? 'path' : 'paths') + '</span>' +
+          '<span class="pill">' + esc(holdSpaceLabel(h)) + '</span></div>' +
+        '<div class="attn-m">' +
+          '<span>delete hold</span>' +
+          '<span>·</span><span>device ' + esc(device) + '</span>' +
+          (user ? '<span>·</span><span>user ' + esc(user) + '</span>' : '') +
+          (h.origin ? '<span>·</span><span>' + esc(str(h.origin)) + '</span>' : '') +
+          (h.created_ms ? '<span>·</span><span>held ' + esc(fmtAgo(h.created_ms)) + '</span>' : '') +
+          (sample && sample !== holdLabel(h) ? '<span>·</span><span class="mono">' + esc(sample) + '</span>' : '') +
+        '</div>' +
+      '</div>' +
+      '<div class="attn-acts">' +
+        '<button class="btn btn-secondary sm" type="button" data-ops-action="hold-op" data-decision="discard" data-space="' + esc(spaceId) + '" data-hold="' + esc(holdId) + '"' + (anyBusy || isBusy(busyKey('discard')) ? ' disabled' : '') + '>Release</button>' +
+        '<button class="btn btn-danger sm" type="button" data-ops-action="hold-op" data-decision="confirm" data-space="' + esc(spaceId) + '" data-hold="' + esc(holdId) + '"' + (anyBusy || isBusy(busyKey('confirm')) ? ' disabled' : '') + '>' + ic('trash') + 'Confirm delete</button>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function sharesLedgerHtml() {
+    var o = st.overview;
+    if (o.sharesErr) {
+      return '<div class="attn-list">' + emptyHtml('alert', 'Could not load share links.', o.sharesErr) + '</div>';
+    }
+    var shares = o.shares || [];
+    if (!shares.length) {
+      return '<div class="attn-list"><div class="attn-ok">' + ic('check') + '<span>No active share links. Create one from Files.</span></div></div>';
+    }
+    var rows = shares.map(function (s) {
+      var token = str(s.token);
+      var locked = !!s.password_protected;
+      var name = str(s.name) || str(s.path) || ('/s/' + shortFp(token));
+      var subParts = [];
+      if (s.path && str(s.path) !== name) subParts.push(str(s.path));
+      if (s.share_id) subParts.push('share ' + str(s.share_id));
+      if (!subParts.length && token) subParts.push('/s/' + shortFp(token));
+      var expiry = fmtExpiry(s.expires_ms);
+      var expTitle = s.expires_ms == null ? 'Never expires' : fmtAbs(s.expires_ms);
+      var revBusy = isBusy('share:' + token + ':revoke');
+      return '<tr class="r">' +
+        '<td><span class="cellname"><b>' + esc(name) + '</b>' +
+          (subParts.length ? '<span class="csub">' + esc(subParts.join(' · ')) + '</span>' : '') +
+        '</span></td>' +
+        '<td>' + (locked ? '<span class="pill locked">' + ic('lock') + 'password</span>' : '<span class="pill share">' + ic('globe') + 'public</span>') + '</td>' +
+        '<td class="num mono">' + esc(String(Number(s.download_count) || 0)) + '</td>' +
+        '<td title="' + esc(expTitle) + '">' + esc(expiry) + '</td>' +
+        '<td class="row-acts">' +
+          (token ? '<button class="tt" type="button" data-ops-action="share-copy" data-token="' + esc(token) + '">Copy link</button>' : '') +
+          (token ? '<button class="tt danger" type="button" data-ops-action="share-revoke" data-token="' + esc(token) + '"' + (revBusy ? ' disabled' : '') + '>Revoke</button>' : '<span class="dex">—</span>') +
+        '</td>' +
+      '</tr>';
+    }).join('');
+    return '<div class="tbl-wrap"><table class="lg shares-ledger"><thead><tr>' +
+      '<th>Share</th><th>Mode</th><th class="num">Downloads</th><th>Expiry</th><th class="row-acts"><span class="sr">Actions</span></th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
+  function overviewHtml() {
+    var o = st.overview;
+    if (!o.loaded) {
+      return '<div class="view-inner view-enter">' + emptyHtml('refresh', 'Loading operations data…', 'Fetching live status from the core.') + '</div>';
+    }
+
+    var apps = Array.isArray(o.apps) ? o.apps : [];
+    var clients = Array.isArray(o.clients) ? o.clients : [];
+    var shares = Array.isArray(o.shares) ? o.shares : [];
+    var pending = pendingClients(clients);
+    var holds = Array.isArray(o.holds) ? o.holds : [];
+    var attn = pending.length + holds.length;
+
+    var running = apps.filter(function (a) { return String(a.status || '').toLowerCase() === 'running'; }).length;
+    var stopped = apps.filter(function (a) { return String(a.status || '').toLowerCase() === 'stopped'; }).length;
+    var failed = apps.filter(function (a) { return String(a.status || '').toLowerCase() === 'failed'; }).length;
+
+    var appSub;
+    if (o.statusErr) appSub = 'unavailable';
+    else if (!apps.length) appSub = 'none registered';
+    else if (running === apps.length) appSub = 'all running';
+    else {
+      var appParts = [running + ' running'];
+      if (stopped) appParts.push(stopped + ' stopped');
+      if (failed) appParts.push(failed + ' failed');
+      appSub = appParts.join(' · ');
+    }
+
+    var attnParts = [];
+    if (pending.length) attnParts.push(pending.length + ' client' + (pending.length === 1 ? '' : 's'));
+    if (holds.length) attnParts.push(holds.length + ' hold' + (holds.length === 1 ? '' : 's'));
+    var attnSub = attnParts.length ? attnParts.join(' · ') : ((o.clientsErr || o.holdErr || o.spacesErr) ? 'partial data' : 'nothing pending');
+
+    var clientSub;
+    if (o.clientsErr) clientSub = 'unavailable';
+    else if (o.clientsMode === 'client') clientSub = 'server mode only';
+    else if (pending.length) clientSub = pending.length + ' pending';
+    else clientSub = clients.length ? 'none pending' : 'no clients';
+
+    var summary =
+      '<div class="summary" role="group" aria-label="Operations summary">' +
+        '<div class="sum-cell"><span class="sum-l">Apps</span><span class="sum-line"><span class="sum-v">' +
+          esc(o.statusErr ? '—' : (running + '/' + apps.length)) +
+        '</span><span class="sum-s">' + esc(appSub) + '</span></span></div>' +
+        '<button class="sum-cell" type="button" data-ops-action="jump-attention" aria-label="Summary: ' + attn + ' items need attention. Jump to needs attention.">' +
+          '<span class="sum-l">Attention</span><span class="sum-line"><span class="sum-v ' + (attn ? 'warn' : 'ok') + '">' + esc(String(attn)) + '</span><span class="sum-s">' + esc(attnSub) + '</span></span></button>' +
+        '<div class="sum-cell"><span class="sum-l">Shares</span><span class="sum-line"><span class="sum-v">' +
+          esc(o.sharesErr ? '—' : String(shares.length)) +
+        '</span><span class="sum-s">' + esc(o.sharesErr ? 'unavailable' : 'active') + '</span></span></div>' +
+        '<button class="sum-cell" type="button" data-ops-action="jump-security" aria-label="Summary: ' + clients.length + ' known clients. Open Known Clients.">' +
+          '<span class="sum-l">Known clients</span><span class="sum-line"><span class="sum-v">' +
+            esc(o.clientsErr ? '—' : String(clients.length)) +
+          '</span><span class="sum-s">' + esc(clientSub) + '</span></span></button>' +
+        '<div class="sum-cell"><span class="sum-l">Framework</span><span class="sum-line"><span class="sum-v" style="font-size:17px">' +
+          esc(o.framework ? 'v' + o.framework : '—') +
+        '</span><span class="sum-s">version</span></span></div>' +
+      '</div>';
+
+    var errors = [];
+    if (o.statusErr) errors.push('Core status: ' + o.statusErr);
+    if (o.clientsErr) errors.push('Known clients: ' + o.clientsErr);
+    if (o.sharesErr) errors.push('Share links: ' + o.sharesErr);
+    if (o.spacesErr) errors.push('Spaces: ' + o.spacesErr);
+    if (o.holdErr) errors.push('Delete holds: ' + o.holdErr);
+    var errBlock = errors.length
+      ? '<div class="block">' + errNoteHtml(errors.join(' · '), 'Retry', 'overview-refresh') + '</div>'
+      : '';
+
+    var appsBlock =
+      '<section class="block" aria-labelledby="h-ops-apps">' +
+        '<div class="sec-head"><h2 id="h-ops-apps">Applications</h2><span class="sec-rule"></span>' +
+          '<span class="sec-meta">' + esc(o.loading ? 'Refreshing…' : (apps.length + ' registered · select a row to expand')) +
+            ' <button class="tt" type="button" data-ops-action="overview-refresh"' + (o.loading ? ' disabled' : '') + '>Refresh</button>' +
+          '</span></div>' +
+        (o.statusErr && !apps.length
+          ? '<div class="attn-list">' + emptyHtml('alert', 'Applications unavailable.', o.statusErr) + '</div>'
+          : (!apps.length
+            ? '<div class="attn-list">' + emptyHtml('ops', 'No applications registered.') + '</div>'
+            : '<div class="tbl-wrap"><table class="lg"><thead><tr>' +
+                '<th class="caret"><span class="sr">Expand</span></th><th>Application</th><th class="hide-sm">Description</th><th>Status</th><th class="num">Uptime</th>' +
+              '</tr></thead><tbody>' + apps.map(appRowHtml).join('') + '</tbody></table></div>')) +
+      '</section>';
+
+    var attnRows = pending.map(clientPendingRowHtml).join('') + holds.map(holdAttnRowHtml).join('');
+    var attnEmpty;
+    if (attn) attnEmpty = '';
+    else if (o.clientsErr || o.holdErr || o.spacesErr) attnEmpty = '<div class="attn-list">' + emptyHtml('alert', 'Attention data is partially unavailable.', 'Review the error above, then retry.') + '</div>';
+    else attnEmpty = '<div class="attn-list"><div class="attn-ok">' + ic('check') + '<span>All clear — no pending clients or delete holds.</span></div></div>';
+    var clientNote = o.clientsNote ? '<p class="sec-note">' + ic('info') + '<span>' + esc(o.clientsNote) + '</span></p>' : '';
+
+    var attnBlock =
+      '<section class="block" id="attention" aria-labelledby="h-ops-attn">' +
+        '<div class="sec-head"><h2 id="h-ops-attn">Needs attention</h2><span class="sec-rule"></span><span class="sec-meta">' +
+          esc(o.loading ? 'Refreshing…' : (attn ? attn + ' open' : 'clear')) +
+        '</span></div>' +
+        (attn ? '<div class="attn-list">' + attnRows + '</div>' : attnEmpty) +
+        clientNote +
+      '</section>';
+
+    var sharesBlock =
+      '<section class="block" id="ops-shares" aria-labelledby="h-ops-shares">' +
+        '<div class="sec-head"><h2 id="h-ops-shares">Active shares</h2><span class="sec-rule"></span><span class="sec-meta">' +
+          esc(o.loading ? 'Refreshing…' : (o.sharesErr ? 'unavailable' : (shares.length + ' active · manage in Files'))) +
+        '</span></div>' +
+        sharesLedgerHtml() +
+      '</section>';
+
+    return '<div class="view-inner view-enter">' + summary + errBlock + appsBlock +
+      '<div class="ov-grid ops-split">' + attnBlock + sharesBlock + '</div></div>';
+  }
+
+  function renderOverview() {
+    if (!isTabAlive('overview')) return;
+    var host = document.getElementById('opsContent');
+    if (!host) return;
+    host.innerHTML = overviewHtml();
+    updateOpsBarMarks();
+  }
+
+  async function fetchSpacesAndHolds() {
+    var spaces = [];
+    var spacesErr = '';
+    var spRes = await apiCall('GET', '/api/filebrowser/spaces-defs');
+    if (spRes.ok && spRes.data) {
+      spaces = normalizeSpaces(spRes.data.shares);
+    } else {
+      var fbRes = await apiCall('GET', '/api/core/shares');
+      if (fbRes.ok && fbRes.data) {
+        spaces = normalizeSpaces(fbRes.data.shares);
+      } else {
+        spacesErr = errorText(spRes);
+      }
+    }
+
+    var holds = [];
+    var holdErrors = [];
+    var holdsNote = '';
+    var seen = new Set();
+    var targets = [];
+    spaces.forEach(function (sp) {
+      var id = str(sp.id);
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      targets.push(sp);
+    });
+
+    var results = await Promise.all(targets.map(function (sp) {
+      return apiCall('GET', '/api/filesync/spaces/' + encodeURIComponent(str(sp.id)) + '/holds');
+    }));
+
+    results.forEach(function (res, idx) {
+      var sp = targets[idx];
+      if (res.ok && res.data) {
+        var list = Array.isArray(res.data.holds) ? res.data.holds : [];
+        list.forEach(function (h) {
+          if (!isPlainObject(h)) return;
+          var copy = {};
+          Object.keys(h).forEach(function (k) { copy[k] = h[k]; });
+          copy.spaceId = str(sp.id);
+          copy.spaceName = str(sp.name) || str(sp.id);
+          holds.push(copy);
+        });
+      } else {
+        var msg = errorText(res);
+        if (/only available in server mode/i.test(msg)) {
+          holdsNote = msg;
+        } else if (res.status === 400 || res.status === 404) {
+          // FileSync not registered or holds unavailable in this deployment.
+        } else {
+          holdErrors.push(msg);
+        }
+      }
+    });
+
+    return {
+      spaces: spaces,
+      spacesErr: spacesErr,
+      holds: holds,
+      holdErr: holdErrors.length ? holdErrors[0] : '',
+      holdsNote: holdsNote
+    };
+  }
+
+  function normalizeSpaces(list) {
+    if (!Array.isArray(list)) return [];
+    return list.filter(isPlainObject).map(function (s) {
+      var id = s.share_id || s.id || '';
+      return {
+        raw: s,
+        id: str(id),
+        share_id: str(id),
+        name: str(s.name) || str(id),
+        path: str(s.path),
+        owner: str(s.owner),
+        role: str(s.role)
+      };
+    });
+  }
+
+  async function loadOverview() {
+    var o = st.overview;
+    o.loading = true;
+    o.req += 1;
+    var req = o.req;
+    var seq = st.seq;
+    if (isTabAlive('overview')) renderOverview();
+
+    var pStatus = apiCall('GET', '/api/core/status');
+    var pClients = apiCall('GET', '/api/filesync/known-clients');
+    var pShares = apiCall('GET', '/api/filebrowser/shares');
+    var pHolds = fetchSpacesAndHolds();
+
+    var results = await Promise.all([pStatus, pClients, pShares, pHolds]);
+    if (req !== o.req) return;
+
+    var statusRes = results[0];
+    var clientsRes = results[1];
+    var sharesRes = results[2];
+    var holdData = results[3];
+
+    if (statusRes.ok && statusRes.data) {
+      o.framework = str(statusRes.data.framework);
+      o.apps = Array.isArray(statusRes.data.apps) ? statusRes.data.apps : [];
+      o.statusErr = '';
+      o.statusLoaded = true;
+    } else {
+      o.statusErr = errorText(statusRes);
+      o.statusLoaded = false;
+    }
+
+    if (clientsRes.ok && clientsRes.data) {
+      o.clients = Array.isArray(clientsRes.data.clients) ? clientsRes.data.clients : [];
+      o.clientsMode = str(clientsRes.data.mode);
+      o.clientsNote = str(clientsRes.data.note);
+      o.clientsErr = '';
+    } else {
+      o.clientsErr = errorText(clientsRes);
+    }
+
+    if (sharesRes.ok && sharesRes.data) {
+      o.shares = Array.isArray(sharesRes.data.shares) ? sharesRes.data.shares : [];
+      o.sharesErr = '';
+    } else {
+      o.sharesErr = errorText(sharesRes);
+    }
+
+    o.spaces = holdData.spaces || [];
+    o.holds = holdData.holds || [];
+    o.spacesErr = holdData.spacesErr || '';
+    o.holdErr = holdData.holdErr || '';
+    if (holdData.holdsNote) o.clientsNote = o.clientsNote || holdData.holdsNote;
+
+    o.loaded = true;
+    o.loading = false;
+
+    if (st.seq === seq && isTabAlive('overview')) renderOverview();
+    updateOpsBarMarks();
+  }
+
+  async function appOp(name, op, btn) {
+    if (['start', 'stop', 'restart'].indexOf(op) === -1) return;
+    var key = 'app:' + name + ':' + op;
+    var res = await pendingCall(key, btn, function () {
+      return apiCall('POST', '/api/core/apps/' + encodeURIComponent(name) + '/' + op);
+    });
+    if (!res || res.skipped) return;
+    if (res.ok) {
+      var past = op === 'start' ? 'started' : op === 'stop' ? 'stopped' : 'restarted';
+      toast(name + ' ' + past);
+    } else {
+      toast(res.error, 'err');
+    }
+    if (isTabAlive('overview')) await loadOverview();
+  }
+
+  async function clientOp(fp, op, btn, client) {
+    if (!fp) return;
+    var key = 'client:' + fp + ':' + op;
+    var path = '/api/filesync/known-clients/' + encodeURIComponent(fp);
+    var res = await pendingCall(key, btn, function () {
+      if (op === 'approve') return apiCall('POST', path + '/approve', {});
+      if (op === 'reject') return apiCall('POST', path + '/reject', {});
+      if (op === 'delete') return apiCall('DELETE', path);
+      return Promise.resolve({ ok: false, skipped: true });
+    });
+    if (!res || res.skipped) return;
+    var label = (client && (client.label || client.node_id)) || shortFp(fp);
+    if (res.ok) {
+      if (op === 'approve') toast(label + ' approved');
+      else if (op === 'reject') toast(label + ' rejected', 'warn');
+      else toast(label + ' removed');
+      notifyAttentionChanged();
+      await refreshCurrentData();
+    } else {
+      toast(res.error, 'err');
+    }
+  }
+
+  async function clientLabelOp(fp, client, btn) {
+    if (!fp) return;
+    var key = 'client:' + fp + ':label';
+    if (isBusy(key)) return;
+    var val = await askPrompt({
+      title: 'Label client',
+      label: 'Client label',
+      value: (client && client.label) || '',
+      placeholder: 'e.g. studio-laptop',
+      confirmLabel: 'Save label',
+      allowEmpty: true,
+      hint: 'Used to identify this client in Operations and logs. Leave blank to clear the label.'
+    });
+    if (val == null) return;
+    var res = await pendingCall(key, btn, function () {
+      return apiCall('POST', '/api/filesync/known-clients/' + encodeURIComponent(fp) + '/label', { label: val });
+    });
+    if (!res || res.skipped) return;
+    if (res.ok) {
+      toast('Client label saved');
+      notifyAttentionChanged();
+      await refreshCurrentData();
+    } else {
+      toast(res.error, 'err');
+    }
+  }
+
+  async function clientDeleteOp(fp, client, btn) {
+    if (!fp) return;
+    var label = (client && (client.label || client.node_id)) || shortFp(fp);
+    var ok = await askConfirm({
+      title: 'Remove known client?',
+      body: 'Remove <code>' + esc(label) + '</code> from the known-clients list? The client will need approval again if it reconnects.',
+      confirmLabel: 'Remove client',
+      danger: true
+    });
+    if (!ok) return;
+    await clientOp(fp, 'delete', btn, client);
+  }
+
+  function findHold(spaceId, holdId) {
+    var lists = [st.overview.holds, st.security.holds];
+    for (var i = 0; i < lists.length; i++) {
+      var list = Array.isArray(lists[i]) ? lists[i] : [];
+      for (var j = 0; j < list.length; j++) {
+        var h = list[j];
+        if (str(h.hold_id) !== str(holdId)) continue;
+        var sid = str(h.spaceId || h.share_id);
+        if (!spaceId || sid === str(spaceId)) return h;
+      }
+    }
+    return null;
+  }
+
+  async function holdOp(spaceId, holdId, decision, btn) {
+    if (!spaceId || !holdId) return;
+    if (decision !== 'confirm' && decision !== 'discard') return;
+    var hold = findHold(spaceId, holdId);
+    var label = hold ? holdLabel(hold) : holdId;
+    var count = hold ? holdCount(hold) : 0;
+    var space = hold ? holdSpaceLabel(hold) : spaceId;
+    var ok = await askConfirm(decision === 'confirm'
+      ? {
+          title: 'Confirm delete?',
+          body: 'Confirm the held deletion for <code>' + esc(label) + '</code>' + (count ? ' (' + esc(String(count)) + ' ' + (count === 1 ? 'path' : 'paths') + ')' : '') + ' in <code>' + esc(space) + '</code>? The held paths will be deleted.',
+          confirmLabel: 'Confirm delete',
+          danger: true
+        }
+      : {
+          title: 'Release delete hold?',
+          body: 'Release the delete hold for <code>' + esc(label) + '</code> in <code>' + esc(space) + '</code>? The held deletion will be discarded and the files will stay in place.',
+          confirmLabel: 'Release hold'
+        });
+    if (!ok) return;
+
+    var key = 'hold:' + spaceId + ':' + holdId + ':' + decision;
+    var res = await pendingCall(key, btn, function () {
+      return apiCall('POST', '/api/filesync/spaces/' + encodeURIComponent(spaceId) + '/holds/' + encodeURIComponent(holdId), { decision: decision });
+    });
+    if (!res || res.skipped) return;
+    if (res.ok) {
+      toast(decision === 'confirm' ? 'Delete confirmed · held paths purged' : 'Delete hold released');
+      notifyAttentionChanged();
+      await refreshCurrentData();
+    } else {
+      toast(res.error, 'err');
+    }
+  }
+
+  async function shareRevokeOp(token, btn) {
+    if (!token) return;
+    var share = (st.overview.shares || []).find(function (s) { return str(s.token) === str(token); });
+    var name = share ? (share.name || share.path || token) : token;
+    var ok = await askConfirm({
+      title: 'Revoke share link?',
+      body: 'Revoke the public link for <code>' + esc(name) + '</code>? Anyone using this link will lose access immediately.',
+      confirmLabel: 'Revoke link',
+      danger: true
+    });
+    if (!ok) return;
+    var key = 'share:' + token + ':revoke';
+    var res = await pendingCall(key, btn, function () {
+      return apiCall('DELETE', '/api/filebrowser/share?token=' + encodeURIComponent(token));
+    });
+    if (!res || res.skipped) return;
+    if (res.ok) {
+      toast('Share link revoked');
+      if (isTabAlive('overview')) await loadOverview();
+    } else {
+      toast(res.error, 'err');
+    }
+  }
+
+  async function copyAppConfig(name) {
+    var app = (st.overview.apps || []).find(function (a) { return str(a.name) === name; });
+    if (!app) return;
+    var toml = str(app.config_toml);
+    if (!toml) { toast('No configuration to copy', 'warn'); return; }
+    var ok = await copyText(toml);
+    if (!ok) toast('Could not copy configuration', 'err');
+  }
+
+  async function refreshCurrentData() {
+    if (isTabAlive('security')) return loadSecurity();
+    if (isTabAlive('overview')) return loadOverview();
+    return Promise.resolve();
+  }
+
+  /* ==========================================================================
+     Events ledger
+     ========================================================================== */
+  function eventName(ev) {
+    return str((ev && (ev.name || ev.topic || ev.group)) || '(event)');
+  }
+
+  function eventGroup(ev) {
+    if (ev && ev.group) return str(ev.group);
+    var n = eventName(ev);
+    var i = n.indexOf('.');
+    return i > 0 ? n.slice(0, i) : n;
+  }
+
+  function eventTime(ev) {
+    if (ev && ev.time) return str(ev.time);
+    if (ev && ev.ts != null) return fmtClock(ev.ts);
+    return '—';
+  }
+
+  function eventKey(ev) {
+    if (ev && ev.id != null && String(ev.id) !== '') return String(ev.id);
+    return str((ev && ev.ts) || '') + ':' + eventName(ev);
+  }
+
+  function topicDotClass(group) {
+    var g = str(group).toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    return g ? 't-' + g : '';
+  }
+
+  function fmtPayloadValue(v) {
+    if (v === null) return 'null';
+    if (v === undefined) return 'undefined';
+    if (typeof v === 'string') return v;
+    if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+    if (Array.isArray(v)) {
+      if (!v.length) return '[]';
+      if (v.length <= 3) {
+        return v.map(fmtPayloadValue).join(', ');
+      }
+      return v.length + ' items';
+    }
+    if (typeof v === 'object') {
+      try {
+        var s = JSON.stringify(v);
+        return s.length > 70 ? s.slice(0, 67) + '…' : s;
+      } catch (e) {
+        return '[object]';
+      }
+    }
+    return String(v);
+  }
+
+  function hasKey(p, k) {
+    return Object.prototype.hasOwnProperty.call(p, k) && p[k] !== undefined && p[k] !== null;
+  }
+
+  function summarizeEvent(ev) {
+    var name = eventName(ev);
+    var p = (ev && isPlainObject(ev.payload)) ? ev.payload : {};
+    var j = ' · ';
+
+    if (name === 'filesync.sync_complete' || name === 'filesync.sync.complete') {
+      var parts = [];
+      if (hasKey(p, 'share')) parts.push(str(p.share));
+      if (hasKey(p, 'files')) parts.push(str(p.files) + ' file' + (Number(p.files) === 1 ? '' : 's'));
+      if (hasKey(p, 'bytes')) parts.push(fmtBytes(p.bytes));
+      if (hasKey(p, 'ms')) parts.push(str(p.ms) + ' ms');
+      if (parts.length) return parts.join(j);
+    }
+    if (name === 'filebrowser.upload' || name === 'filebrowser.download') {
+      var fp = [];
+      if (hasKey(p, 'path')) fp.push(str(p.path));
+      if (hasKey(p, 'bytes')) fp.push(fmtBytes(p.bytes));
+      if (hasKey(p, 'user')) fp.push('by ' + str(p.user));
+      if (fp.length) return fp.join(j);
+    }
+    if (name === 'filesync.client.joined' || name === 'filesync.client_joined') {
+      var jp = [];
+      if (hasKey(p, 'client') || hasKey(p, 'node_id')) jp.push(str(p.client || p.node_id));
+      if (hasKey(p, 'addr')) jp.push('at ' + str(p.addr));
+      if (jp.length) return jp.join(j);
+    }
+    if (name === 'filesync.client_approval_needed' || name === 'security.known_client.pending') {
+      var ap = [];
+      if (hasKey(p, 'client') || hasKey(p, 'node_id') || hasKey(p, 'fingerprint')) ap.push(str(p.client || p.node_id || shortFp(p.fingerprint)));
+      if (hasKey(p, 'addr')) ap.push('from ' + str(p.addr));
+      if (ap.length) return ap.join(j) + ' — awaiting approval';
+    }
+    if (name === 'filesync.client_approved' || name === 'security.known_client.approved') {
+      var a1 = [];
+      if (hasKey(p, 'client') || hasKey(p, 'node_id') || hasKey(p, 'fingerprint')) a1.push(str(p.client || p.node_id || shortFp(p.fingerprint)));
+      if (hasKey(p, 'by')) a1.push('by ' + str(p.by));
+      if (hasKey(p, 'bound_user')) a1.push('bound to ' + str(p.bound_user));
+      if (a1.length) return a1.join(j);
+    }
+    if (name === 'filesync.client_rejected' || name === 'security.known_client.rejected' || name === 'security.known_client.revoked') {
+      var r1 = [];
+      if (hasKey(p, 'client') || hasKey(p, 'node_id') || hasKey(p, 'fingerprint')) r1.push(str(p.client || p.node_id || shortFp(p.fingerprint)));
+      if (hasKey(p, 'by')) r1.push('by ' + str(p.by));
+      if (r1.length) return r1.join(j);
+    }
+    if (name === 'filesync.client.heartbeat') {
+      var hp = [];
+      if (hasKey(p, 'client')) hp.push(str(p.client));
+      if (hasKey(p, 'rtt_ms')) hp.push('rtt ' + str(p.rtt_ms) + ' ms');
+      if (hp.length) return hp.join(j);
+    }
+    if (name === 'core.app.started' || name === 'core.app.stopped' || name === 'core.app.restarted') {
+      var cp = [];
+      if (hasKey(p, 'app')) cp.push(str(p.app));
+      if (hasKey(p, 'version')) cp.push(str(p.version));
+      if (cp.length) return cp.join(j);
+    }
+    if (name === 'auth.login') {
+      var lp = [];
+      if (hasKey(p, 'user')) lp.push(str(p.user));
+      if (hasKey(p, 'ip')) lp.push('from ' + str(p.ip));
+      if (lp.length) return lp.join(j);
+    }
+    if (name === 'filesync.trash.purge' || name === 'filesync.trash_purge') {
+      var tp = [];
+      if (hasKey(p, 'entries')) tp.push(str(p.entries) + ' entries');
+      if (hasKey(p, 'bytes')) tp.push(fmtBytes(p.bytes) + ' reclaimed');
+      if (tp.length) return tp.join(j);
+    }
+    if (name === 'filebrowser.trash.purge' || name === 'filebrowser.trash.extended') {
+      var xp = [];
+      if (hasKey(p, 'path')) xp.push(str(p.path));
+      if (hasKey(p, 'expires_in_h')) xp.push('hold expires in ' + str(p.expires_in_h) + 'h');
+      if (hasKey(p, 'bytes')) xp.push(fmtBytes(p.bytes) + ' freed');
+      if (hasKey(p, 'by')) xp.push('by ' + str(p.by));
+      if (xp.length) return xp.join(j);
+    }
+    if (name === 'security.apikey.revoked' || name === 'security.apikey_revoked') {
+      var kp = [];
+      if (hasKey(p, 'key') || hasKey(p, 'name')) kp.push('API key ' + str(p.key || p.name));
+      if (hasKey(p, 'by')) kp.push('by ' + str(p.by));
+      if (kp.length) return kp.join(j);
+    }
+    if (name === 'security.share.revoked' || name === 'share.revoked') {
+      var sp = [];
+      if (hasKey(p, 'share')) sp.push('share ' + str(p.share));
+      if (hasKey(p, 'path')) sp.push(str(p.path));
+      if (hasKey(p, 'by')) sp.push('by ' + str(p.by));
+      if (sp.length) return sp.join(j);
+    }
+    if (name === 'filebrowser.mkdir' || name === 'filebrowser.delete' || name === 'filebrowser.rename') {
+      var fbp = [];
+      if (hasKey(p, 'path')) fbp.push(str(p.path));
+      if (hasKey(p, 'count')) fbp.push(str(p.count) + ' item' + (Number(p.count) === 1 ? '' : 's'));
+      if (hasKey(p, 'by')) fbp.push('by ' + str(p.by));
+      if (fbp.length) return fbp.join(j);
+    }
+
+    if (isPlainObject(ev && ev.payload)) {
+      var keys = Object.keys(p);
+      if (keys.length) {
+        return keys.slice(0, 4).map(function (k) {
+          return k + ' ' + fmtPayloadValue(p[k]);
+        }).join(j);
+      }
+      return '';
+    }
+    if (ev && Array.isArray(ev.payload)) return fmtPayloadValue(ev.payload);
+    if (ev && (typeof ev.payload === 'string' || typeof ev.payload === 'number' || typeof ev.payload === 'boolean')) {
+      return String(ev.payload);
+    }
+    return '';
+  }
+
+  function fmtBytes(b) {
+    if (typeof BH.fmtBytes === 'function') {
+      try { return BH.fmtBytes(Number(b) || 0); } catch (e) { /* fall through */ }
+    }
+    var n = Number(b) || 0;
+    if (n < 1024) return Math.round(n) + ' B';
+    var units = ['KB', 'MB', 'GB', 'TB'];
+    var v = n / 1024;
+    var i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+    return (v >= 100 ? String(Math.round(v)) : v.toFixed(1).replace(/\.0$/, '')) + ' ' + units[i];
+  }
+
+  function jsonHtml(payload) {
+    var raw;
+    try {
+      raw = JSON.stringify(payload === undefined ? null : payload, null, 2);
+      if (raw === undefined) raw = 'null';
+    } catch (e) {
+      raw = String(payload);
+    }
+    var re = /("(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g;
+    var out = '';
+    var last = 0;
+    var m;
+    while ((m = re.exec(raw)) !== null) {
+      out += esc(raw.slice(last, m.index));
+      var cls = 'jn';
+      if (/^"/.test(m[0])) cls = /:$/.test(m[0]) ? 'jk' : 'js';
+      else if (/^(true|false|null)$/.test(m[0])) cls = 'jb';
+      out += '<span class="' + cls + '">' + esc(m[0]) + '</span>';
+      last = re.lastIndex;
+    }
+    out += esc(raw.slice(last));
+    return out;
+  }
+
+  function eventsList() {
+    if (BH.events && Array.isArray(BH.events.list)) return BH.events.list;
+    return [];
+  }
+
+  function eventsBufferLen() {
+    if (BH.events && Array.isArray(BH.events.buffer)) return BH.events.buffer.length;
+    return 0;
+  }
+
+  function eventsLive() {
+    if (!BH.events) return false;
+    if (typeof BH.events.live === 'boolean') return BH.events.live;
+    return true;
+  }
+
+  function eventsConnected() {
+    if (!BH.events) return false;
+    if (typeof BH.events.connected === 'boolean') return BH.events.connected;
+    return true;
+  }
+
+  function eventTopics(list) {
+    var counts = {};
+    list.forEach(function (ev) {
+      var g = eventGroup(ev);
+      counts[g] = (counts[g] || 0) + 1;
+    });
+    var topics = Object.keys(counts).sort();
+    if (st.events.topic !== 'all' && topics.indexOf(st.events.topic) === -1) topics.push(st.events.topic);
+    return { counts: counts, topics: topics };
+  }
+
+  function eventChipsHtml() {
+    var list = eventsList();
+    var info = eventTopics(list);
+    var chips = [
+      '<button class="chip" type="button" data-ops-action="ev-topic" data-topic="all" aria-pressed="' + (st.events.topic === 'all') + '">All<span class="n">' + list.length + '</span></button>'
+    ];
+    info.topics.forEach(function (topic) {
+      var cls = topicDotClass(topic);
+      chips.push('<button class="chip" type="button" data-ops-action="ev-topic" data-topic="' + esc(topic) + '" aria-pressed="' + (st.events.topic === topic) + '">' +
+        '<i class="tdot' + (cls ? ' ' + cls : '') + '"></i>' + esc(topic) +
+        '<span class="n">' + (info.counts[topic] || 0) + '</span></button>');
+    });
+    return chips.join('');
+  }
+
+  function eventLiveControlsHtml() {
+    var live = eventsLive();
+    var buf = eventsBufferLen();
+    return '<button class="ls-btn paused" type="button" data-ops-action="ev-live" data-live="0" aria-pressed="' + (!live) + '" title="Pause event stream">' + ic('pause') + 'Paused</button>' +
+      '<button class="ls-btn live" type="button" data-ops-action="ev-live" data-live="1" aria-pressed="' + live + '" title="Go live — deliver buffered events">' +
+        '<i class="dot ' + (live ? 'live pulse' : 'off') + '"></i>Live' +
+        (!live && buf ? '<span class="ls-buf">+' + buf + '</span>' : '') +
+      '</button>';
+  }
+
+  function eventsFiltered(list) {
+    var counts = {};
+    list.forEach(function (ev) {
+      var g = eventGroup(ev);
+      counts[g] = (counts[g] || 0) + 1;
+    });
+    var q = st.events.search.trim().toLowerCase();
+    var tokens = q ? q.split(/\s+/) : [];
+    var shown = list.filter(function (ev) {
+      if (st.events.topic !== 'all' && eventGroup(ev) !== st.events.topic) return false;
+      if (!tokens.length) return true;
+      var hay = eventName(ev) + ' ' + eventGroup(ev) + ' ' + summarizeEvent(ev) + ' ' + eventTime(ev) + ' ' + safeJson(ev.payload);
+      hay = hay.toLowerCase();
+      return tokens.every(function (tk) { return hay.indexOf(tk) !== -1; });
+    });
+    return { counts: counts, shown: shown, filtered: st.events.topic !== 'all' || tokens.length > 0 };
+  }
+
+  function safeJson(v) {
+    try { return JSON.stringify(v === undefined ? null : v); } catch (e) { return ''; }
+  }
+
+  function eventRowHtml(ev) {
+    var key = eventKey(ev);
+    var open = st.events.open.has(key);
+    var name = eventName(ev);
+    var group = eventGroup(ev);
+    var cls = topicDotClass(group);
+    var summary = summarizeEvent(ev);
+    var html = '<div class="ev-item' + (open ? ' open' : '') + '">' +
+      '<button class="ev-row" type="button" data-ops-action="ev-toggle" data-id="' + esc(key) + '" aria-expanded="' + open + '">' +
+        '<span class="ev-time" title="' + esc(name) + '">' + esc(eventTime(ev)) + '</span>' +
+        '<span class="ev-topic"><i class="tdot' + (cls ? ' ' + cls : '') + '"></i>' + esc(group) + '</span>' +
+        '<span class="ev-name"><span>' + esc(name) + '</span></span>' +
+        '<span class="ev-sum">' + esc(summary) + '</span>' +
+        ic('chevR', 'chev') +
+      '</button>';
+    if (open) {
+      html += '<div class="ev-body"><div class="ev-body-in">' +
+        '<div class="ev-body-head"><span class="cap">Payload</span>' +
+          '<button class="tt" type="button" data-ops-action="ev-copy" data-id="' + esc(key) + '">' + ic('copy', 'ico-inline') + 'Copy JSON</button>' +
+        '</div>' +
+        '<pre class="json">' + jsonHtml(ev.payload) + '</pre>' +
+      '</div></div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function eventsListHtml() {
+    var list = eventsList();
+    var r = eventsFiltered(list);
+    if (!list.length) {
+      return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' +
+        emptyHtml('events', 'No events yet.', 'The ledger shows real events from the server as they happen.') +
+        '</div>';
+    }
+    if (!r.shown.length) {
+      return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' +
+        '<div class="empty">' + ic('search') + '<b>No events match these filters.</b><span>Try another topic or clear the search.</span>' +
+        '<div class="row"><button class="btn btn-secondary sm" type="button" data-ops-action="ev-clear">Clear filters</button></div></div></div>';
+    }
+    return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' +
+      r.shown.map(eventRowHtml).join('') + '</div>';
+  }
+
+  function eventsFootHtml() {
+    var list = eventsList();
+    var r = eventsFiltered(list);
+    var live = eventsLive();
+    var connected = eventsConnected();
+    var buf = eventsBufferLen();
+    var stateText;
+    if (!live) stateText = 'paused' + (buf ? ' · ' + buf + ' buffered' : '');
+    else stateText = connected ? 'streaming' : 'connecting…';
+    return '<span class="mono">Showing ' + r.shown.length + ' of ' + list.length + '</span><span>·</span><span>Newest first</span>' +
+      (r.filtered && r.shown.length ? '<button class="tt" type="button" data-ops-action="ev-clear">Clear filters</button>' : '') +
+      '<span style="margin-left:auto" class="mono">' + esc(stateText) + '</span>';
+  }
+
+  function eventsHtml() {
+    var chips = '<div class="chips" id="opsEvChips" role="group" aria-label="Filter by topic">' + eventChipsHtml() + '</div>';
+    var search =
+      '<label class="search ev-search">' + ic('search') +
+      '<input id="evSearch" type="search" data-ops-field="ev-search" placeholder="Search events…" aria-label="Filter events by topic, client or payload" value="' + esc(st.events.search) + '" autocomplete="off" spellcheck="false"><kbd>/</kbd></label>';
+    var liveControls = '<div class="live-seg" id="opsEvLive" role="group" aria-label="Event stream">' + eventLiveControlsHtml() + '</div>';
+    var filterbar =
+      '<div class="filterbar">' + chips +
+        '<div class="fb-r">' + search + liveControls + '</div>' +
+      '</div>';
+    var head =
+      '<div class="ev-head ev-head-full" aria-hidden="true"><span>Time</span><span>Topic</span><span>Event</span><span class="hide-sm">Summary</span><span></span></div>';
+    return '<div class="view-inner view-enter">' + filterbar +
+      '<section class="block" aria-label="Event ledger">' + head +
+        '<div id="opsEvList">' + eventsListHtml() + '</div>' +
+        '<div id="opsEvFoot">' + eventsFootHtml() + '</div>' +
+      '</section></div>';
+  }
+
+  function renderEvents() {
+    if (!isTabAlive('events')) return;
+    var host = document.getElementById('opsContent');
+    if (!host) return;
+    host.innerHTML = eventsHtml();
+    updateOpsBarMarks();
+  }
+
+  function updateEventChips() {
+    var el = document.getElementById('opsEvChips');
+    if (!el) return;
+    var active = document.activeElement;
+    var focusedTopic = null;
+    if (active && el.contains(active) && active.getAttribute && active.getAttribute('data-topic') != null) {
+      focusedTopic = active.getAttribute('data-topic');
+    }
+    el.innerHTML = eventChipsHtml();
+    if (focusedTopic != null) {
+      var buttons = el.querySelectorAll('[data-ops-action="ev-topic"]');
+      for (var i = 0; i < buttons.length; i++) {
+        if (buttons[i].getAttribute('data-topic') === focusedTopic) {
+          try { buttons[i].focus({ preventScroll: true }); } catch (e) { buttons[i].focus(); }
+          break;
+        }
+      }
+    }
+  }
+
+  function updateEventsLiveControls() {
+    var el = document.getElementById('opsEvLive');
+    if (!el) return;
+    var active = document.activeElement;
+    var focusedLive = null;
+    if (active && el.contains(active) && active.getAttribute && active.getAttribute('data-live') != null) {
+      focusedLive = active.getAttribute('data-live');
+    }
+    el.innerHTML = eventLiveControlsHtml();
+    if (focusedLive != null) {
+      var buttons = el.querySelectorAll('[data-ops-action="ev-live"]');
+      for (var i = 0; i < buttons.length; i++) {
+        if (buttons[i].getAttribute('data-live') === focusedLive) {
+          try { buttons[i].focus({ preventScroll: true }); } catch (e) { buttons[i].focus(); }
+          break;
+        }
+      }
+    }
+  }
+
+  function updateEventsResults() {
+    var listEl = document.getElementById('opsEvList');
+    var footEl = document.getElementById('opsEvFoot');
+    if (listEl) listEl.innerHTML = eventsListHtml();
+    if (footEl) footEl.innerHTML = eventsFootHtml();
+  }
+
+  function onEventsStoreChange() {
+    if (!st.active) return;
+    updateOpsBarMarks();
+    if (st.tab !== 'events') return;
+    updateEventsLiveControls();
+    updateEventChips();
+    updateEventsResults();
+  }
+
+  function subscribeEvents() {
+    unsubscribeEvents();
+    if (!BH.events || typeof BH.events.subscribe !== 'function') return;
+    try {
+      var unsub = BH.events.subscribe(function () { onEventsStoreChange(); });
+      if (typeof unsub === 'function') st.events.unsub = unsub;
+    } catch (e) { /* ignore */ }
+  }
+
+  function unsubscribeEvents() {
+    if (st.events.unsub) {
+      try { st.events.unsub(); } catch (e) { /* ignore */ }
+      st.events.unsub = null;
+    }
+  }
+
+  function setEventsLive(want) {
+    if (!BH.events || typeof BH.events.setLive !== 'function') return;
+    try { BH.events.setLive(!!want); } catch (e) { /* ignore */ }
+    if (st.tab === 'events') {
+      updateEventsLiveControls();
+      updateEventChips();
+      updateEventsResults();
+    }
+  }
+
+  function toggleEventExpanded(key) {
+    if (!key) return;
+    if (st.events.open.has(key)) st.events.open.delete(key);
+    else st.events.open.add(key);
+    updateEventsResults();
+    var listEl = document.getElementById('opsEvList');
+    if (listEl) {
+      var rows = listEl.querySelectorAll('.ev-row');
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i].getAttribute('data-id') === key) {
+          try { rows[i].focus({ preventScroll: true }); } catch (e) { rows[i].focus(); }
+          break;
+        }
+      }
+    }
+  }
+
+  function findEvent(key) {
+    var list = eventsList();
+    for (var i = 0; i < list.length; i++) {
+      if (eventKey(list[i]) === key) return list[i];
+    }
+    return null;
+  }
+
+  async function copyEventJson(key) {
+    var ev = findEvent(key);
+    if (!ev) return;
+    var text = safeJson(ev.payload === undefined ? null : ev.payload);
+    if (!text) return;
+    try {
+      var raw = JSON.stringify(ev.payload === undefined ? null : ev.payload, null, 2);
+      if (raw !== undefined) text = raw;
+    } catch (e) { /* use compact */ }
+    var ok = await copyText(text);
+    if (!ok) toast('Could not copy JSON', 'err');
+  }
+
+  /* ==========================================================================
+     Security — data loading + panels
+     ========================================================================== */
+  async function loadSecurity() {
+    var s = st.security;
+    s.loading = true;
+    s.req += 1;
+    var req = s.req;
+    var seq = st.seq;
+    if (isTabAlive('security')) renderSecurity();
+
+    var pClients = apiCall('GET', '/api/filesync/known-clients');
+    var pUsers = apiCall('GET', '/api/core/users');
+    var pGroups = apiCall('GET', '/api/core/groups');
+    var pKeys = apiCall('GET', '/api/core/apikeys');
+    var pHolds = fetchSpacesAndHolds();
+    var results = await Promise.all([pClients, pUsers, pGroups, pKeys, pHolds]);
+    if (req !== s.req) return;
+
+    var clientsRes = results[0];
+    var usersRes = results[1];
+    var groupsRes = results[2];
+    var keysRes = results[3];
+    var holdData = results[4];
+
+    if (clientsRes.ok && clientsRes.data) {
+      s.clients = Array.isArray(clientsRes.data.clients) ? clientsRes.data.clients : [];
+      s.clientsMode = str(clientsRes.data.mode);
+      s.clientsNote = str(clientsRes.data.note);
+      s.errors.clients = '';
+    } else {
+      s.errors.clients = errorText(clientsRes);
+    }
+
+    if (usersRes.ok && usersRes.data) {
+      s.users = Array.isArray(usersRes.data.users) ? usersRes.data.users : [];
+      s.errors.users = '';
+    } else {
+      s.errors.users = errorText(usersRes);
+    }
+
+    if (groupsRes.ok && groupsRes.data) {
+      s.groups = Array.isArray(groupsRes.data.groups) ? groupsRes.data.groups : [];
+      s.errors.groups = '';
+    } else {
+      s.errors.groups = errorText(groupsRes);
+    }
+
+    if (keysRes.ok && keysRes.data) {
+      s.keys = Array.isArray(keysRes.data.api_keys) ? keysRes.data.api_keys : [];
+      s.errors.keys = '';
+    } else {
+      s.errors.keys = errorText(keysRes);
+    }
+
+    s.spaces = holdData.spaces || [];
+    s.holds = holdData.holds || [];
+    s.holdsNote = holdData.holdsNote || '';
+    s.errors.holds = holdData.spacesErr || holdData.holdErr || '';
+
+    s.loaded = true;
+    s.loading = false;
+
+    if (st.seq === seq && isTabAlive('security')) renderSecurity();
+    updateOpsBarMarks();
+  }
+
+  function secCount(id) {
+    var s = st.security;
+    if (!s.loaded) return '—';
+    if (id === 'clients') return s.errors.clients && !s.clients.length ? '!' : String(s.clients.length);
+    if (id === 'users') return s.errors.users && !s.users.length ? '!' : String(s.users.length);
+    if (id === 'groups') return s.errors.groups && !s.groups.length ? '!' : String(s.groups.length);
+    if (id === 'keys') return s.errors.keys && !s.keys.length ? '!' : String(s.keys.length);
+    if (id === 'holds') return s.errors.holds && !s.holds.length ? '!' : String(s.holds.length);
+    return '—';
+  }
+
+  function securityTabsHtml() {
+    var s = st.security;
+    var tabs = SEC_TAB_DEFS.map(function (t) {
+      var on = st.secTab === t.id;
+      var dot = '';
+      if (t.id === 'clients' && s.loaded && pendingClients(s.clients).length > 0) dot = '<i class="tab-dot" aria-hidden="true"></i><span class="sr">needs attention</span>';
+      if (t.id === 'holds' && s.loaded && s.holds.length > 0) dot = '<i class="tab-dot" aria-hidden="true"></i><span class="sr">needs attention</span>';
+      return '<button class="tab" type="button" role="tab" id="sec-tab-' + t.id + '" data-ops-action="sec-tab" data-tab="' + t.id + '" aria-selected="' + on + '" aria-controls="secpanel" tabindex="' + (on ? '0' : '-1') + '">' +
+        esc(t.label) + '<span class="n">' + esc(secCount(t.id)) + '</span>' + dot + '</button>';
+    }).join('');
+    return '<div class="tabs" id="secTabs" role="tablist" aria-label="Security sections">' + tabs + '</div>';
+  }
+
+  function secHeadHtml(title, metaHtml, actionsHtml) {
+    return '<div class="sec-head"><h2>' + esc(title) + '</h2><span class="sec-rule"></span>' +
+      '<span class="sec-meta">' + metaHtml + '</span>' + (actionsHtml || '') + '</div>';
+  }
+
+  function secRefreshBtn(loading) {
+    return '<button class="tt" type="button" data-ops-action="security-refresh"' + (loading ? ' disabled' : '') + '>' + esc(loading ? 'Refreshing…' : 'Refresh') + '</button>';
+  }
+
+  function clientStatusBadge(c) {
+    var stt = normClientStatus(c.status);
+    if (stt === 'pending') return '<span class="st warn"><i class="dot warn pulse"></i>Pending</span>';
+    if (stt === 'allowed') return '<span class="st ok"><i class="dot ok"></i>Allowed</span>';
+    if (stt === 'rejected') return '<span class="st err"><i class="dot err"></i>Rejected</span>';
+    return '<span class="st off"><i class="dot off"></i>' + esc(stt) + '</span>';
+  }
+
+  function secClientsPanel() {
+    var s = st.security;
+    var modeNote = s.clientsNote || (s.clientsMode === 'client' ? 'Known-clients management is only available in server mode.' : '');
+    var head = secHeadHtml('Known clients',
+      (s.loaded && !s.errors.clients ? s.clients.length + ' client' + (s.clients.length === 1 ? '' : 's') : 'unavailable') + ' ' + secRefreshBtn(s.loading),
+      '');
+    var note = '<p class="sec-note">' + ic('shield') + '<span>Pending clients cannot sync until they are approved. A rejected client stays blocked until it is approved again.</span></p>';
+    var modeHtml = modeNote ? '<p class="sec-note">' + ic('info') + '<span>' + esc(modeNote) + '</span></p>' : '';
+    if (!s.loaded) return head + (s.loading ? emptyHtml('refresh', 'Loading known clients…') : emptyHtml('shield', 'Known clients unavailable.'));
+    if (s.errors.clients && !s.clients.length) {
+      return head + errNoteHtml(s.errors.clients, 'Retry', 'security-refresh') + modeHtml;
+    }
+    if (!s.clients.length) {
+      return head + '<div class="attn-list">' + emptyHtml('shield', 'No known clients yet.', 'Clients appear here after they attempt to connect.') + '</div>' + modeHtml + note;
+    }
+    var order = { pending: 0, allowed: 1, rejected: 2 };
+    var clients = s.clients.slice().sort(function (a, b) {
+      var oa = order[normClientStatus(a.status)]; if (oa === undefined) oa = 3;
+      var ob = order[normClientStatus(b.status)]; if (ob === undefined) ob = 3;
+      if (oa !== ob) return oa - ob;
+      return (toMs(b.last_seen_ms) || 0) - (toMs(a.last_seen_ms) || 0);
+    });
+    var rows = clients.map(function (c) {
+      var fp = str(c.fingerprint);
+      var status = normClientStatus(c.status);
+      var label = str(c.label) || str(c.node_id) || 'Unnamed client';
+      var nameSub = [];
+      nameSub.push('fp ' + (fp ? str(fp) : '—'));
+      if (c.label && c.node_id) nameSub.push('node ' + str(c.node_id));
+      var busy = function (op) { return isBusy('client:' + fp + ':' + op); };
+      var anyBusy = busy('approve') || busy('reject') || busy('delete') || busy('label');
+      var acts = '';
+      if (status === 'pending') {
+        acts += '<button class="btn btn-ghost sm" type="button" data-ops-action="client-op" data-op="reject" data-fp="' + esc(fp) + '"' + (busy('reject') || anyBusy ? ' disabled' : '') + '>Reject</button>' +
+          '<button class="btn btn-primary sm" type="button" data-ops-action="client-op" data-op="approve" data-fp="' + esc(fp) + '"' + (busy('approve') || anyBusy ? ' disabled' : '') + '>' + ic('check') + 'Approve</button>';
+      } else if (status === 'rejected') {
+        acts += '<button class="btn btn-primary sm" type="button" data-ops-action="client-op" data-op="approve" data-fp="' + esc(fp) + '"' + (busy('approve') || anyBusy ? ' disabled' : '') + '>' + ic('check') + 'Approve</button>';
+      } else if (status === 'allowed') {
+        acts += '<button class="btn btn-ghost sm" type="button" data-ops-action="client-op" data-op="reject" data-fp="' + esc(fp) + '"' + (busy('reject') || anyBusy ? ' disabled' : '') + '>Reject</button>';
+      }
+      acts += '<button class="tt" type="button" data-ops-action="client-label" data-fp="' + esc(fp) + '"' + (anyBusy ? ' disabled' : '') + '>Label</button>' +
+        '<button class="tt danger" type="button" data-ops-action="client-delete" data-fp="' + esc(fp) + '"' + (anyBusy ? ' disabled' : '') + '>Delete</button>';
+      return '<tr class="r">' +
+        '<td><span class="cellname"><b class="mono">' + esc(label) + '</b><span class="csub">' + esc(nameSub.join(' · ')) + '</span></span></td>' +
+        '<td class="mono hide-sm">' + (c.addr ? esc(c.addr) : '<span class="dex">—</span>') + '</td>' +
+        '<td>' + clientStatusBadge(c) + '</td>' +
+        '<td class="hide-sm"><div class="mono" style="font-size:11px">' + esc(c.last_seen_ms ? fmtAgo(c.last_seen_ms) : '—') + '</div>' +
+          '<div class="mono" style="font-size:10.5px;color:var(--t3)">first ' + esc(c.first_seen_ms ? fmtAbs(c.first_seen_ms) : '—') + '</div></td>' +
+        '<td class="mono hide-sm">' + (c.bound_user ? esc(c.bound_user) : '<span class="dex">unbound</span>') + '</td>' +
+        '<td class="row-acts">' + acts + '</td>' +
+      '</tr>';
+    }).join('');
+    var table = '<div class="tbl-wrap"><table class="lg"><thead><tr>' +
+      '<th>Client</th><th class="hide-sm">Address</th><th>Status</th><th class="hide-sm">Seen</th><th class="hide-sm">Bound user</th><th class="row-acts"><span class="sr">Actions</span></th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    var err = s.errors.clients ? errNoteHtml(s.errors.clients, 'Retry', 'security-refresh') : '';
+    return head + err + table + modeHtml + note;
+  }
+
+  function secUsersPanel() {
+    var s = st.security;
+    var head = secHeadHtml('Users',
+      (s.loaded && !s.errors.users ? s.users.length + ' user' + (s.users.length === 1 ? '' : 's') : 'unavailable') + ' ' + secRefreshBtn(s.loading),
+      '<button class="btn btn-primary sm" type="button" data-ops-action="user-add">' + ic('plus') + 'Add user</button>');
+    if (!s.loaded) return head + (s.loading ? emptyHtml('refresh', 'Loading users…') : emptyHtml('users', 'Users unavailable.'));
+    if (s.errors.users && !s.users.length) return head + errNoteHtml(s.errors.users, 'Retry', 'security-refresh');
+    if (!s.users.length) return head + '<div class="attn-list">' + emptyHtml('users', 'No users yet.') + '</div>';
+
+    var me = BH.user && BH.user.username ? str(BH.user.username) : '';
+    var rows = s.users.map(function (u) {
+      var username = str(u.username);
+      var display = str(u.display_name);
+      var isSelf = me && username === me;
+      var groups = Array.isArray(u.groups) ? u.groups : [];
+      var delBusy = isBusy('user:' + username + ':delete');
+      return '<tr class="r">' +
+        '<td><span class="sec-user">' + esc(display || username) + (isSelf ? '<span class="you">you</span>' : '') + '</span>' +
+          (display && display !== username ? '<div class="mono" style="font-size:10.5px;color:var(--t3)">' + esc(username) + '</div>' : '') +
+        '</td>' +
+        '<td class="hide-sm">' + (groups.length ? groups.map(function (g) { return '<span class="gpill">' + esc(g) + '</span>'; }).join('') : '<span class="dex">none</span>') + '</td>' +
+        '<td class="row-acts">' +
+          '<button class="tt" type="button" data-ops-action="user-edit" data-username="' + esc(username) + '">Edit</button>' +
+          '<button class="tt danger" type="button" data-ops-action="user-delete" data-username="' + esc(username) + '"' + (delBusy ? ' disabled' : '') + '>Delete</button>' +
+        '</td>' +
+      '</tr>';
+    }).join('');
+    var table = '<div class="tbl-wrap"><table class="lg"><thead><tr>' +
+      '<th>User</th><th class="hide-sm">Groups</th><th class="row-acts"><span class="sr">Actions</span></th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    var err = s.errors.users ? errNoteHtml(s.errors.users, 'Retry', 'security-refresh') : '';
+    return head + err + table +
+      '<p class="sec-note">' + ic('info') + '<span>Users sign in with their password and can use Files and Notes. Add them to the admin group to grant Operations access.</span></p>';
+  }
+
+  function secGroupsPanel() {
+    var s = st.security;
+    var head = secHeadHtml('Groups',
+      (s.loaded && !s.errors.groups ? s.groups.length + ' group' + (s.groups.length === 1 ? '' : 's') : 'unavailable') + ' ' + secRefreshBtn(s.loading),
+      '<button class="btn btn-primary sm" type="button" data-ops-action="group-add">' + ic('plus') + 'Add group</button>');
+    if (!s.loaded) return head + (s.loading ? emptyHtml('refresh', 'Loading groups…') : emptyHtml('users', 'Groups unavailable.'));
+    if (s.errors.groups && !s.groups.length) return head + errNoteHtml(s.errors.groups, 'Retry', 'security-refresh');
+    if (!s.groups.length) return head + '<div class="attn-list">' + emptyHtml('users', 'No groups yet.') + '</div>';
+
+    var rows = s.groups.map(function (g) {
+      var name = str(g.name);
+      var members = Array.isArray(g.members) ? g.members : [];
+      var delBusy = isBusy('group:' + name + ':delete');
+      var memberHtml = members.length ? members.map(function (m) {
+        var mu = str(m);
+        var busy = isBusy('group-member:' + name + ':' + mu);
+        return '<span class="gpill">' + esc(mu) +
+          '<button class="bh-ops-gpill-x" type="button" data-ops-action="group-remove-member" data-group="' + esc(name) + '" data-user="' + esc(mu) + '"' + (busy ? ' disabled' : '') +
+          ' aria-label="Remove ' + esc(mu) + ' from ' + esc(name) + '">×</button></span>';
+      }).join(' ') : '<span class="dex">No members</span>';
+      return '<tr class="r">' +
+        '<td><span class="cellname"><b class="mono">' + esc(name) + '</b>' +
+          (g.description ? '<span class="csub">' + esc(g.description) + '</span>' : '') + '</span></td>' +
+        '<td class="num mono">' + esc(String(members.length)) + '</td>' +
+        '<td>' + memberHtml + '</td>' +
+        '<td class="row-acts">' +
+          '<button class="tt" type="button" data-ops-action="group-add-member" data-group="' + esc(name) + '">Add member</button>' +
+          '<button class="tt danger" type="button" data-ops-action="group-delete" data-group="' + esc(name) + '"' + (delBusy ? ' disabled' : '') + '>Delete</button>' +
+        '</td>' +
+      '</tr>';
+    }).join('');
+    var table = '<div class="tbl-wrap"><table class="lg"><thead><tr>' +
+      '<th>Group</th><th class="num">Members</th><th>Who</th><th class="row-acts"><span class="sr">Actions</span></th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    var err = s.errors.groups ? errNoteHtml(s.errors.groups, 'Retry', 'security-refresh') : '';
+    return head + err + table +
+      '<p class="sec-note">' + ic('info') + '<span>Groups connect users to permissions. Built-in groups are protected by the server and cannot be deleted.</span></p>';
+  }
+
+  function keyExpired(k) {
+    if (!k) return false;
+    if (typeof k.expired === 'boolean') return k.expired;
+    if (k.expires_ms != null) {
+      var ms = toMs(k.expires_ms);
+      return isFinite(ms) && ms <= Date.now();
+    }
+    return false;
+  }
+
+  function secKeysPanel() {
+    var s = st.security;
+    var activeN = s.keys.filter(function (k) { return !keyExpired(k); }).length;
+    var head = secHeadHtml('API keys',
+      (s.loaded && !s.errors.keys ? s.keys.length + ' key' + (s.keys.length === 1 ? '' : 's') + ' · ' + activeN + ' active' : 'unavailable') + ' ' + secRefreshBtn(s.loading),
+      '<button class="btn btn-primary sm" type="button" data-ops-action="apikey-add">' + ic('plus') + 'Create key</button>');
+    if (!s.loaded) return head + (s.loading ? emptyHtml('refresh', 'Loading API keys…') : emptyHtml('key', 'API keys unavailable.'));
+    if (s.errors.keys && !s.keys.length) return head + errNoteHtml(s.errors.keys, 'Retry', 'security-refresh');
+    if (!s.keys.length) {
+      return head + '<div class="attn-list">' + emptyHtml('key', 'No API keys.', 'Create a static key for scripts or integrations.',
+        '<button class="btn btn-primary sm" type="button" data-ops-action="apikey-add">' + ic('plus') + 'Create key</button>') + '</div>' +
+        '<p class="sec-note">' + ic('key') + '<span>Keys authenticate as the selected user. The raw key is shown only once at creation.</span></p>';
+    }
+    var rows = s.keys.map(function (k) {
+      var name = str(k.name);
+      var exp = keyExpired(k);
+      var expHtml = k.expires_ms == null
+        ? '<span class="dex">never</span>'
+        : '<span class="mono" style="color:' + (exp ? 'var(--red)' : 'var(--t2)') + '" title="' + esc(fmtAbs(k.expires_ms)) + '">' + esc(fmtAbs(k.expires_ms)) + '</span>';
+      var status = exp
+        ? '<span class="st err"><i class="dot err"></i>Expired</span>'
+        : '<span class="st ok"><i class="dot ok"></i>Active</span>';
+      var busy = isBusy('apikey:' + name + ':revoke');
+      return '<tr class="r">' +
+        '<td><span class="k-id">' + esc(name) + '</span></td>' +
+        '<td class="mono hide-sm">' + (k.as_user ? esc(k.as_user) : '<span class="dex">—</span>') + '</td>' +
+        '<td class="mono hide-sm">' + esc(k.created_at ? fmtAbs(k.created_at) : '—') + '</td>' +
+        '<td>' + expHtml + '</td>' +
+        '<td>' + status + '</td>' +
+        '<td class="row-acts"><button class="tt danger" type="button" data-ops-action="apikey-revoke" data-name="' + esc(name) + '"' + (busy ? ' disabled' : '') + '>' + esc(exp ? 'Remove' : 'Revoke') + '</button></td>' +
+      '</tr>';
+    }).join('');
+    var table = '<div class="tbl-wrap"><table class="lg"><thead><tr>' +
+      '<th>Key</th><th class="hide-sm">As user</th><th class="hide-sm">Created</th><th>Expires</th><th>Status</th><th class="row-acts"><span class="sr">Actions</span></th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    var err = s.errors.keys ? errNoteHtml(s.errors.keys, 'Retry', 'security-refresh') : '';
+    return head + err + table +
+      '<p class="sec-note">' + ic('key') + '<span>Revoked keys stop authenticating immediately. The raw key is shown only once at creation.</span></p>';
+  }
+
+  function secHoldsPanel() {
+    var s = st.security;
+    var head = secHeadHtml('Delete holds',
+      (s.loaded && !s.errors.holds ? s.holds.length + ' hold' + (s.holds.length === 1 ? '' : 's') : 'unavailable') + ' ' + secRefreshBtn(s.loading),
+      '');
+    var noteText = s.holdsNote || 'Confirm delete purges the held paths; Release discards the hold and keeps the files.';
+    var note = '<p class="sec-note">' + ic('info') + '<span>' + esc(noteText) + '</span></p>';
+    if (!s.loaded) return head + (s.loading ? emptyHtml('refresh', 'Loading delete holds…') : emptyHtml('trash', 'Delete holds unavailable.'));
+    if (s.errors.holds && !s.holds.length) return head + errNoteHtml(s.errors.holds, 'Retry', 'security-refresh') + (s.holdsNote ? '<p class="sec-note">' + ic('info') + '<span>' + esc(s.holdsNote) + '</span></p>' : '');
+    if (!s.holds.length) {
+      return head + '<div class="attn-list"><div class="attn-ok">' + ic('check') + '<span>No delete holds.</span></div></div>' + note;
+    }
+    var rows = s.holds.map(function (h) {
+      var spaceId = str(h.spaceId || h.share_id);
+      var holdId = str(h.hold_id);
+      var count = holdCount(h);
+      var sample = holdSample(h);
+      var totalSamples = Array.isArray(h.sample) ? h.sample.length : 0;
+      var busy = function (d) { return isBusy('hold:' + spaceId + ':' + holdId + ':' + d); };
+      var anyBusy = busy('confirm') || busy('discard');
+      var user = str(h.bound_user || h.user);
+      return '<tr class="r">' +
+        '<td><span class="cellname"><b class="mono">' + esc(holdLabel(h)) + '</b>' +
+          '<span class="csub">' + esc(holdSpaceLabel(h)) + (totalSamples > 1 ? ' · +' + (totalSamples - 1) + ' more' : '') + '</span></span></td>' +
+        '<td class="num mono hide-sm">' + esc(String(count)) + '</td>' +
+        '<td class="hide-sm"><span class="mono" style="font-size:11px">' + esc(holdDevice(h)) + '</span>' +
+          (user ? '<div class="mono" style="font-size:10.5px;color:var(--t3)">user ' + esc(user) + '</div>' : '') +
+        '</td>' +
+        '<td class="mono hide-sm">' + esc(h.created_ms ? fmtAgo(h.created_ms) : '—') + '</td>' +
+        '<td class="row-acts">' +
+          '<button class="btn btn-secondary sm" type="button" data-ops-action="hold-op" data-decision="discard" data-space="' + esc(spaceId) + '" data-hold="' + esc(holdId) + '"' + (anyBusy || busy('discard') ? ' disabled' : '') + '>Release</button>' +
+          '<button class="btn btn-danger sm" type="button" data-ops-action="hold-op" data-decision="confirm" data-space="' + esc(spaceId) + '" data-hold="' + esc(holdId) + '"' + (anyBusy || busy('confirm') ? ' disabled' : '') + '>' + ic('trash') + 'Confirm delete</button>' +
+        '</td>' +
+      '</tr>';
+    }).join('');
+    var table = '<div class="tbl-wrap"><table class="lg"><thead><tr>' +
+      '<th>Held item</th><th class="num hide-sm">Paths</th><th class="hide-sm">Device</th><th class="hide-sm">Held</th><th class="row-acts"><span class="sr">Actions</span></th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+    var err = s.errors.holds ? errNoteHtml(s.errors.holds, 'Retry', 'security-refresh') : '';
+    return head + err + table + note;
+  }
+
+  function securityPanelHtml() {
+    if (st.secTab === 'users') return secUsersPanel();
+    if (st.secTab === 'groups') return secGroupsPanel();
+    if (st.secTab === 'keys') return secKeysPanel();
+    if (st.secTab === 'holds') return secHoldsPanel();
+    return secClientsPanel();
+  }
+
+  function securityHtml() {
+    var s = st.security;
+    var tabs = securityTabsHtml();
+    var panel;
+    if (!s.loaded && !s.loading) {
+      panel = emptyHtml('refresh', 'Loading security data…');
+    } else if (!s.loaded) {
+      panel = emptyHtml('refresh', 'Loading security data…');
+    } else {
+      panel = securityPanelHtml();
+    }
+    return '<div class="view-inner view-enter">' + tabs +
+      '<div class="sec-panel" role="tabpanel" id="secpanel" aria-labelledby="sec-tab-' + st.secTab + '">' + panel + '</div></div>';
+  }
+
+  function renderSecurity() {
+    if (!isTabAlive('security')) return;
+    var host = document.getElementById('opsContent');
+    if (!host) return;
+    host.innerHTML = securityHtml();
+    updateOpsBarMarks();
+  }
+
+  function selectSecTab(tab, focus) {
+    if (SEC_TAB_IDS.indexOf(tab) === -1) return;
+    st.secTab = tab;
+    renderSecurity();
+    if (focus) focusEl('sec-tab-' + tab);
+  }
+
+  /* ---------- Security actions ---------- */
+
+  async function userDeleteOp(username, btn) {
+    if (!username) return;
+    var me = BH.user && BH.user.username ? str(BH.user.username) : '';
+    var body = 'Delete user <code>' + esc(username) + '</code>? Their files and notes are not deleted, but group memberships and owned shares may be reassigned.' +
+      (me && username === me ? ' This is the account you are signed in with.' : '');
+    var ok = await askConfirm({
+      title: 'Delete user?',
+      body: body,
+      confirmLabel: 'Delete user',
+      danger: true
+    });
+    if (!ok) return;
+    var key = 'user:' + username + ':delete';
+    var res = await pendingCall(key, btn, function () {
+      return apiCall('DELETE', '/api/core/users/' + encodeURIComponent(username));
+    });
+    if (!res || res.skipped) return;
+    if (res.ok) {
+      toast('User ' + username + ' deleted');
+      if (isTabAlive('security')) await loadSecurity();
+    } else {
+      toast(res.error, 'err');
+    }
+  }
+
+  async function groupDeleteOp(name, btn) {
+    if (!name) return;
+    var ok = await askConfirm({
+      title: 'Delete group?',
+      body: 'Delete group <code>' + esc(name) + '</code>? Members keep their accounts but lose this group\'s permissions.',
+      confirmLabel: 'Delete group',
+      danger: true
+    });
+    if (!ok) return;
+    var key = 'group:' + name + ':delete';
+    var res = await pendingCall(key, btn, function () {
+      return apiCall('DELETE', '/api/core/groups/' + encodeURIComponent(name));
+    });
+    if (!res || res.skipped) return;
+    if (res.ok) {
+      toast('Group ' + name + ' deleted');
+      if (isTabAlive('security')) await loadSecurity();
+    } else {
+      toast(res.error, 'err');
+    }
+  }
+
+  async function groupRemoveMemberOp(group, user, btn) {
+    if (!group || !user) return;
+    var ok = await askConfirm({
+      title: 'Remove group member?',
+      body: 'Remove <code>' + esc(user) + '</code> from <code>' + esc(group) + '</code>?',
+      confirmLabel: 'Remove member'
+    });
+    if (!ok) return;
+    var key = 'group-member:' + group + ':' + user;
+    var res = await pendingCall(key, btn, function () {
+      return apiCall('DELETE', '/api/core/groups/' + encodeURIComponent(group) + '/members/' + encodeURIComponent(user));
+    });
+    if (!res || res.skipped) return;
+    if (res.ok) {
+      toast('Removed ' + user + ' from ' + group);
+      if (isTabAlive('security')) await loadSecurity();
+    } else {
+      toast(res.error, 'err');
+    }
+  }
+
+  async function keyRevokeOp(name, btn) {
+    if (!name) return;
+    var keyInfo = (st.security.keys || []).find(function (k) { return str(k.name) === name; });
+    var expired = keyExpired(keyInfo);
+    var ok = await askConfirm({
+      title: expired ? 'Remove expired API key?' : 'Revoke API key?',
+      body: (expired ? 'Remove' : 'Revoke') + ' API key <code>' + esc(name) + '</code>? ' +
+        (expired ? 'It can no longer authenticate.' : 'Any client using it will stop authenticating immediately.'),
+      confirmLabel: expired ? 'Remove key' : 'Revoke key',
+      danger: true
+    });
+    if (!ok) return;
+    var pkey = 'apikey:' + name + ':revoke';
+    var res = await pendingCall(pkey, btn, function () {
+      return apiCall('DELETE', '/api/core/apikeys/' + encodeURIComponent(name));
+    });
+    if (!res || res.skipped) return;
+    if (res.ok) {
+      toast('API key ' + name + (expired ? ' removed' : ' revoked'));
+      if (isTabAlive('security')) await loadSecurity();
+    } else {
+      toast(res.error, 'err');
+    }
+  }
+
+  /* ---------- Security modals ---------- */
+
+  function formError(errId, msg, focusId) {
+    var el = document.getElementById(errId);
+    if (el) {
+      el.textContent = msg || '';
+      el.hidden = !msg;
+    }
+    if (focusId) focusEl(focusId);
+  }
+
+  function openUserAddModal() {
+    var html =
+      '<form data-ops-form="user-add" novalidate>' +
+        '<div class="modal-head"><h2>Add user</h2><button class="icon-btn" type="button" data-ops-action="modal-close" aria-label="Close dialog">' + ic('x') + '</button></div>' +
+        '<div class="modal-body">' +
+          '<label class="lbl" for="opsUserAddUsername">Username<input class="inp" id="opsUserAddUsername" name="username" type="text" autocomplete="off" spellcheck="false" required></label>' +
+          '<label class="lbl" for="opsUserAddDisplay">Display name<input class="inp" id="opsUserAddDisplay" name="display_name" type="text" autocomplete="off"></label>' +
+          '<label class="lbl" for="opsUserAddPassword">Password<input class="inp" id="opsUserAddPassword" name="password" type="password" autocomplete="new-password" required></label>' +
+          '<p class="hint">New users are added to the <code>user</code> group. Passwords must be at least 8 characters.</p>' +
+          '<p class="set-err" id="opsUserAddErr" role="alert" hidden></p>' +
+        '</div>' +
+        '<div class="modal-foot">' +
+          '<button class="btn btn-secondary" type="button" data-ops-action="modal-close">Cancel</button>' +
+          '<button class="btn btn-primary" type="submit" id="opsUserAddSubmit">Add user</button>' +
+        '</div>' +
+      '</form>';
+    openOpsModal(html, { onOpen: function () { focusEl('opsUserAddUsername'); } });
+  }
+
+  async function submitUserAdd(form) {
+    var errId = 'opsUserAddErr';
+    var username = trim(formValue('opsUserAddUsername'));
+    var display = trim(formValue('opsUserAddDisplay'));
+    var password = formValue('opsUserAddPassword');
+    if (!username) { formError(errId, 'Username is required.', 'opsUserAddUsername'); return; }
+    if (username.length > 64) { formError(errId, 'Username must be 64 characters or fewer.', 'opsUserAddUsername'); return; }
+    if (/[\s\/\\]/.test(username) || CONTROL_RE.test(username)) { formError(errId, 'Username must not contain spaces, slashes, or control characters.', 'opsUserAddUsername'); return; }
+    if (!password) { formError(errId, 'Password is required.', 'opsUserAddPassword'); return; }
+    if (password.length < 8) { formError(errId, 'Password must be at least 8 characters.', 'opsUserAddPassword'); return; }
+    formError(errId, '');
+    var btn = document.getElementById('opsUserAddSubmit');
+    if (btn) btn.disabled = true;
+    var key = 'user:add';
+    if (isBusy(key)) { if (btn) btn.disabled = false; return; }
+    st.pending.add(key);
+    var res = await apiCall('POST', '/api/core/users', {
+      username: username,
+      password: password,
+      display_name: display,
+      groups: ['user']
+    });
+    st.pending.delete(key);
+    if (!res.ok) {
+      if (btn) btn.disabled = false;
+      formError(errId, res.error);
+      return;
+    }
+    closeOpsModal();
+    toast('User ' + username + ' added');
+    if (isTabAlive('security')) await loadSecurity();
+  }
+
+  function openUserEditModal(username) {
+    var u = (st.security.users || []).find(function (x) { return str(x.username) === username; });
+    if (!u) { toast('User not found in the current list.', 'err'); return; }
+    var html =
+      '<form data-ops-form="user-edit" data-username="' + esc(username) + '" novalidate>' +
+        '<div class="modal-head"><h2>Edit user</h2><button class="icon-btn" type="button" data-ops-action="modal-close" aria-label="Close dialog">' + ic('x') + '</button></div>' +
+        '<div class="modal-body">' +
+          '<div class="kv"><span class="k">Username</span><span class="v">' + esc(username) + '</span></div>' +
+          '<label class="lbl" for="opsUserEditDisplay">Display name<input class="inp" id="opsUserEditDisplay" type="text" autocomplete="off" value="' + esc(str(u.display_name)) + '"></label>' +
+          '<label class="lbl" for="opsUserEditPassword">New password<input class="inp" id="opsUserEditPassword" type="password" autocomplete="new-password" placeholder="Leave blank to keep current password"></label>' +
+          '<p class="hint">Leave a field blank to keep the current value. New passwords must be at least 8 characters.</p>' +
+          '<p class="set-err" id="opsUserEditErr" role="alert" hidden></p>' +
+        '</div>' +
+        '<div class="modal-foot">' +
+          '<button class="btn btn-secondary" type="button" data-ops-action="modal-close">Cancel</button>' +
+          '<button class="btn btn-primary" type="submit" id="opsUserEditSubmit">Save changes</button>' +
+        '</div>' +
+      '</form>';
+    openOpsModal(html, { onOpen: function () { focusEl('opsUserEditDisplay'); } });
+  }
+
+  async function submitUserEdit(form) {
+    var errId = 'opsUserEditErr';
+    var username = str(form.getAttribute('data-username'));
+    if (!username) return;
+    var u = (st.security.users || []).find(function (x) { return str(x.username) === username; });
+    var display = trim(formValue('opsUserEditDisplay'));
+    var password = formValue('opsUserEditPassword');
+    var body = {};
+    var originalDisplay = u ? str(u.display_name) : '';
+    if (display && display !== originalDisplay) body.display_name = display;
+    if (password) {
+      if (password.length < 8) { formError(errId, 'Password must be at least 8 characters.', 'opsUserEditPassword'); return; }
+      body.password = password;
+    }
+    if (!Object.keys(body).length) {
+      formError(errId, 'Enter a new display name or password to update.', 'opsUserEditDisplay');
+      return;
+    }
+    formError(errId, '');
+    var btn = document.getElementById('opsUserEditSubmit');
+    if (btn) btn.disabled = true;
+    var key = 'user:' + username + ':edit';
+    if (isBusy(key)) { if (btn) btn.disabled = false; return; }
+    st.pending.add(key);
+    var res = await apiCall('PUT', '/api/core/users/' + encodeURIComponent(username), body);
+    st.pending.delete(key);
+    if (!res.ok) {
+      if (btn) btn.disabled = false;
+      formError(errId, res.error);
+      return;
+    }
+    closeOpsModal();
+    toast('User ' + username + ' updated');
+    if (isTabAlive('security')) await loadSecurity();
+  }
+
+  function openGroupAddModal() {
+    var users = Array.isArray(st.security.users) ? st.security.users : [];
+    var checks = users.length
+      ? '<div class="bh-ops-checks">' + users.map(function (u) {
+          var uname = str(u.username);
+          return '<label class="bh-ops-check-row"><input class="cb" type="checkbox" data-ops-group-member value="' + esc(uname) + '"><span>' +
+            esc(str(u.display_name) || uname) + (u.display_name && str(u.display_name) !== uname ? ' <span class="dex">(' + esc(uname) + ')</span>' : '') + '</span></label>';
+        }).join('') + '</div>'
+      : '<p class="hint">No users yet; create users first to add members.</p>';
+    var html =
+      '<form data-ops-form="group-add" novalidate>' +
+        '<div class="modal-head"><h2>Add group</h2><button class="icon-btn" type="button" data-ops-action="modal-close" aria-label="Close dialog">' + ic('x') + '</button></div>' +
+        '<div class="modal-body">' +
+          '<label class="lbl" for="opsGroupAddName">Group name<input class="inp" id="opsGroupAddName" type="text" autocomplete="off" spellcheck="false" required></label>' +
+          '<label class="lbl" for="opsGroupAddDesc">Description<input class="inp" id="opsGroupAddDesc" type="text" autocomplete="off"></label>' +
+          '<div><label class="lbl" style="margin-bottom:7px">Members</label>' + checks + '</div>' +
+          '<p class="set-err" id="opsGroupAddErr" role="alert" hidden></p>' +
+        '</div>' +
+        '<div class="modal-foot">' +
+          '<button class="btn btn-secondary" type="button" data-ops-action="modal-close">Cancel</button>' +
+          '<button class="btn btn-primary" type="submit" id="opsGroupAddSubmit">Create group</button>' +
+        '</div>' +
+      '</form>';
+    openOpsModal(html, { onOpen: function () { focusEl('opsGroupAddName'); } });
+  }
+
+  async function submitGroupAdd(form) {
+    var errId = 'opsGroupAddErr';
+    var name = trim(formValue('opsGroupAddName'));
+    var desc = trim(formValue('opsGroupAddDesc'));
+    if (!name) { formError(errId, 'Group name is required.', 'opsGroupAddName'); return; }
+    if (name.length > 64) { formError(errId, 'Group name must be 64 characters or fewer.', 'opsGroupAddName'); return; }
+    if (/[\/\\]/.test(name) || CONTROL_RE.test(name)) { formError(errId, 'Group name must not contain slashes or control characters.', 'opsGroupAddName'); return; }
+    var members = [];
+    var checks = form.querySelectorAll('input[data-ops-group-member]');
+    for (var i = 0; i < checks.length; i++) {
+      if (checks[i].checked) members.push(checks[i].value);
+    }
+    formError(errId, '');
+    var btn = document.getElementById('opsGroupAddSubmit');
+    if (btn) btn.disabled = true;
+    var key = 'group:add';
+    if (isBusy(key)) { if (btn) btn.disabled = false; return; }
+    st.pending.add(key);
+    var res = await apiCall('POST', '/api/core/groups', { name: name, description: desc, members: members });
+    st.pending.delete(key);
+    if (!res.ok) {
+      if (btn) btn.disabled = false;
+      formError(errId, res.error);
+      return;
+    }
+    closeOpsModal();
+    toast('Group ' + name + ' created');
+    if (isTabAlive('security')) await loadSecurity();
+  }
+
+  function openGroupAddMemberModal(groupName) {
+    var g = (st.security.groups || []).find(function (x) { return str(x.name) === groupName; });
+    if (!g) { toast('Group not found in the current list.', 'err'); return; }
+    var members = Array.isArray(g.members) ? g.members.map(String) : [];
+    var users = (st.security.users || []).filter(function (u) {
+      return members.indexOf(str(u.username)) === -1;
+    });
+    var errId = 'opsGroupMemberErr';
+    if (!users.length) {
+      var empty =
+        '<div class="modal-head"><h2>Add member</h2><button class="icon-btn" type="button" data-ops-action="modal-close" aria-label="Close dialog">' + ic('x') + '</button></div>' +
+        '<div class="modal-body"><p>Every existing user is already in <code>' + esc(groupName) + '</code>.</p></div>' +
+        '<div class="modal-foot"><button class="btn btn-secondary" type="button" data-ops-action="modal-close">Close</button></div>';
+      openOpsModal(empty);
+      return;
+    }
+    var options = users.map(function (u) {
+      var uname = str(u.username);
+      var label = str(u.display_name) || uname;
+      if (label !== uname) label += ' (' + uname + ')';
+      return '<option value="' + esc(uname) + '">' + esc(label) + '</option>';
+    }).join('');
+    var html =
+      '<form data-ops-form="group-add-member" data-group="' + esc(groupName) + '" novalidate>' +
+        '<div class="modal-head"><h2>Add member</h2><button class="icon-btn" type="button" data-ops-action="modal-close" aria-label="Close dialog">' + ic('x') + '</button></div>' +
+        '<div class="modal-body">' +
+          '<p>Add a user to <code>' + esc(groupName) + '</code>.</p>' +
+          '<label class="lbl" for="opsGroupAddMemberSelect">User<select class="inp set-select" id="opsGroupAddMemberSelect">' + options + '</select></label>' +
+          '<p class="set-err" id="' + errId + '" role="alert" hidden></p>' +
+        '</div>' +
+        '<div class="modal-foot">' +
+          '<button class="btn btn-secondary" type="button" data-ops-action="modal-close">Cancel</button>' +
+          '<button class="btn btn-primary" type="submit" id="opsGroupMemberSubmit">Add member</button>' +
+        '</div>' +
+      '</form>';
+    openOpsModal(html, { onOpen: function () { focusEl('opsGroupAddMemberSelect'); } });
+  }
+
+  async function submitGroupAddMember(form) {
+    var errId = 'opsGroupMemberErr';
+    var groupName = str(form.getAttribute('data-group'));
+    var username = trim(formValue('opsGroupAddMemberSelect'));
+    if (!groupName || !username) { formError(errId, 'Choose a user to add.', 'opsGroupAddMemberSelect'); return; }
+    formError(errId, '');
+    var btn = document.getElementById('opsGroupMemberSubmit');
+    if (btn) btn.disabled = true;
+    var key = 'group-member-add:' + groupName;
+    if (isBusy(key)) { if (btn) btn.disabled = false; return; }
+    st.pending.add(key);
+    var res = await apiCall('POST', '/api/core/groups/' + encodeURIComponent(groupName) + '/members/' + encodeURIComponent(username));
+    st.pending.delete(key);
+    if (!res.ok) {
+      if (btn) btn.disabled = false;
+      formError(errId, res.error);
+      return;
+    }
+    closeOpsModal();
+    toast('Added ' + username + ' to ' + groupName);
+    if (isTabAlive('security')) await loadSecurity();
+  }
+
+  function openApiKeyAddModal() {
+    var me = BH.user && BH.user.username ? str(BH.user.username) : '';
+    var html =
+      '<form data-ops-form="apikey-add" novalidate>' +
+        '<div class="modal-head"><h2>Create API key</h2><button class="icon-btn" type="button" data-ops-action="modal-close" aria-label="Close dialog">' + ic('x') + '</button></div>' +
+        '<div class="modal-body">' +
+          '<label class="lbl" for="opsKeyAddName">Key name<input class="inp" id="opsKeyAddName" type="text" autocomplete="off" spellcheck="false" required></label>' +
+          '<label class="lbl" for="opsKeyAddUser">Act as user<input class="inp" id="opsKeyAddUser" type="text" autocomplete="off" spellcheck="false" value="' + esc(me) + '" placeholder="username or label" required></label>' +
+          '<label class="lbl" for="opsKeyAddHours">Expires in hours <span class="dex" style="text-transform:none;letter-spacing:0">(optional)</span><input class="inp" id="opsKeyAddHours" type="number" min="1" step="1" inputmode="numeric" autocomplete="off" placeholder="Leave blank for no expiry"></label>' +
+          '<p class="hint">The key is shown once after creation. Copy it and store it safely.</p>' +
+          '<p class="set-err" id="opsKeyAddErr" role="alert" hidden></p>' +
+        '</div>' +
+        '<div class="modal-foot">' +
+          '<button class="btn btn-secondary" type="button" data-ops-action="modal-close">Cancel</button>' +
+          '<button class="btn btn-primary" type="submit" id="opsKeyAddSubmit">Create key</button>' +
+        '</div>' +
+      '</form>';
+    openOpsModal(html, { onOpen: function () { focusEl('opsKeyAddName'); } });
+  }
+
+  function openApiKeyOnceModal(key, note) {
+    var html =
+      '<div class="modal-head"><h2>API key created</h2><button class="icon-btn" type="button" data-ops-action="modal-close" aria-label="Close dialog">' + ic('x') + '</button></div>' +
+      '<div class="modal-body">' +
+        '<p>' + esc(note || 'Store this value — it will not be shown again.') + '</p>' +
+        '<label class="lbl" for="opsNewApiKey">Key<input class="inp mono" id="opsNewApiKey" type="text" readonly value="' + esc(key) + '" autocomplete="off" spellcheck="false"></label>' +
+        '<p class="hint">This is the only time the raw key is displayed. Copy it now.</p>' +
+      '</div>' +
+      '<div class="modal-foot">' +
+        '<button class="btn btn-secondary" type="button" data-ops-action="modal-close">Done</button>' +
+        '<button class="btn btn-primary" type="button" data-ops-action="apikey-copy">' + ic('copy') + 'Copy key</button>' +
+      '</div>';
+    openOpsModal(html, {
+      onOpen: function () {
+        var inp = document.getElementById('opsNewApiKey');
+        if (inp && inp.select) {
+          try { inp.focus({ preventScroll: true }); inp.select(); } catch (e) { inp.focus(); }
+        }
+      }
+    });
+  }
+
+  async function submitApiKeyAdd(form) {
+    var errId = 'opsKeyAddErr';
+    var name = trim(formValue('opsKeyAddName'));
+    var asUser = trim(formValue('opsKeyAddUser'));
+    var hoursRaw = trim(formValue('opsKeyAddHours'));
+    if (!name) { formError(errId, 'Key name is required.', 'opsKeyAddName'); return; }
+    if (name.length > 128) { formError(errId, 'Key name must be 128 characters or fewer.', 'opsKeyAddName'); return; }
+    if (/[\/\\]/.test(name) || CONTROL_RE.test(name)) { formError(errId, 'Key name must not contain slashes or control characters.', 'opsKeyAddName'); return; }
+    if (!asUser) { formError(errId, 'Act-as user is required.', 'opsKeyAddUser'); return; }
+    var body = { name: name, as_user: asUser };
+    if (hoursRaw) {
+      if (!isPositiveWhole(hoursRaw)) { formError(errId, 'Expiry must be a whole number of hours greater than 0.', 'opsKeyAddHours'); return; }
+      var hours = Number(hoursRaw);
+      var ms = Date.now() + hours * 3600 * 1000;
+      if (!isFinite(ms) || ms > Number.MAX_SAFE_INTEGER) { formError(errId, 'Expiry is too far in the future.', 'opsKeyAddHours'); return; }
+      body.expires_ms = Math.round(ms);
+    }
+    formError(errId, '');
+    var btn = document.getElementById('opsKeyAddSubmit');
+    if (btn) btn.disabled = true;
+    var key = 'apikey:add';
+    if (isBusy(key)) { if (btn) btn.disabled = false; return; }
+    st.pending.add(key);
+    var res = await apiCall('POST', '/api/core/apikeys', body);
+    st.pending.delete(key);
+    if (!res.ok) {
+      if (btn) btn.disabled = false;
+      formError(errId, res.error);
+      return;
+    }
+    var rawKey = res.data && res.data.key != null ? String(res.data.key) : '';
+    if (!rawKey) {
+      if (btn) btn.disabled = false;
+      formError(errId, 'The server did not return a key.');
+      return;
+    }
+    var note = res.data && res.data.note != null ? String(res.data.note) : '';
+    closeOpsModal();
+    openApiKeyOnceModal(rawKey, note);
+    toast('API key ' + name + ' created');
+    if (isTabAlive('security')) await loadSecurity();
+  }
+
+  async function copyNewApiKey() {
+    var inp = document.getElementById('opsNewApiKey');
+    if (!inp) return;
+    var key = inp.value;
+    if (!key) { toast('No key to copy', 'warn'); return; }
+    var ok = await copyText(key);
+    if (!ok) toast('Could not copy key', 'err');
+  }
+
+  function formValue(id) {
+    var el = document.getElementById(id);
+    if (!el) return '';
+    return el.value == null ? '' : String(el.value);
+  }
+
+  /* ==========================================================================
+     Settings — validation, drafts, serialization
+     ========================================================================== */
+  function scopeDef(id) {
+    for (var i = 0; i < SCOPE_DEFS.length; i++) {
+      if (SCOPE_DEFS[i].id === id) return SCOPE_DEFS[i];
+    }
+    return SCOPE_DEFS[0];
+  }
+
+  function getSettingsStatus() {
+    if (st.settings.status) return st.settings.status;
+    if (st.overview.statusLoaded) return { framework: st.overview.framework, apps: st.overview.apps };
+    return null;
+  }
+
+  function settingsScopeMeta(id) {
+    var def = scopeDef(id);
+    var status = getSettingsStatus();
+    if (id === 'framework') {
+      if (!status) {
+        return {
+          id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc,
+          statusLabel: st.settings.metaError ? 'Unknown' : 'Checking', stCls: 'off', version: '—'
+        };
+      }
+      return {
+        id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc,
+        statusLabel: 'Running', stCls: 'ok', version: status.framework ? str(status.framework) : '—'
+      };
+    }
+    if (!status) {
+      return {
+        id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc,
+        statusLabel: st.settings.metaError ? 'Unknown' : 'Checking', stCls: 'off', version: '—'
+      };
+    }
+    var app = (status.apps || []).find(function (a) { return str(a.name) === id; });
+    if (!app) {
+      return {
+        id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc,
+        statusLabel: 'Not registered', stCls: 'off', version: '—'
+      };
+    }
+    var info = appStatusInfo(app.status);
+    return {
+      id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc,
+      statusLabel: info.label, stCls: info.cls, version: app.version ? str(app.version) : '—'
+    };
+  }
+
+  function metaVersionHtml(version) {
+    if (!version || version === '—') return '<span class="scope-ver">—</span>';
+    return '<span class="scope-ver">v' + esc(version) + '</span>';
+  }
+
+  function parseConfigJson(v) {
+    if (typeof v === 'string') {
+      try { v = JSON.parse(v); } catch (e) { return null; }
+    }
+    return isPlainObject(v) ? v : null;
+  }
+
+  function frameworkDraftFromConfig(cfg) {
+    cfg = isPlainObject(cfg) ? cfg : {};
+    return {
+      http_addr: cfg.http_addr != null ? String(cfg.http_addr) : '',
+      web_root: cfg.web_root != null ? String(cfg.web_root) : '',
+      log_level: cfg.log_level != null ? String(cfg.log_level) : 'info',
+      http_token: '',
+      token_clear: false,
+      token_set: !!cfg.http_token_set
+    };
+  }
+
+  function initScopeDraft(scope, raw) {
+    var cfg = isPlainObject(raw) ? raw : {};
+    if (scope === 'framework') return frameworkDraftFromConfig(cfg);
+    if (scope === 'filesync') {
+      return {
+        mode: cfg.mode === 'client' ? 'client' : (cfg.mode === 'server' || cfg.mode == null ? 'server' : String(cfg.mode)),
+        bind_addr: cfg.bind_addr != null ? String(cfg.bind_addr) : '',
+        exclude_patterns: arrToLines(cfg.exclude_patterns),
+        exclude_regex: arrToLines(cfg.exclude_regex),
+        trash_expiry_days: cfg.trash_expiry_days != null ? String(cfg.trash_expiry_days) : '0',
+        full_scan_interval_secs: cfg.full_scan_interval_secs != null ? String(cfg.full_scan_interval_secs) : '3600'
+      };
+    }
+    if (scope === 'filebrowser') {
+      return {
+        root: cfg.root != null ? String(cfg.root) : '',
+        max_upload_mb: cfg.max_upload_mb != null ? String(cfg.max_upload_mb) : '200',
+        allow_delete: typeof cfg.allow_delete === 'boolean' ? cfg.allow_delete : true
+      };
+    }
+    var shareId = cfg.share_id != null ? String(cfg.share_id) : '';
+    return {
+      storage_mode: trim(shareId) ? 'share' : 'cloud',
+      share_id: shareId,
+      folder: cfg.folder != null ? String(cfg.folder) : 'Notes',
+      max_note_bytes: cfg.max_note_bytes != null ? String(cfg.max_note_bytes) : '1000000'
+    };
+  }
+
+  function normalizeDraft(scope, d) {
+    if (!d) return d;
+    if (scope === 'framework') {
+      return {
+        http_addr: trim(d.http_addr),
+        web_root: trim(d.web_root),
+        log_level: trim(d.log_level),
+        http_token: d.http_token == null ? '' : String(d.http_token),
+        token_clear: !!d.token_clear,
+        token_set: !!d.token_set
+      };
+    }
+    if (scope === 'filesync') {
+      return {
+        mode: trim(d.mode),
+        bind_addr: trim(d.bind_addr),
+        exclude_patterns: cleanLines(d.exclude_patterns),
+        exclude_regex: cleanLines(d.exclude_regex),
+        trash_expiry_days: trim(d.trash_expiry_days),
+        full_scan_interval_secs: trim(d.full_scan_interval_secs)
+      };
+    }
+    if (scope === 'filebrowser') {
+      return {
+        root: trim(d.root),
+        max_upload_mb: trim(d.max_upload_mb),
+        allow_delete: !!d.allow_delete
+      };
+    }
+    return {
+      storage_mode: trim(d.storage_mode),
+      share_id: trim(d.storage_mode) === 'share' ? trim(d.share_id) : '',
+      folder: trim(d.folder),
+      max_note_bytes: trim(d.max_note_bytes)
+    };
+  }
+
+  function validateSettings(scope, draft) {
+    var e = {};
+    var d = draft || {};
+    if (scope === 'framework') {
+      var addr = trim(d.http_addr);
+      if (!addr) e.http_addr = 'HTTP listen address is required.';
+      else if (!isValidHostPort(addr)) e.http_addr = 'Enter a valid host:port, e.g. 0.0.0.0:9000.';
+      var webRoot = trim(d.web_root);
+      if (CONTROL_RE.test(str(d.web_root)) || CONTROL_RE.test(webRoot)) e.web_root = 'Web root must not contain control characters or newlines.';
+      if (['trace', 'debug', 'info', 'warn', 'error'].indexOf(trim(d.log_level)) === -1) e.log_level = 'Choose trace, debug, info, warn, or error.';
+      var token = d.http_token == null ? '' : String(d.http_token);
+      if (token && (CONTROL_RE.test(token) || /[\r\n]/.test(token))) e.http_token = 'Token must not contain control characters or newlines.';
+    } else if (scope === 'filesync') {
+      if (['server', 'client'].indexOf(trim(d.mode)) === -1) e.mode = 'Choose server or client.';
+      if (trim(d.mode) === 'server') {
+        var bind = trim(d.bind_addr);
+        if (!bind) e.bind_addr = 'Bind address is required in server mode.';
+        else if (!isValidHostPort(bind)) e.bind_addr = 'Enter a valid host:port, e.g. 0.0.0.0:7878.';
+      }
+      if (!isWholeNumber(d.trash_expiry_days) || Number(trim(d.trash_expiry_days)) < 0) e.trash_expiry_days = 'Enter a whole number of days (0 or more).';
+      if (!isPositiveWhole(d.full_scan_interval_secs)) e.full_scan_interval_secs = 'Enter a whole number of seconds greater than 0.';
+    } else if (scope === 'filebrowser') {
+      var root = trim(d.root);
+      if (!root) e.root = 'Root directory is required.';
+      else if (root.charAt(0) !== '/') e.root = 'Root must be an absolute path starting with /.';
+      else if (CONTROL_RE.test(root)) e.root = 'Root must not contain control characters or newlines.';
+      if (!isPositiveWhole(d.max_upload_mb)) e.max_upload_mb = 'Enter a whole number greater than 0.';
+    } else if (scope === 'notes') {
+      var mode = trim(d.storage_mode);
+      if (['cloud', 'share'].indexOf(mode) === -1) e.storage_mode = 'Choose Cloud or Share-backed.';
+      if (mode === 'share') {
+        if (!trim(d.share_id)) e.share_id = 'Choose a share for Share-backed notes.';
+        var folder = trim(d.folder);
+        if (folder) {
+          if (folder.charAt(0) === '/') e.folder = 'Enter a path relative to the share root.';
+          else if (folder.split('/').indexOf('..') !== -1) e.folder = 'Enter a path relative to the share root.';
+          else if (folder.split('/').indexOf('.bh_filesync') !== -1) e.folder = 'Folder must not reference .bh_filesync.';
+          else if (CONTROL_RE.test(folder)) e.folder = 'Folder must not contain control characters or newlines.';
+        }
+      }
+      if (!isPositiveWhole(d.max_note_bytes)) e.max_note_bytes = 'Enter a whole number greater than 0.';
+    }
+    return e;
+  }
+
+  function settingsDirty(scope) {
+    var s = st.settings.scopes[scope];
+    if (!s || !s.saved || !s.draft) return false;
+    var a = normalizeDraft(scope, s.draft);
+    var b = normalizeDraft(scope, s.saved);
+    if (scope === 'framework') {
+      if (a.http_addr !== b.http_addr || a.web_root !== b.web_root || a.log_level !== b.log_level) return true;
+      if (a.http_token !== '') return true;
+      if (a.token_clear && b.token_set) return true;
+      return false;
+    }
+    return JSON.stringify(a) !== JSON.stringify(b);
+  }
+
+  function settingsHelp(scope, field) {
+    var s = st.settings.scopes[scope];
+    var d = s && s.draft ? s.draft : {};
+    if (scope === 'filesync' && field === 'bind_addr') {
+      return trim(d.mode) === 'client' ? 'Ignored in client mode — the client connects out to a server.' : SETTINGS_HELP['filesync.bind_addr'];
+    }
+    if (scope === 'notes' && field === 'storage_mode') {
+      return trim(d.storage_mode) === 'share'
+        ? 'Notes are stored under the selected share and folder.'
+        : 'Notes are kept in <code>notes.json</code> next to <code>config.toml</code>.';
+    }
+    if (scope === 'notes' && field === 'share_id') {
+      return trim(d.storage_mode) === 'share' ? SETTINGS_HELP['notes.share_id'] : 'Only used with Share-backed storage. Ignored in Cloud mode.';
+    }
+    if (scope === 'notes' && field === 'folder') {
+      return trim(d.storage_mode) === 'share' ? SETTINGS_HELP['notes.folder'] : 'Only used with Share-backed storage. Ignored in Cloud mode.';
+    }
+    return SETTINGS_HELP[scope + '.' + field] || '';
+  }
+
+  /* ---------- TOML serialization (adapted from the proven dashboard serializer) ---------- */
+
+  function tomlString(s) {
+    var out = '"';
+    var strVal = String(s);
+    for (var i = 0; i < strVal.length; i++) {
+      var ch = strVal.charAt(i);
+      var code = strVal.charCodeAt(i);
+      if (ch === '\\') out += '\\\\';
+      else if (ch === '"') out += '\\"';
+      else if (ch === '\n') out += '\\n';
+      else if (ch === '\r') out += '\\r';
+      else if (ch === '\t') out += '\\t';
+      else if (ch === '\b') out += '\\b';
+      else if (ch === '\f') out += '\\f';
+      else if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) out += '\\u' + code.toString(16).padStart(4, '0');
+      else out += ch;
+    }
+    return out + '"';
+  }
+
+  function tomlKey(k) {
+    return /^[A-Za-z0-9_-]+$/.test(String(k)) ? String(k) : tomlString(k);
+  }
+
+  function tomlInlineValue(v) {
+    if (typeof v === 'string') return tomlString(v);
+    if (typeof v === 'boolean') return v ? 'true' : 'false';
+    if (typeof v === 'number') {
+      if (!isFinite(v)) return null;
+      if (Number.isInteger(v)) return String(v === 0 ? 0 : v);
+      return String(v);
+    }
+    if (Array.isArray(v)) {
+      var parts = [];
+      for (var i = 0; i < v.length; i++) {
+        var s = tomlInlineValue(v[i]);
+        if (s !== null) parts.push(s);
+      }
+      return '[' + parts.join(', ') + ']';
+    }
+    if (isPlainObject(v)) {
+      var entries = [];
+      Object.keys(v).forEach(function (k) {
+        var val = v[k];
+        var out = tomlInlineValue(val);
+        if (out !== null && out !== undefined) entries.push(tomlKey(k) + ' = ' + out);
+      });
+      return '{ ' + entries.join(', ') + ' }';
+    }
+    return null;
+  }
+
+  function tomlArrayLines(arr) {
+    var parts = [];
+    for (var i = 0; i < arr.length; i++) {
+      var s = tomlInlineValue(arr[i]);
+      if (s !== null && s !== undefined) parts.push(s);
+    }
+    if (!parts.length) return '[]';
+    var inline = '[' + parts.join(', ') + ']';
+    if (inline.length <= 76) return inline;
+    return '[\n' + parts.map(function (p, idx) {
+      return '  ' + p + (idx < parts.length - 1 ? ',' : '');
+    }).join('\n') + '\n]';
+  }
+
+  function tomlWriteTableBodyLines(lines, obj) {
+    Object.keys(obj).forEach(function (k) {
+      var v = obj[k];
+      if (v === undefined || v === null) return;
+      if (isPlainObject(v)) {
+        var rendered = tomlInlineValue(v);
+        if (rendered !== null && rendered !== undefined) lines.push(tomlKey(k) + ' = ' + rendered);
+        return;
+      }
+      if (Array.isArray(v) && v.length && v.every(isPlainObject)) {
+        var renderedArr = tomlInlineValue(v);
+        if (renderedArr !== null && renderedArr !== undefined) lines.push(tomlKey(k) + ' = ' + renderedArr);
+        return;
+      }
+      var val = Array.isArray(v) ? tomlArrayLines(v) : tomlInlineValue(v);
+      if (val !== null && val !== undefined) lines.push(tomlKey(k) + ' = ' + val);
+    });
+  }
+
+  function tomlWriteArrayTable(lines, path, rows) {
+    rows.forEach(function (row) {
+      if (!isPlainObject(row)) return;
+      lines.push('[[' + path.map(tomlKey).join('.') + ']]');
+      tomlWriteTableBodyLines(lines, row);
+    });
+  }
+
+  function tomlWriteTable(lines, path, obj) {
+    lines.push('[' + path.map(tomlKey).join('.') + ']');
+    var subs = [];
+    var arrs = [];
+    Object.keys(obj).forEach(function (k) {
+      var v = obj[k];
+      if (v === undefined || v === null) return;
+      if (isPlainObject(v)) { subs.push([k, v]); return; }
+      if (Array.isArray(v) && v.length && v.every(isPlainObject)) { arrs.push([k, v]); return; }
+      var rendered = Array.isArray(v) ? tomlArrayLines(v) : tomlInlineValue(v);
+      if (rendered !== null && rendered !== undefined) lines.push(tomlKey(k) + ' = ' + rendered);
+    });
+    subs.forEach(function (item) {
+      lines.push('');
+      tomlWriteTable(lines, path.concat([item[0]]), item[1]);
+    });
+    arrs.forEach(function (item) {
+      lines.push('');
+      tomlWriteArrayTable(lines, path.concat([item[0]]), item[1]);
+    });
+  }
+
+  function serializeWithExtra(knownObj, shareRows, extra) {
+    var rootEntries = [];
+    Object.keys(knownObj).forEach(function (k) {
+      var v = knownObj[k];
+      if (v !== undefined && v !== null) rootEntries.push([k, v]);
+    });
+    var extraTables = [];
+    var extraArrayTables = [];
+    var extraRoot = isPlainObject(extra) ? extra : {};
+    Object.keys(extraRoot).forEach(function (k) {
+      if (Object.prototype.hasOwnProperty.call(knownObj, k)) return;
+      var v = extraRoot[k];
+      if (v === null || v === undefined) return;
+      if (isPlainObject(v)) { extraTables.push([k, v]); return; }
+      if (Array.isArray(v) && v.length && v.every(isPlainObject)) { extraArrayTables.push([k, v]); return; }
+      rootEntries.push([k, v]);
+    });
+
+    var lines = [];
+    rootEntries.forEach(function (entry) {
+      var k = entry[0];
+      var v = entry[1];
+      var rendered = Array.isArray(v) ? tomlArrayLines(v) : tomlInlineValue(v);
+      if (rendered !== null && rendered !== undefined) lines.push(tomlKey(k) + ' = ' + rendered);
+    });
+    if (shareRows && shareRows.length) {
+      if (lines.length) lines.push('');
+      shareRows.forEach(function (row, idx) {
+        if (idx > 0) lines.push('');
+        lines.push('[[shares]]');
+        tomlWriteTableBodyLines(lines, row);
+      });
+    }
+    extraArrayTables.forEach(function (entry) {
+      if (lines.length) lines.push('');
+      tomlWriteArrayTable(lines, [entry[0]], entry[1]);
+    });
+    extraTables.forEach(function (entry) {
+      if (lines.length) lines.push('');
+      tomlWriteTable(lines, [entry[0]], entry[1]);
+    });
+    return lines.join('\n') + (lines.length ? '\n' : '');
+  }
+
+  function buildAppToml(scope, draft, rawConfig) {
+    var raw = isPlainObject(rawConfig) ? rawConfig : {};
+    var norm = normalizeDraft(scope, draft);
+    var knownKeys;
+    var knownObj = {};
+    if (scope === 'filesync') {
+      knownKeys = ['mode', 'bind_addr', 'shares', 'exclude_patterns', 'exclude_regex', 'trash_expiry_days', 'full_scan_interval_secs'];
+      knownObj.mode = norm.mode === 'client' ? 'client' : 'server';
+      if (knownObj.mode === 'server' && norm.bind_addr) knownObj.bind_addr = norm.bind_addr;
+      var patterns = linesToArray(norm.exclude_patterns);
+      if (patterns.length) knownObj.exclude_patterns = patterns;
+      var regexes = linesToArray(norm.exclude_regex);
+      if (regexes.length) knownObj.exclude_regex = regexes;
+      if (isWholeNumber(norm.trash_expiry_days)) knownObj.trash_expiry_days = Number(norm.trash_expiry_days);
+      if (isPositiveWhole(norm.full_scan_interval_secs)) knownObj.full_scan_interval_secs = Number(norm.full_scan_interval_secs);
+    } else if (scope === 'filebrowser') {
+      knownKeys = ['root', 'max_upload_mb', 'allow_delete'];
+      if (norm.root) knownObj.root = norm.root;
+      if (isPositiveWhole(norm.max_upload_mb)) knownObj.max_upload_mb = Number(norm.max_upload_mb);
+      knownObj.allow_delete = !!norm.allow_delete;
+    } else if (scope === 'notes') {
+      knownKeys = ['share_id', 'folder', 'max_note_bytes'];
+      if (norm.storage_mode === 'share') {
+        if (norm.share_id) knownObj.share_id = norm.share_id;
+        knownObj.folder = norm.folder;
+      }
+      if (isPositiveWhole(norm.max_note_bytes)) knownObj.max_note_bytes = Number(norm.max_note_bytes);
+    } else {
+      return '';
+    }
+
+    var extra = {};
+    Object.keys(raw).forEach(function (k) {
+      if (knownKeys.indexOf(k) === -1 && !(scope === 'filesync' && k === 'shares')) extra[k] = cloneJson(raw[k]);
+    });
+    var shareRows = [];
+    if (scope === 'filesync' && Array.isArray(raw.shares)) {
+      shareRows = raw.shares.filter(isPlainObject).map(function (row) { return cloneJson(row); });
+    }
+    return serializeWithExtra(knownObj, shareRows, extra);
+  }
+
+  /* ---------- Settings meta / scope loading ---------- */
+  function isSettingsActive() {
+    return !!(st.active && st.tab === 'settings' && st.host && st.host.isConnected);
+  }
+
+  async function ensureSettingsMeta(force) {
+    var m = st.settings;
+    if (m.metaLoading) return;
+    if (m.metaLoaded && !force && !m.metaError && !m.sharesError) return;
+    m.metaLoading = true;
+    if (isSettingsActive()) {
+      updateSettingsHead();
+      updateSettingsNav();
+    }
+    var seq = st.seq;
+    var results = await Promise.all([
+      apiCall('GET', '/api/core/status'),
+      apiCall('GET', '/api/core/shares')
+    ]);
+    var statusRes = results[0];
+    var sharesRes = results[1];
+
+    if (statusRes.ok && statusRes.data) {
+      m.status = {
+        framework: str(statusRes.data.framework),
+        apps: Array.isArray(statusRes.data.apps) ? statusRes.data.apps : []
+      };
+      m.metaError = '';
+    } else {
+      m.metaError = errorText(statusRes);
+    }
+    if (sharesRes.ok && sharesRes.data) {
+      m.shares = Array.isArray(sharesRes.data.shares) ? sharesRes.data.shares : [];
+      m.sharesError = '';
+    } else {
+      m.sharesError = errorText(sharesRes);
+    }
+    m.metaLoaded = true;
+    m.metaLoading = false;
+
+    if (st.seq === seq && isSettingsActive()) {
+      updateSettingsNav();
+      updateSettingsHead();
+      updateNotesShareSelect();
+    } else if (isSettingsActive()) {
+      updateSettingsNav();
+      updateSettingsHead();
+      updateNotesShareSelect();
+    }
+  }
+
+  async function ensureScope(scope, force) {
+    var s = st.settings.scopes[scope];
+    if (!s) return;
+    if (s.loading) return;
+    if (s.loaded && !force) return;
+    s.loading = true;
+    s.error = '';
+    if (isSettingsActive() && st.settings.scope === scope) renderSettings();
+
+    if (scope === 'framework') {
+      var res = await apiCall('GET', '/api/core/framework/config');
+      s.loading = false;
+      if (res.ok && res.data && isPlainObject(res.data.config)) {
+        var cfg = cloneJson(res.data.config);
+        s.raw = cfg;
+        var d = frameworkDraftFromConfig(cfg);
+        s.saved = cloneJson(d);
+        s.draft = cloneJson(d);
+        s.loaded = true;
+        s.error = '';
+        s.saveError = '';
+      } else {
+        s.loaded = false;
+        s.error = res.ok ? 'Unexpected framework config response.' : res.error;
+      }
+    } else {
+      var r = await apiCall('GET', '/api/core/apps/' + encodeURIComponent(scope));
+      s.loading = false;
+      if (r.ok && r.data) {
+        var rawCfg = parseConfigJson(r.data.config_json);
+        if (!rawCfg) {
+          s.loaded = false;
+          s.error = 'The app returned an unreadable configuration.';
+        } else {
+          s.raw = cloneJson(rawCfg);
+          var draft = initScopeDraft(scope, rawCfg);
+          s.saved = cloneJson(draft);
+          s.draft = cloneJson(draft);
+          s.loaded = true;
+          s.error = '';
+          s.saveError = '';
+          updateMetaAppFromInfo(r.data);
+        }
+      } else {
+        s.loaded = false;
+        s.error = errorText(r);
+      }
+    }
+
+    if (isSettingsActive()) {
+      if (st.settings.scope === scope) renderSettings();
+      else updateSettingsNav();
+    }
+  }
+
+  function updateMetaAppFromInfo(info) {
+    if (!info || !info.name) return;
+    var m = st.settings.status;
+    if (!m || !Array.isArray(m.apps)) return;
+    var idx = -1;
+    for (var i = 0; i < m.apps.length; i++) {
+      if (str(m.apps[i].name) === str(info.name)) { idx = i; break; }
+    }
+    var row = idx >= 0 ? m.apps[idx] : { name: info.name };
+    ['version', 'description', 'status', 'status_detail', 'uptime_secs', 'http_prefix', 'ui_prefix', 'nav_label', 'nav_icon', 'show_in_nav'].forEach(function (k) {
+      if (info[k] !== undefined) row[k] = info[k];
+    });
+    if (idx >= 0) m.apps[idx] = row;
+    else m.apps.push(row);
+  }
+
+  /* ---------- Settings markup ---------- */
+  function sRow(scope, field, label, helperHtml, controlHtml, opts) {
+    opts = opts || {};
+    var key = opts.labelledBy
+      ? '<span class="set-key mono" id="' + opts.labelledBy + '">' + esc(label) + '</span>'
+      : '<label class="set-key mono" for="set-' + scope + '-' + field + '">' + esc(label) + '</label>';
+    return '<div class="set-row' + (opts.rowCls ? ' ' + opts.rowCls : '') + '" data-set-row="' + esc(field) + '">' +
+      '<div class="set-label"><div class="set-key-row">' + key + (opts.tag ? '<span class="set-mini">' + esc(opts.tag) + '</span>' : '') + '</div>' +
+        '<p class="set-help" id="help-' + scope + '-' + field + '">' + helperHtml + '</p></div>' +
+      '<div class="set-control' + (opts.ctrlCls ? ' ' + opts.ctrlCls : '') + '">' + controlHtml +
+        '<p class="set-err" id="err-' + scope + '-' + field + '" role="alert" hidden></p></div>' +
+    '</div>';
+  }
+
+  function sInput(scope, field, val, opts) {
+    opts = opts || {};
+    var type = opts.type || 'text';
+    return '<input class="inp set-inp" id="set-' + scope + '-' + field + '" data-ops-setting="' + esc(field) + '" type="' + type + '" value="' + esc(val == null ? '' : val) + '"' +
+      (opts.placeholder ? ' placeholder="' + esc(opts.placeholder) + '"' : '') +
+      (opts.min !== undefined ? ' min="' + opts.min + '"' : '') +
+      (opts.step !== undefined ? ' step="' + opts.step + '"' : '') +
+      (opts.inputmode ? ' inputmode="' + opts.inputmode + '"' : '') +
+      ' autocomplete="' + (opts.autocomplete || 'off') + '"' + (type === 'password' ? '' : ' spellcheck="false"') +
+      (opts.disabled ? ' disabled' : '') +
+      ' aria-describedby="help-' + scope + '-' + field + ' err-' + scope + '-' + field + '">';
+  }
+
+  function sSelect(scope, field, val, options, opts) {
+    opts = opts || {};
+    return '<select class="inp set-select" id="set-' + scope + '-' + field + '" data-ops-setting="' + esc(field) + '"' +
+      (opts.disabled ? ' disabled' : '') + ' aria-describedby="help-' + scope + '-' + field + ' err-' + scope + '-' + field + '">' +
+      options.map(function (o) {
+        return '<option value="' + esc(o[0]) + '"' + (String(val) === String(o[0]) ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
+      }).join('') +
+    '</select>';
+  }
+
+  function sTextarea(scope, field, val, cls, rows) {
+    return '<textarea class="inp set-inp set-textarea ' + cls + '" id="set-' + scope + '-' + field + '" data-ops-setting="' + esc(field) + '" rows="' + rows + '" spellcheck="false" autocomplete="off" aria-describedby="help-' + scope + '-' + field + ' err-' + scope + '-' + field + '">' + esc(val == null ? '' : val) + '</textarea>';
+  }
+
+  function shareOptions(current) {
+    var out = [['', 'Select a share…']];
+    var list = Array.isArray(st.settings.shares) ? st.settings.shares : [];
+    list.forEach(function (s) {
+      var id = str(s.id || s.share_id);
+      if (!id) return;
+      var name = str(s.name);
+      var label = name ? (name !== id ? name + ' (' + id + ')' : name) : id;
+      out.push([id, label]);
+    });
+    if (current && !out.some(function (o) { return String(o[0]) === String(current); })) {
+      out.push([current, current + ' (not found)']);
+    }
+    return out;
+  }
+
+  function shareOptionsHtml(current) {
+    return shareOptions(current).map(function (o) {
+      return '<option value="' + esc(o[0]) + '"' + (String(current) === String(o[0]) ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
+    }).join('');
+  }
+
+  function settingsFieldsHtml(scope) {
+    var s = st.settings.scopes[scope];
+    var d = s.draft;
+    if (scope === 'framework') {
+      var tokenPh = (s.saved && s.saved.token_set) ? 'Set — leave blank to keep' : 'Not set — disabled';
+      var tokenCtl = sInput('framework', 'http_token', d.http_token, { type: 'password', placeholder: tokenPh, autocomplete: 'new-password' });
+      if (s.saved && s.saved.token_set) {
+        tokenCtl += '<label class="bh-ops-check" for="set-framework-token_clear"><input class="cb" type="checkbox" id="set-framework-token_clear" data-ops-setting="token_clear"' + (d.token_clear ? ' checked' : '') + '><span>Clear stored token on save</span></label>';
+      }
+      return sRow('framework', 'http_addr', 'http_addr', settingsHelp('framework', 'http_addr'), sInput('framework', 'http_addr', d.http_addr, { placeholder: '0.0.0.0:9000' }), { tag: 'restart', ctrlCls: 'is-mid' }) +
+        sRow('framework', 'web_root', 'web_root', settingsHelp('framework', 'web_root'), sInput('framework', 'web_root', d.web_root, { placeholder: 'Built-in portal (embedded)' }), { ctrlCls: 'is-mid' }) +
+        sRow('framework', 'log_level', 'log_level', settingsHelp('framework', 'log_level'), sSelect('framework', 'log_level', d.log_level, [['trace', 'trace'], ['debug', 'debug'], ['info', 'info'], ['warn', 'warn'], ['error', 'error']]), { ctrlCls: 'is-narrow' }) +
+        sRow('framework', 'http_token', 'http_token', settingsHelp('framework', 'http_token'), tokenCtl);
+    }
+    if (scope === 'filesync') {
+      var client = trim(d.mode) === 'client';
+      return sRow('filesync', 'mode', 'mode', settingsHelp('filesync', 'mode'), sSelect('filesync', 'mode', d.mode, [['server', 'server'], ['client', 'client']]), { ctrlCls: 'is-narrow' }) +
+        sRow('filesync', 'bind_addr', 'bind_addr', settingsHelp('filesync', 'bind_addr'), sInput('filesync', 'bind_addr', d.bind_addr, { placeholder: '0.0.0.0:7878', disabled: client }), { ctrlCls: 'is-mid', rowCls: client ? 'is-disabled' : '' }) +
+        sRow('filesync', 'exclude_patterns', 'exclude_patterns', settingsHelp('filesync', 'exclude_patterns'), sTextarea('filesync', 'exclude_patterns', d.exclude_patterns, 'set-patterns', 8)) +
+        sRow('filesync', 'exclude_regex', 'exclude_regex', settingsHelp('filesync', 'exclude_regex'), sTextarea('filesync', 'exclude_regex', d.exclude_regex, 'set-regex', 3)) +
+        sRow('filesync', 'trash_expiry_days', 'trash_expiry_days', settingsHelp('filesync', 'trash_expiry_days'), sInput('filesync', 'trash_expiry_days', d.trash_expiry_days, { type: 'number', min: 0, step: 1, inputmode: 'numeric' }), { ctrlCls: 'is-narrow' }) +
+        sRow('filesync', 'full_scan_interval_secs', 'full_scan_interval_secs', settingsHelp('filesync', 'full_scan_interval_secs'), sInput('filesync', 'full_scan_interval_secs', d.full_scan_interval_secs, { type: 'number', min: 1, step: 1, inputmode: 'numeric' }), { ctrlCls: 'is-narrow' });
+    }
+    if (scope === 'filebrowser') {
+      var sw = '<button class="set-switch" type="button" role="switch" id="set-filebrowser-allow_delete" data-ops-action="settings-toggle" data-field="allow_delete" aria-checked="' + (d.allow_delete ? 'true' : 'false') + '" aria-labelledby="lbl-filebrowser-allow_delete" aria-describedby="help-filebrowser-allow_delete">' +
+        '<span class="set-switch-track" aria-hidden="true"><span class="set-switch-thumb"></span></span>' +
+        '<span class="set-switch-text">' + (d.allow_delete ? 'On' : 'Off') + '</span></button>';
+      return sRow('filebrowser', 'root', 'root', settingsHelp('filebrowser', 'root'), sInput('filebrowser', 'root', d.root, { placeholder: '/srv/bytehive/data' }), { ctrlCls: 'is-mid' }) +
+        sRow('filebrowser', 'max_upload_mb', 'max_upload_mb', settingsHelp('filebrowser', 'max_upload_mb'), sInput('filebrowser', 'max_upload_mb', d.max_upload_mb, { type: 'number', min: 1, step: 1, inputmode: 'numeric' }), { ctrlCls: 'is-narrow' }) +
+        sRow('filebrowser', 'allow_delete', 'allow_delete', settingsHelp('filebrowser', 'allow_delete'), sw, { labelledBy: 'lbl-filebrowser-allow_delete' });
+    }
+    var cloud = trim(d.storage_mode) === 'cloud';
+    var seg = '<div class="seg set-seg" role="group" id="set-notes-storage_mode" aria-labelledby="lbl-notes-storage_mode" aria-describedby="help-notes-storage_mode">' +
+      '<button class="seg-btn" type="button" data-ops-action="settings-storage" data-value="cloud" aria-pressed="' + (cloud ? 'true' : 'false') + '">Cloud (local JSON)</button>' +
+      '<button class="seg-btn" type="button" data-ops-action="settings-storage" data-value="share" aria-pressed="' + (cloud ? 'false' : 'true') + '">Share-backed</button>' +
+    '</div>';
+    return sRow('notes', 'storage_mode', 'storage_mode', settingsHelp('notes', 'storage_mode'), seg, { labelledBy: 'lbl-notes-storage_mode', ctrlCls: 'is-mid' }) +
+      sRow('notes', 'share_id', 'share_id', settingsHelp('notes', 'share_id'), sSelect('notes', 'share_id', d.share_id, shareOptions(d.share_id), { disabled: cloud }), { ctrlCls: 'is-narrow', rowCls: cloud ? 'is-disabled' : '' }) +
+      sRow('notes', 'folder', 'folder', settingsHelp('notes', 'folder'), sInput('notes', 'folder', d.folder, { placeholder: 'Notes', disabled: cloud }), { ctrlCls: 'is-mid', rowCls: cloud ? 'is-disabled' : '' }) +
+      sRow('notes', 'max_note_bytes', 'max_note_bytes', settingsHelp('notes', 'max_note_bytes'), sInput('notes', 'max_note_bytes', d.max_note_bytes, { type: 'number', min: 1, step: 1, inputmode: 'numeric' }), { ctrlCls: 'is-narrow' });
+  }
+
+  function settingsFootInnerHtml(scope) {
+    var s = st.settings.scopes[scope];
+    var dirty = settingsDirty(scope);
+    var errors = validateSettings(scope, s.draft);
+    var invalid = Object.keys(errors).length > 0;
+    var notice = !!s.notice;
+    var saving = !!st.settings.saving;
+    var left = '';
+    if (s.saveError) left += '<span class="set-state-note err" role="alert">' + esc(s.saveError) + '</span>';
+    if (dirty) {
+      left += '<span class="set-state dirty"><i class="set-state-dot" aria-hidden="true"></i>Unsaved changes</span>';
+      left += invalid
+        ? '<span class="set-state-note err">Resolve errors before saving.</span>'
+        : (s.saveError ? '' : '<span class="set-state-note">Kept while you switch scopes.</span>');
+    } else if (notice) {
+      left += '<span class="set-state">' + ic('check') + 'Saved</span>';
+      left += '<span class="set-state-note">Saved to config.toml · restart ' + esc(RESTART_LABEL[scope]) + ' to apply</span>';
+    } else {
+      left += '<span class="set-state">' + ic('check') + 'Saved</span><span class="set-state-note">Matches config.toml</span>';
+    }
+    return '<div class="set-foot-status" id="settingsFootStatus">' + left + '</div>' +
+      '<div class="set-foot-acts">' +
+        '<button class="btn btn-secondary" type="button" id="settingsDiscard" data-ops-action="settings-discard"' + ((dirty && !saving) ? '' : ' disabled') + '>Discard</button>' +
+        '<button class="btn btn-primary" type="button" id="settingsSave" data-ops-action="settings-save"' + ((dirty && !invalid && !saving) ? '' : ' disabled') + '>' + (saving ? 'Saving…' : 'Save changes') + '</button>' +
+      '</div>';
+  }
+
+  function settingsScopeItemHtml(def) {
+    var meta = settingsScopeMeta(def.id);
+    var on = st.settings.scope === def.id;
+    var dirty = settingsDirty(def.id);
+    return '<button class="scope-item' + (on ? ' active' : '') + '" type="button" data-ops-action="settings-scope" data-scope="' + esc(def.id) + '"' + (on ? ' aria-current="true"' : '') + '>' +
+      '<span class="scope-top"><span class="scope-name">' + esc(def.label) + '</span>' +
+        '<span class="scope-dirty-wrap"' + (dirty ? '' : ' hidden') + '><i class="scope-dirty" aria-hidden="true"></i><span class="sr">unsaved changes</span></span>' +
+      '</span>' +
+      '<span class="scope-tag">' + esc(def.tag) + '</span>' +
+      '<span class="scope-meta"><span class="st ' + meta.stCls + '"><i class="dot ' + meta.stCls + '"></i>' + esc(meta.statusLabel) + '</span>' +
+        metaVersionHtml(meta.version) +
+        (def.web ? '<span class="scope-web">web app</span>' : '') +
+      '</span>' +
+    '</button>';
+  }
+
+  function settingsScopeNavHtml() {
+    return SCOPE_DEFS.map(settingsScopeItemHtml).join('');
+  }
+
+  function settingsHeadInnerHtml(scope) {
+    var meta = settingsScopeMeta(scope);
+    var s = st.settings.scopes[scope];
+    var problems = [];
+    if (st.settings.metaError) problems.push('Status: ' + st.settings.metaError);
+    if (scope === 'notes' && st.settings.sharesError) problems.push('Shares: ' + st.settings.sharesError);
+    var errHtml = problems.length
+      ? '<p class="set-err" role="alert">' + esc(problems.join(' · ')) + ' <button class="tt" type="button" data-ops-action="settings-retry-meta">Retry</button></p>'
+      : '';
+    return '<div>' +
+      '<div class="set-title-row"><h2 id="settingsScopeTitle">' + esc(meta.label) + '</h2>' +
+        '<span class="set-tag">' + esc(meta.tag) + '</span>' +
+        '<span class="st ' + meta.stCls + '"><i class="dot ' + meta.stCls + '"></i>' + esc(meta.statusLabel) + '</span>' +
+        metaVersionHtml(meta.version) +
+      '</div>' +
+      '<p class="set-desc">' + esc(meta.desc) + '</p>' +
+      errHtml +
+    '</div>' +
+    '<div class="set-head-side"><span class="pill hold" id="settingsRestartPill"' + (s.notice ? '' : ' hidden') + '>Restart required</span></div>';
+  }
+
+  function settingsPaneBodyHtml(scope) {
+    var s = st.settings.scopes[scope];
+    var def = scopeDef(scope);
+    if (s.loaded && s.draft) {
+      return '<div class="set-form" id="settingsForm">' + settingsFieldsHtml(scope) + '</div>' +
+        '<div class="set-foot" id="settingsFoot">' + settingsFootInnerHtml(scope) + '</div>';
+    }
+    if (s.loading) {
+      return '<div class="set-form" id="settingsFormState">' + emptyHtml('refresh', 'Loading ' + def.label + ' settings…') + '</div>';
+    }
+    if (s.error) {
+      return '<div class="set-form" id="settingsFormState">' +
+        emptyHtml('alert', 'Could not load ' + def.label + ' settings.', s.error,
+          '<button class="btn btn-secondary sm" type="button" data-ops-action="settings-retry" data-scope="' + esc(scope) + '">' + ic('refresh') + 'Retry</button>') +
+        '</div>';
+    }
+    return '<div class="set-form" id="settingsFormState">' + emptyHtml('settings', 'Loading ' + def.label + ' settings…') + '</div>';
+  }
+
+  function settingsHtml() {
+    var scope = st.settings.scope;
+    return '<div class="view-inner view-enter settings-view">' +
+      '<div class="settings-wrap">' +
+        '<aside class="scope-nav" aria-label="Settings scopes">' +
+          '<div class="scope-head"><span class="cap">Scopes</span><span class="mono">' + SCOPE_DEFS.length + '</span></div>' +
+          '<div class="scope-list" id="settingsScopeNav">' + settingsScopeNavHtml() + '</div>' +
+          '<p class="scope-note">Changes are written to <code>config.toml</code>. Restart the scope to apply them.</p>' +
+        '</aside>' +
+        '<section class="settings-pane" aria-labelledby="settingsScopeTitle">' +
+          '<div class="set-head" id="settingsHead">' + settingsHeadInnerHtml(scope) + '</div>' +
+          settingsPaneBodyHtml(scope) +
+        '</section>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function renderSettings() {
+    if (!isSettingsActive()) return;
+    var host = document.getElementById('opsContent');
+    if (!host) return;
+    host.innerHTML = settingsHtml();
+  }
+
+  function updateSettingsNav() {
+    var el = document.getElementById('settingsScopeNav');
+    if (!el) return;
+    var active = document.activeElement;
+    var focusedScope = null;
+    if (active && el.contains(active) && active.getAttribute && active.getAttribute('data-scope')) {
+      focusedScope = active.getAttribute('data-scope');
+    }
+    el.innerHTML = settingsScopeNavHtml();
+    if (focusedScope) {
+      var buttons = el.querySelectorAll('[data-ops-action="settings-scope"]');
+      for (var i = 0; i < buttons.length; i++) {
+        if (buttons[i].getAttribute('data-scope') === focusedScope) {
+          try { buttons[i].focus({ preventScroll: true }); } catch (e) { buttons[i].focus(); }
+          break;
+        }
+      }
+    }
+  }
+
+  function updateSettingsHead() {
+    var el = document.getElementById('settingsHead');
+    if (!el) return;
+    el.innerHTML = settingsHeadInnerHtml(st.settings.scope);
+  }
+
+  function updateNotesShareSelect() {
+    var el = document.getElementById('set-notes-share_id');
+    if (!el) return;
+    var s = st.settings.scopes.notes;
+    if (!s || !s.draft) return;
+    var cur = s.draft.share_id || '';
+    el.innerHTML = shareOptionsHtml(cur);
+    el.value = cur;
+    el.disabled = trim(s.draft.storage_mode) === 'cloud';
+  }
+
+  function refreshSettingsUI() {
+    if (!isSettingsActive()) return;
+    var scope = st.settings.scope;
+    var s = st.settings.scopes[scope];
+    if (!s || !s.draft) return;
+    var form = document.getElementById('settingsForm');
+    if (!form) return;
+    var d = s.draft;
+
+    if (scope === 'filesync') {
+      var bind = document.getElementById('set-filesync-bind_addr');
+      if (bind) {
+        var client = trim(d.mode) === 'client';
+        bind.disabled = client;
+        var bindRow = bind.closest('.set-row');
+        if (bindRow) bindRow.classList.toggle('is-disabled', client);
+      }
+    } else if (scope === 'notes') {
+      var cloud = trim(d.storage_mode) === 'cloud';
+      var shareSel = document.getElementById('set-notes-share_id');
+      var folder = document.getElementById('set-notes-folder');
+      if (shareSel) {
+        shareSel.disabled = cloud;
+        var sr = shareSel.closest('.set-row');
+        if (sr) sr.classList.toggle('is-disabled', cloud);
+      }
+      if (folder) {
+        folder.disabled = cloud;
+        var fr = folder.closest('.set-row');
+        if (fr) fr.classList.toggle('is-disabled', cloud);
+      }
+      var segBtns = form.querySelectorAll('[data-ops-action="settings-storage"]');
+      for (var i = 0; i < segBtns.length; i++) {
+        segBtns[i].setAttribute('aria-pressed', String(segBtns[i].getAttribute('data-value') === trim(d.storage_mode)));
+      }
+    } else if (scope === 'filebrowser') {
+      var sw = document.getElementById('set-filebrowser-allow_delete');
+      if (sw) {
+        sw.setAttribute('aria-checked', String(!!d.allow_delete));
+        var txt = sw.querySelector('.set-switch-text');
+        if (txt) txt.textContent = d.allow_delete ? 'On' : 'Off';
+      }
+    } else if (scope === 'framework') {
+      var clear = document.getElementById('set-framework-token_clear');
+      var tok = document.getElementById('set-framework-http_token');
+      var tokenSet = !!(s.saved && s.saved.token_set);
+      if (clear) clear.checked = !!d.token_clear;
+      if (tok) {
+        tok.disabled = !!d.token_clear;
+        tok.placeholder = d.token_clear && tokenSet ? 'Will clear on save' : (tokenSet ? 'Set — leave blank to keep' : 'Not set — disabled');
+      }
+    }
+
+    var rows = form.querySelectorAll('.set-row');
+    for (var r = 0; r < rows.length; r++) {
+      var row = rows[r];
+      var f = row.getAttribute('data-set-row');
+      if (!f) continue;
+      var help = row.querySelector('.set-help');
+      if (help) help.innerHTML = settingsHelp(scope, f);
+    }
+
+    var errors = validateSettings(scope, d);
+    for (var k = 0; k < rows.length; k++) {
+      var row2 = rows[k];
+      var field = row2.getAttribute('data-set-row');
+      if (!field) continue;
+      var errEl = document.getElementById('err-' + scope + '-' + field);
+      if (!errEl) continue;
+      var msg = errors[field] || '';
+      errEl.textContent = msg;
+      errEl.hidden = !msg;
+      var ctrl = row2.querySelector('[data-ops-setting]');
+      if (ctrl) {
+        if (msg) ctrl.setAttribute('aria-invalid', 'true');
+        else ctrl.removeAttribute('aria-invalid');
+      }
+    }
+
+    var nav = document.getElementById('settingsScopeNav');
+    if (nav) {
+      var navBtns = nav.querySelectorAll('[data-ops-action="settings-scope"]');
+      for (var n = 0; n < navBtns.length; n++) {
+        var sc = navBtns[n].getAttribute('data-scope');
+        var wrap = navBtns[n].querySelector('.scope-dirty-wrap');
+        if (wrap) wrap.hidden = !settingsDirty(sc);
+      }
+    }
+    var pill = document.getElementById('settingsRestartPill');
+    if (pill) pill.hidden = !s.notice;
+    var foot = document.getElementById('settingsFoot');
+    if (foot) foot.innerHTML = settingsFootInnerHtml(scope);
+  }
+
+  function selectSettingScope(scope, focus) {
+    if (SCOPE_IDS.indexOf(scope) === -1) return;
+    if (st.settings.scope === scope) {
+      if (focus) focusScopeButton(scope);
+      return;
+    }
+    st.settings.scope = scope;
+    renderSettings();
+    ensureSettingsMeta();
+    ensureScope(scope);
+    var view = document.getElementById('view');
+    if (view) view.scrollTop = 0;
+    if (focus) focusScopeButton(scope);
+  }
+
+  function focusScopeButton(scope) {
+    var nav = document.getElementById('settingsScopeNav');
+    if (!nav) return;
+    var buttons = nav.querySelectorAll('[data-ops-action="settings-scope"]');
+    for (var i = 0; i < buttons.length; i++) {
+      if (buttons[i].getAttribute('data-scope') === scope) {
+        try { buttons[i].focus({ preventScroll: true }); } catch (e) { buttons[i].focus(); }
+        return;
+      }
+    }
+  }
+
+  function updateSettingDraft(field, value, opts) {
+    if (!st.active || st.tab !== 'settings') return;
+    var scope = st.settings.scope;
+    var s = st.settings.scopes[scope];
+    if (!s || !s.draft) return;
+    opts = opts || {};
+    s.saveError = '';
+    if (scope === 'framework' && field === 'token_clear') {
+      s.draft.token_clear = !!value;
+      if (s.draft.token_clear) {
+        s.draft.http_token = '';
+        var tok = document.getElementById('set-framework-http_token');
+        if (tok) tok.value = '';
+      }
+    } else if (scope === 'framework' && field === 'http_token') {
+      s.draft.http_token = value == null ? '' : String(value);
+      if (s.draft.http_token !== '' && s.draft.token_clear) {
+        s.draft.token_clear = false;
+        var clear = document.getElementById('set-framework-token_clear');
+        if (clear) clear.checked = false;
+      }
+    } else {
+      s.draft[field] = value;
+    }
+    refreshSettingsUI();
+  }
+
+  function handleSettingControl(el, fromChange) {
+    if (!el || !el.getAttribute) return;
+    var field = el.getAttribute('data-ops-setting');
+    if (!field) return;
+    if (!st.active || st.tab !== 'settings') return;
+    var scope = st.settings.scope;
+    var s = st.settings.scopes[scope];
+    if (!s || !s.draft) return;
+    var value;
+    if (field === 'token_clear') {
+      value = !!el.checked;
+      if (s.draft.token_clear === value && fromChange) return;
+    } else {
+      value = el.value;
+      if (!fromChange && (s.draft[field] === value)) return;
+    }
+    updateSettingDraft(field, value, { change: !!fromChange });
+  }
+
+  function setSettingStorage(value) {
+    if (!st.active || st.tab !== 'settings' || st.settings.scope !== 'notes') return;
+    if (value !== 'cloud' && value !== 'share') return;
+    var s = st.settings.scopes.notes;
+    if (!s || !s.draft) return;
+    s.draft.storage_mode = value;
+    s.saveError = '';
+    refreshSettingsUI();
+  }
+
+  function toggleSettingBoolean(field) {
+    if (!st.active || st.tab !== 'settings' || st.settings.scope !== 'filebrowser') return;
+    if (field !== 'allow_delete') return;
+    var s = st.settings.scopes.filebrowser;
+    if (!s || !s.draft) return;
+    s.draft.allow_delete = !s.draft.allow_delete;
+    s.saveError = '';
+    refreshSettingsUI();
+  }
+
+  function frameworkPayloadFromDraft(d, saved) {
+    var norm = normalizeDraft('framework', d);
+    var typed = norm.http_token !== '';
+    var clear = !typed && norm.token_clear && !!(saved && saved.token_set);
+    return {
+      http_addr: norm.http_addr,
+      web_root: norm.web_root,
+      log_level: norm.log_level,
+      http_token: typed ? norm.http_token : (clear ? '' : null)
+    };
+  }
+
+  function fallbackSaveLocal(scope, s) {
+    var norm = normalizeDraft(scope, s.draft);
+    s.saved = cloneJson(norm);
+    s.draft = cloneJson(norm);
+    s.loaded = true;
+  }
+
+  async function saveSettings() {
+    if (!isSettingsActive()) return;
+    if (st.settings.saving) return;
+    var scope = st.settings.scope;
+    var s = st.settings.scopes[scope];
+    if (!s || !s.loaded || !s.draft) return;
+    var errors = validateSettings(scope, s.draft);
+    if (Object.keys(errors).length) { refreshSettingsUI(); return; }
+    if (!settingsDirty(scope)) return;
+
+    st.settings.saving = true;
+    s.saveError = '';
+    refreshSettingsUI();
+
+    var savedOk = false;
+    try {
+      if (scope === 'framework') {
+        var payload = frameworkPayloadFromDraft(s.draft, s.saved);
+        var res = await apiCall('PUT', '/api/core/framework/config', payload);
+        if (!res.ok) {
+          s.saveError = res.error;
+          toast(res.error, 'err');
+          return;
+        }
+        s.notice = true;
+        var cfgRes = await apiCall('GET', '/api/core/framework/config');
+        if (cfgRes.ok && cfgRes.data && isPlainObject(cfgRes.data.config)) {
+          var cfg = cloneJson(cfgRes.data.config);
+          s.raw = cfg;
+          var fresh = frameworkDraftFromConfig(cfg);
+          s.saved = cloneJson(fresh);
+          s.draft = cloneJson(fresh);
+          s.loaded = true;
+          s.error = '';
+        } else {
+          var fallback = normalizeDraft('framework', s.draft);
+          fallback.http_token = '';
+          fallback.token_clear = false;
+          if (payload.http_token !== null) fallback.token_set = payload.http_token !== '';
+          s.saved = cloneJson(fallback);
+          s.draft = cloneJson(fallback);
+        }
+        savedOk = true;
+        toast('Framework settings saved · restart the server to apply');
+      } else {
+        var toml;
+        try {
+          toml = buildAppToml(scope, s.draft, s.raw);
+        } catch (errToml) {
+          s.saveError = (errToml && errToml.message) ? errToml.message : 'Could not serialize configuration.';
+          toast(s.saveError, 'err');
+          return;
+        }
+        var putRes = await apiCall('PUT', '/api/core/apps/' + encodeURIComponent(scope) + '/config', { toml: toml });
+        if (!putRes.ok) {
+          s.saveError = putRes.error;
+          toast(putRes.error, 'err');
+          return;
+        }
+        s.notice = true;
+        var infoRes = await apiCall('GET', '/api/core/apps/' + encodeURIComponent(scope));
+        if (infoRes.ok && infoRes.data) {
+          var rawCfg = parseConfigJson(infoRes.data.config_json);
+          if (rawCfg) {
+            s.raw = cloneJson(rawCfg);
+            var freshDraft = initScopeDraft(scope, rawCfg);
+            s.saved = cloneJson(freshDraft);
+            s.draft = cloneJson(freshDraft);
+            s.loaded = true;
+            s.error = '';
+            updateMetaAppFromInfo(infoRes.data);
+          } else {
+            fallbackSaveLocal(scope, s);
+          }
+        } else {
+          fallbackSaveLocal(scope, s);
+        }
+        savedOk = true;
+        toast(scopeDef(scope).label + ' settings saved · restart ' + RESTART_LABEL[scope] + ' to apply');
+      }
+    } finally {
+      st.settings.saving = false;
+      if (savedOk && isSettingsActive()) {
+        if (st.settings.scope === scope) renderSettings();
+        else { updateSettingsNav(); updateSettingsHead(); }
+      } else if (isSettingsActive()) {
+        if (st.settings.scope === scope) refreshSettingsUI();
+        updateSettingsNav();
+      }
+    }
+  }
+
+  function discardSettings() {
+    if (!isSettingsActive()) return;
+    if (st.settings.saving) return;
+    var scope = st.settings.scope;
+    var s = st.settings.scopes[scope];
+    if (!s || !s.saved || !settingsDirty(scope)) return;
+    s.draft = cloneJson(s.saved);
+    s.saveError = '';
+    renderSettings();
+    toast('Changes discarded · ' + scopeDef(scope).label + ' reverted to saved values');
+  }
+
+  /* ==========================================================================
+     Delegated events
+     ========================================================================== */
+  function onDocClick(e) {
+    if (!st.active) return;
+    var target = e.target;
+    if (!target || !target.closest) return;
+    var el = target.closest('[data-ops-action]');
+    if (!el) return;
+    var action = el.getAttribute('data-ops-action');
+    if (!action) return;
+    handleAction(action, el, e);
+  }
+
+  function onDocSubmit(e) {
+    if (!st.active) return;
+    var form = e.target;
+    if (!form || !form.matches || !form.matches('form[data-ops-form]')) return;
+    e.preventDefault();
+    if (e.stopPropagation) e.stopPropagation();
+    var kind = form.getAttribute('data-ops-form');
+    if (kind === 'user-add') submitUserAdd(form);
+    else if (kind === 'user-edit') submitUserEdit(form);
+    else if (kind === 'group-add') submitGroupAdd(form);
+    else if (kind === 'group-add-member') submitGroupAddMember(form);
+    else if (kind === 'apikey-add') submitApiKeyAdd(form);
+  }
+
+  function onDocInput(e) {
+    if (!st.active) return;
+    var el = e.target;
+    if (!el || !el.getAttribute) return;
+    if (el.getAttribute('data-ops-field') === 'ev-search') {
+      st.events.search = el.value == null ? '' : String(el.value);
+      if (st.tab === 'events') updateEventsResults();
+      return;
+    }
+    if (el.hasAttribute && el.hasAttribute('data-ops-setting')) {
+      var type = String(el.type || '').toLowerCase();
+      if (type === 'checkbox' || type === 'radio' || el.tagName === 'SELECT') return;
+      handleSettingControl(el, false);
+    }
+  }
+
+  function onDocChange(e) {
+    if (!st.active) return;
+    var el = e.target;
+    if (!el || !el.getAttribute) return;
+    if (el.getAttribute('data-ops-field') === 'ev-search') {
+      st.events.search = el.value == null ? '' : String(el.value);
+      if (st.tab === 'events') updateEventsResults();
+      return;
+    }
+    if (el.hasAttribute && el.hasAttribute('data-ops-setting')) {
+      handleSettingControl(el, true);
+    }
+  }
+
+  function onDocKeydown(e) {
+    if (!st.active) return;
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    var target = e.target;
+    if (!target || !target.closest) return;
+    var tr = target.closest('tr[data-ops-action="toggle-app"]');
+    if (!tr) return;
+    if (target.closest('button, a, input, select, textarea')) return;
+    e.preventDefault();
+    var app = tr.getAttribute('data-app');
+    if (app) toggleApp(app);
+  }
+
+  function attachDoc() {
+    if (st.docAttached) return;
+    document.addEventListener('click', onDocClick);
+    document.addEventListener('submit', onDocSubmit);
+    document.addEventListener('input', onDocInput);
+    document.addEventListener('change', onDocChange);
+    document.addEventListener('keydown', onDocKeydown);
+    st.docAttached = true;
+  }
+
+  function detachDoc() {
+    if (!st.docAttached) return;
+    document.removeEventListener('click', onDocClick);
+    document.removeEventListener('submit', onDocSubmit);
+    document.removeEventListener('input', onDocInput);
+    document.removeEventListener('change', onDocChange);
+    document.removeEventListener('keydown', onDocKeydown);
+    st.docAttached = false;
+  }
+
+  function toggleApp(name) {
+    if (!name) return;
+    var set = st.overview.expanded;
+    if (set.has(name)) set.delete(name);
+    else set.add(name);
+    renderOverview();
+  }
+
+  function handleAction(action, el, e) {
+    if (!st.active) return;
+    switch (action) {
+      /* shell */
+      case 'ops-tab': {
+        if (e) e.preventDefault();
+        gotoOpsTab(el.getAttribute('data-tab') || '', true);
+        break;
+      }
+      case 'ops-home': {
+        if (e) e.preventDefault();
+        if (typeof BH.go === 'function') BH.go('home');
+        break;
+      }
+      case 'modal-close': {
+        if (e) e.preventDefault();
+        closeOpsModal();
+        break;
+      }
+
+      /* overview */
+      case 'jump-attention': {
+        if (e) e.preventDefault();
+        var attn = document.getElementById('attention');
+        if (attn && attn.scrollIntoView) attn.scrollIntoView({ block: 'start' });
+        break;
+      }
+      case 'jump-security': {
+        if (e) e.preventDefault();
+        st.secTab = 'clients';
+        gotoOpsTab('security', true);
+        break;
+      }
+      case 'overview-refresh': {
+        if (e) e.preventDefault();
+        if (!st.overview.loading) loadOverview();
+        break;
+      }
+      case 'toggle-app': {
+        if (e) e.preventDefault();
+        toggleApp(el.getAttribute('data-app') || '');
+        break;
+      }
+      case 'app-op': {
+        if (e) e.preventDefault();
+        appOp(el.getAttribute('data-app') || '', el.getAttribute('data-op') || '', el);
+        break;
+      }
+      case 'copy-app-config': {
+        if (e) e.preventDefault();
+        copyAppConfig(el.getAttribute('data-app') || '');
+        break;
+      }
+      case 'open-view': {
+        if (e) e.preventDefault();
+        var view = el.getAttribute('data-view');
+        if ((view === 'files' || view === 'notes') && typeof BH.go === 'function') BH.go(view);
+        break;
+      }
+      case 'client-op': {
+        if (e) e.preventDefault();
+        var fp = el.getAttribute('data-fp') || '';
+        var op = el.getAttribute('data-op') || '';
+        var client = findClient(fp);
+        clientOp(fp, op, el, client);
+        break;
+      }
+      case 'client-label': {
+        if (e) e.preventDefault();
+        var lfp = el.getAttribute('data-fp') || '';
+        clientLabelOp(lfp, findClient(lfp), el);
+        break;
+      }
+      case 'client-delete': {
+        if (e) e.preventDefault();
+        var dfp = el.getAttribute('data-fp') || '';
+        clientDeleteOp(dfp, findClient(dfp), el);
+        break;
+      }
+      case 'hold-op': {
+        if (e) e.preventDefault();
+        holdOp(el.getAttribute('data-space') || '', el.getAttribute('data-hold') || '', el.getAttribute('data-decision') || '', el);
+        break;
+      }
+      case 'share-copy': {
+        if (e) e.preventDefault();
+        copyShareLink(el.getAttribute('data-token') || '');
+        break;
+      }
+      case 'share-revoke': {
+        if (e) e.preventDefault();
+        shareRevokeOp(el.getAttribute('data-token') || '', el);
+        break;
+      }
+
+      /* events */
+      case 'ev-topic': {
+        if (e) e.preventDefault();
+        var topic = el.getAttribute('data-topic') || 'all';
+        st.events.topic = topic || 'all';
+        var chips = document.querySelectorAll('#opsEvChips [data-ops-action="ev-topic"]');
+        for (var i = 0; i < chips.length; i++) {
+          chips[i].setAttribute('aria-pressed', String(chips[i].getAttribute('data-topic') === st.events.topic));
+        }
+        updateEventsResults();
+        break;
+      }
+      case 'ev-live': {
+        if (e) e.preventDefault();
+        setEventsLive(el.getAttribute('data-live') === '1');
+        break;
+      }
+      case 'ev-toggle': {
+        if (e) e.preventDefault();
+        toggleEventExpanded(el.getAttribute('data-id') || '');
+        break;
+      }
+      case 'ev-copy': {
+        if (e) e.preventDefault();
+        copyEventJson(el.getAttribute('data-id') || '');
+        break;
+      }
+      case 'ev-clear': {
+        if (e) e.preventDefault();
+        st.events.topic = 'all';
+        st.events.search = '';
+        var inp = document.getElementById('evSearch');
+        if (inp) inp.value = '';
+        updateEventChips();
+        updateEventsResults();
+        if (inp) inp.focus();
+        break;
+      }
+
+      /* security */
+      case 'sec-tab': {
+        if (e) e.preventDefault();
+        selectSecTab(el.getAttribute('data-tab') || '', true);
+        break;
+      }
+      case 'security-refresh': {
+        if (e) e.preventDefault();
+        if (!st.security.loading) loadSecurity();
+        break;
+      }
+      case 'user-add': {
+        if (e) e.preventDefault();
+        openUserAddModal();
+        break;
+      }
+      case 'user-edit': {
+        if (e) e.preventDefault();
+        openUserEditModal(el.getAttribute('data-username') || '');
+        break;
+      }
+      case 'user-delete': {
+        if (e) e.preventDefault();
+        userDeleteOp(el.getAttribute('data-username') || '', el);
+        break;
+      }
+      case 'group-add': {
+        if (e) e.preventDefault();
+        openGroupAddModal();
+        break;
+      }
+      case 'group-add-member': {
+        if (e) e.preventDefault();
+        openGroupAddMemberModal(el.getAttribute('data-group') || '');
+        break;
+      }
+      case 'group-remove-member': {
+        if (e) e.preventDefault();
+        groupRemoveMemberOp(el.getAttribute('data-group') || '', el.getAttribute('data-user') || '', el);
+        break;
+      }
+      case 'group-delete': {
+        if (e) e.preventDefault();
+        groupDeleteOp(el.getAttribute('data-group') || '', el);
+        break;
+      }
+      case 'apikey-add': {
+        if (e) e.preventDefault();
+        openApiKeyAddModal();
+        break;
+      }
+      case 'apikey-revoke': {
+        if (e) e.preventDefault();
+        keyRevokeOp(el.getAttribute('data-name') || '', el);
+        break;
+      }
+      case 'apikey-copy': {
+        if (e) e.preventDefault();
+        copyNewApiKey();
+        break;
+      }
+
+      /* settings */
+      case 'settings-scope': {
+        if (e) e.preventDefault();
+        selectSettingScope(el.getAttribute('data-scope') || '', true);
+        break;
+      }
+      case 'settings-storage': {
+        if (e) e.preventDefault();
+        setSettingStorage(el.getAttribute('data-value') || '');
+        break;
+      }
+      case 'settings-toggle': {
+        if (e) e.preventDefault();
+        toggleSettingBoolean(el.getAttribute('data-field') || '');
+        break;
+      }
+      case 'settings-save': {
+        if (e) e.preventDefault();
+        saveSettings();
+        break;
+      }
+      case 'settings-discard': {
+        if (e) e.preventDefault();
+        discardSettings();
+        break;
+      }
+      case 'settings-retry': {
+        if (e) e.preventDefault();
+        var rscope = el.getAttribute('data-scope') || st.settings.scope;
+        ensureScope(rscope, true);
+        break;
+      }
+      case 'settings-retry-meta': {
+        if (e) e.preventDefault();
+        ensureSettingsMeta(true);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  function findClient(fp) {
+    if (!fp) return null;
+    var lists = [st.overview.clients, st.security.clients];
+    for (var i = 0; i < lists.length; i++) {
+      var list = Array.isArray(lists[i]) ? lists[i] : [];
+      for (var j = 0; j < list.length; j++) {
+        if (str(list[j].fingerprint) === str(fp)) return list[j];
+      }
+    }
+    return null;
+  }
+
+  /* ==========================================================================
+     Init
+     ========================================================================== */
+  injectStyle();
+  // Settings scope entries are already provided by app-core's admin palette;
+  // keeping this registration would duplicate them.
+  if (typeof BH.registerView === 'function') {
+    BH.registerView('ops', { render: renderOps, cleanup: cleanupOps });
+  }
+})();

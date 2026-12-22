@@ -2,7 +2,8 @@ use crate::auth::Auth;
 use crate::bus::{BusMessage, MessageBus};
 use crate::config::FrameworkSection;
 use crate::html::{
-    ADMIN_DASHBOARD_HTML, BYTEHIVE_ICON_32_PNG, BYTEHIVE_ICON_64_PNG, PORTAL_HTML, SETUP_HTML,
+    ADMIN_DASHBOARD_HTML, APP_CORE_JS, APP_FILES_JS, APP_NOTES_JS, APP_OPS_JS,
+    BYTEHIVE_ICON_32_PNG, BYTEHIVE_ICON_64_PNG, PORTAL_HTML, SETUP_HTML,
 };
 use crate::registry::AppRegistry;
 use crate::safefs::{EntryKind, RelPath, SafeRoot};
@@ -438,6 +439,10 @@ fn build_router(state: ApiState) -> Router {
         .route("/bytehive-logo-full.svg", get(bytehive_logo_full_handler))
         .route("/bytehive_icon_32x32.png", get(bytehive_icon_32_handler))
         .route("/bytehive_icon_64x64.png", get(bytehive_icon_64_handler))
+        .route("/bytehive-app-core.js", get(app_core_js_handler))
+        .route("/bytehive-app-ops.js", get(app_ops_js_handler))
+        .route("/bytehive-app-files.js", get(app_files_js_handler))
+        .route("/bytehive-app-notes.js", get(app_notes_js_handler))
         .route("/web/*path", get(static_handler))
         .route("/s/:token", get(share_handler).post(share_handler))
         .nest("/api/auth", public_auth.merge(authenticated_auth))
@@ -879,6 +884,34 @@ async fn bytehive_logo_full_handler() -> impl IntoResponse {
     (
         [(axum::http::header::CONTENT_TYPE, "image/svg+xml")],
         BYTEHIVE_LOGO_FULL_SVG,
+    )
+}
+
+async fn app_core_js_handler() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        APP_CORE_JS,
+    )
+}
+
+async fn app_ops_js_handler() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        APP_OPS_JS,
+    )
+}
+
+async fn app_files_js_handler() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        APP_FILES_JS,
+    )
+}
+
+async fn app_notes_js_handler() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        APP_NOTES_JS,
     )
 }
 
