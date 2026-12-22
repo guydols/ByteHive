@@ -12,12 +12,20 @@ use serde::Serialize;
 use std::sync::Arc;
 use std::time::Instant;
 
+pub type AppFactory = Arc<dyn Fn(&FrameworkConfig) -> Arc<dyn App> + Send + Sync>;
+
+pub struct CatalogEntry {
+    pub manifest: AppManifest,
+    pub factory: AppFactory,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum AppStatus {
     Running,
     Stopped,
     Failed,
+    NotConfigured,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,34 +72,61 @@ struct Slot {
 
 impl Slot {
     fn to_info(&self) -> AppInfo {
-        let nav_label = if self.manifest.nav_label.is_empty() {
-            self.manifest.name
-        } else {
-            self.manifest.nav_label
-        };
-        AppInfo {
-            name: self.manifest.name,
-            version: self.manifest.version,
-            description: self.manifest.description,
-            http_prefix: self.manifest.http_prefix,
-            ui_prefix: self.manifest.ui_prefix,
-            nav_label,
-            nav_icon: self.manifest.nav_icon,
-            show_in_nav: self.manifest.show_in_nav,
-            subscriptions: self.manifest.subscriptions.to_vec(),
-            publishes: self.manifest.publishes.to_vec(),
-            status: self.status.clone(),
-            status_detail: self.status_detail.clone(),
-            config_toml: toml::to_string_pretty(&self.config.inner).unwrap_or_default(),
-            config_json: serde_json::to_value(&self.config.inner)
-                .unwrap_or_else(|_| serde_json::json!({})),
-            uptime_secs: self.started_at.map(|t| t.elapsed().as_secs()),
-        }
+        build_app_info(
+            &self.manifest,
+            self.config.raw(),
+            self.status.clone(),
+            self.status_detail.clone(),
+            self.started_at.map(|t| t.elapsed().as_secs()),
+        )
     }
+}
+
+fn build_app_info(
+    manifest: &AppManifest,
+    config: &toml::Value,
+    status: AppStatus,
+    status_detail: Option<String>,
+    uptime_secs: Option<u64>,
+) -> AppInfo {
+    let nav_label = if manifest.nav_label.is_empty() {
+        manifest.name
+    } else {
+        manifest.nav_label
+    };
+    AppInfo {
+        name: manifest.name,
+        version: manifest.version,
+        description: manifest.description,
+        http_prefix: manifest.http_prefix,
+        ui_prefix: manifest.ui_prefix,
+        nav_label,
+        nav_icon: manifest.nav_icon,
+        show_in_nav: manifest.show_in_nav,
+        subscriptions: manifest.subscriptions.to_vec(),
+        publishes: manifest.publishes.to_vec(),
+        status,
+        status_detail,
+        config_toml: toml::to_string_pretty(config).unwrap_or_default(),
+        config_json: serde_json::to_value(config).unwrap_or_else(|_| serde_json::json!({})),
+        uptime_secs,
+    }
+}
+
+fn catalog_app_info(manifest: &AppManifest, fw: &FrameworkConfig) -> AppInfo {
+    let configured = fw.apps.contains_key(manifest.name);
+    let (status, status_detail) = if configured {
+        (AppStatus::Stopped, Some("Not started".to_string()))
+    } else {
+        (AppStatus::NotConfigured, Some("Not configured".to_string()))
+    };
+    let config = fw.app_config(manifest.name);
+    build_app_info(manifest, config.raw(), status, status_detail, None)
 }
 
 pub struct AppRegistry {
     slots: RwLock<Vec<Slot>>,
+    catalog: RwLock<Vec<CatalogEntry>>,
     bus: Arc<MessageBus>,
     config: Arc<FrameworkConfig>,
     user_store: Arc<UserStore>,
@@ -109,12 +144,40 @@ impl AppRegistry {
     ) -> Arc<Self> {
         Arc::new(Self {
             slots: RwLock::new(Vec::new()),
+            catalog: RwLock::new(Vec::new()),
             bus,
             config,
             user_store,
             config_path,
             shares,
         })
+    }
+
+    /// Register a built-in app factory in the catalog without starting or
+    /// registering the app. The manifest is derived from an instance built
+    /// with the startup config; the factory is later invoked with the current
+    /// framework config when the app is started.
+    pub fn define_app(&self, factory: AppFactory) {
+        let manifest = factory(&self.config).manifest();
+        let mut catalog = self.catalog.write();
+        if let Some(existing) = catalog
+            .iter_mut()
+            .find(|e| e.manifest.name == manifest.name)
+        {
+            existing.manifest = manifest;
+            existing.factory = factory;
+        } else {
+            catalog.push(CatalogEntry { manifest, factory });
+        }
+    }
+
+    /// Load the latest persisted framework config, falling back to the
+    /// startup config when the file is absent or unreadable.
+    pub fn current_framework_config(&self) -> Arc<FrameworkConfig> {
+        match ConfigStore::new(&self.config_path).load() {
+            Ok(cfg) => Arc::new(cfg),
+            Err(_) => Arc::clone(&self.config),
+        }
     }
 
     /// The framework config file path used to build this registry.
@@ -145,7 +208,7 @@ impl AppRegistry {
             return Err(CoreError::AppAlreadyRegistered(name.to_string()));
         }
 
-        let initial_config = self.config.app_config(name);
+        let initial_config = self.current_framework_config().app_config(name);
         let (stop_tx, stop_rx) = bounded::<()>(1);
 
         Self::wire_subscriptions(&app, &manifest, &stop_rx, &self.bus)?;
@@ -162,14 +225,19 @@ impl AppRegistry {
         log::info!("starting app '{}' v{}", name, manifest.version);
         let result = app.start(ctx);
         let (status, detail) = match &result {
-            Ok(()) => (AppStatus::Running, None),
-            Err(e) => (AppStatus::Failed, Some(e.to_string())),
+            Ok(()) => {
+                log::info!("app '{}' started", name);
+                (AppStatus::Running, None)
+            }
+            Err(e) => {
+                let detail = e.to_string();
+                log::error!("failed to start app '{}': {detail}", name);
+                // Tear down the subscription threads wired for this attempt.
+                let _ = stop_tx.send(());
+                (AppStatus::Failed, Some(detail))
+            }
         };
-
-        if let Err(e) = result {
-            return Err(e);
-        }
-        log::info!("app '{}' started", name);
+        let ok = result.is_ok();
 
         self.slots.write().push(Slot {
             app,
@@ -178,9 +246,9 @@ impl AppRegistry {
             config: initial_config,
             status,
             status_detail: detail,
-            started_at: Some(Instant::now()),
+            started_at: if ok { Some(Instant::now()) } else { None },
         });
-        Ok(())
+        result
     }
 
     fn wire_subscriptions(
@@ -213,10 +281,13 @@ impl AppRegistry {
 
     pub fn stop_app(&self, name: &str) -> Result<(), CoreError> {
         let mut slots = self.slots.write();
-        let slot = slots
-            .iter_mut()
-            .find(|s| s.manifest.name == name)
-            .ok_or_else(|| CoreError::AppNotFound(name.to_string()))?;
+        let Some(slot) = slots.iter_mut().find(|s| s.manifest.name == name) else {
+            drop(slots);
+            if self.catalog.read().iter().any(|e| e.manifest.name == name) {
+                return Ok(());
+            }
+            return Err(CoreError::AppNotFound(name.to_string()));
+        };
 
         if slot.status == AppStatus::Stopped {
             return Ok(());
@@ -231,21 +302,42 @@ impl AppRegistry {
     }
 
     pub fn start_app(&self, name: &str) -> Result<(), CoreError> {
-        let (app, manifest, config) = {
+        let slot_data = {
             let slots = self.slots.read();
-            let slot = slots
-                .iter()
-                .find(|s| s.manifest.name == name)
-                .ok_or_else(|| CoreError::AppNotFound(name.to_string()))?;
-            if slot.status == AppStatus::Running {
-                return Ok(());
-            }
-            (
-                Arc::clone(&slot.app),
-                slot.manifest.clone(),
-                slot.config.clone(),
-            )
+            slots.iter().find(|s| s.manifest.name == name).map(|slot| {
+                (
+                    Arc::clone(&slot.app),
+                    slot.manifest.clone(),
+                    slot.config.clone(),
+                    slot.status.clone(),
+                )
+            })
         };
+
+        let Some((app, manifest, config, status)) = slot_data else {
+            let factory = {
+                let catalog = self.catalog.read();
+                catalog
+                    .iter()
+                    .find(|e| e.manifest.name == name)
+                    .map(|e| Arc::clone(&e.factory))
+            };
+            let Some(factory) = factory else {
+                return Err(CoreError::AppNotFound(name.to_string()));
+            };
+            let fw = self.current_framework_config();
+            if !fw.apps.contains_key(name) {
+                return Err(CoreError::Config(format!(
+                    "app '{name}' is not configured; save [apps.{name}] first"
+                )));
+            }
+            let app = factory(&fw);
+            return self.register(app);
+        };
+
+        if status == AppStatus::Running {
+            return Ok(());
+        }
 
         let (stop_tx, stop_rx) = bounded::<()>(1);
         Self::wire_subscriptions(&app, &manifest, &stop_rx, &self.bus)?;
@@ -266,24 +358,36 @@ impl AppRegistry {
             Err(e) => (AppStatus::Failed, Some(e.to_string())),
         };
         let ok = result.is_ok();
+        if !ok {
+            // Retry failed: tear down the subscription threads wired above
+            // before storing the Failed slot.
+            let _ = stop_tx.send(());
+        }
 
         let mut slots = self.slots.write();
         if let Some(slot) = slots.iter_mut().find(|s| s.manifest.name == name) {
             slot.stop_tx = stop_tx;
             slot.status = status;
-            slot.status_detail = detail;
+            slot.status_detail = detail.clone();
             slot.started_at = if ok { Some(Instant::now()) } else { None };
         }
         if ok {
             log::info!("app '{name}' started");
             Ok(())
         } else {
-            Err(CoreError::App(format!("app '{name}' failed to start")))
+            let detail = detail.unwrap_or_else(|| "unknown error".to_string());
+            Err(CoreError::App(format!(
+                "app '{name}' failed to start: {detail}"
+            )))
         }
     }
 
     pub fn restart_app(&self, name: &str) -> Result<(), CoreError> {
         log::info!("restarting app '{name}'");
+        let has_slot = self.slots.read().iter().any(|s| s.manifest.name == name);
+        if !has_slot && self.catalog.read().iter().any(|e| e.manifest.name == name) {
+            return self.start_app(name);
+        }
         self.stop_app(name)?;
         std::thread::sleep(std::time::Duration::from_millis(300));
         self.start_app(name)
@@ -304,18 +408,23 @@ impl AppRegistry {
             .map_err(|e| CoreError::Config(format!("TOML parse error: {e}")))?;
 
         let mut slots = self.slots.write();
-        let slot = slots
-            .iter_mut()
-            .find(|s| s.manifest.name == name)
-            .ok_or_else(|| CoreError::AppNotFound(name.to_string()))?;
+        if let Some(slot) = slots.iter_mut().find(|s| s.manifest.name == name) {
+            // Persist before mutating the live slot: if the file write fails,
+            // the in-memory config stays untouched.
+            ConfigStore::new(&self.config_path).save_app_config(name, &value)?;
 
-        // Persist before mutating the live slot: if the file write fails, the
-        // in-memory config stays untouched.
-        ConfigStore::new(&self.config_path).save_app_config(name, &value)?;
+            slot.config = AppConfig { inner: value };
+            log::info!("config updated for app '{name}' — restart to apply");
+            return Ok(());
+        }
+        drop(slots);
 
-        slot.config = AppConfig { inner: value };
-        log::info!("config updated for app '{name}' — restart to apply");
-        Ok(())
+        if self.catalog.read().iter().any(|e| e.manifest.name == name) {
+            ConfigStore::new(&self.config_path).save_app_config(name, &value)?;
+            log::info!("config updated for app '{name}' — restart to apply");
+            return Ok(());
+        }
+        Err(CoreError::AppNotFound(name.to_string()))
     }
 
     pub fn all_app_infos(&self) -> Vec<AppInfo> {
@@ -328,6 +437,47 @@ impl AppRegistry {
             .iter()
             .find(|s| s.manifest.name == name)
             .map(|s| s.to_info())
+    }
+
+    pub fn available_app_infos(&self) -> Vec<AppInfo> {
+        let fw = self.current_framework_config();
+        let slots = self.slots.read();
+        let catalog = self.catalog.read();
+        let mut infos = Vec::with_capacity(catalog.len().max(slots.len()));
+
+        for entry in catalog.iter() {
+            if let Some(slot) = slots
+                .iter()
+                .find(|s| s.manifest.name == entry.manifest.name)
+            {
+                infos.push(slot.to_info());
+            } else {
+                infos.push(catalog_app_info(&entry.manifest, &fw));
+            }
+        }
+        for slot in slots.iter() {
+            if !catalog
+                .iter()
+                .any(|e| e.manifest.name == slot.manifest.name)
+            {
+                infos.push(slot.to_info());
+            }
+        }
+        infos
+    }
+
+    pub fn available_app_info(&self, name: &str) -> Option<AppInfo> {
+        if let Some(info) = self.app_info(name) {
+            return Some(info);
+        }
+        let manifest = self
+            .catalog
+            .read()
+            .iter()
+            .find(|e| e.manifest.name == name)
+            .map(|e| e.manifest.clone())?;
+        let fw = self.current_framework_config();
+        Some(catalog_app_info(&manifest, &fw))
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn App>> {

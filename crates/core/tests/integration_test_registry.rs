@@ -13,6 +13,9 @@ struct MockApp {
     name: &'static str,
     start_called: std::sync::atomic::AtomicBool,
     stop_called: std::sync::atomic::AtomicBool,
+    start_count: std::sync::atomic::AtomicUsize,
+    stop_count: std::sync::atomic::AtomicUsize,
+    fail_start: std::sync::atomic::AtomicBool,
 }
 
 impl MockApp {
@@ -21,6 +24,9 @@ impl MockApp {
             name,
             start_called: std::sync::atomic::AtomicBool::new(false),
             stop_called: std::sync::atomic::AtomicBool::new(false),
+            start_count: std::sync::atomic::AtomicUsize::new(0),
+            stop_count: std::sync::atomic::AtomicUsize::new(0),
+            fail_start: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -44,13 +50,30 @@ impl App for MockApp {
     fn start(&self, _ctx: AppContext) -> Result<(), CoreError> {
         self.start_called
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.start_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail_start.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(CoreError::App("mock start failure detail".into()));
+        }
         Ok(())
     }
 
     fn stop(&self) {
         self.stop_called
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.stop_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+fn define_mock_catalog(reg: &Arc<AppRegistry>, app: Arc<MockApp>) {
+    let factory: bytehive_core::AppFactory = Arc::new(
+        move |_fw: &bytehive_core::config::FrameworkConfig| -> Arc<dyn App> {
+            let app: Arc<dyn App> = app.clone();
+            app
+        },
+    );
+    reg.define_app(factory);
 }
 
 fn test_setup_with_apps(
@@ -438,4 +461,208 @@ fn update_config_errors_do_not_modify_config_file_or_live_config() {
 
     let info = reg.app_info("mock").unwrap();
     assert_eq!(info.config_json["theme"], "dark");
+}
+
+#[test]
+fn catalog_app_available_as_not_configured_without_slot() {
+    let (reg, app, _tmp) = test_setup();
+    define_mock_catalog(&reg, app.clone());
+
+    // Defining the catalog entry must not register/start the app.
+    assert!(!app.start_called.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(reg.all_app_infos().is_empty());
+    assert!(reg.app_info("mock").is_none());
+
+    let infos = reg.available_app_infos();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].name, "mock");
+    assert_eq!(infos[0].nav_label, "Mock");
+    assert_eq!(infos[0].status, AppStatus::NotConfigured);
+    assert_eq!(infos[0].status_detail.as_deref(), Some("Not configured"));
+    assert!(infos[0].uptime_secs.is_none());
+    assert_eq!(infos[0].config_json, serde_json::json!({}));
+    assert_eq!(
+        serde_json::to_value(&infos[0].status).unwrap(),
+        serde_json::json!("not_configured")
+    );
+
+    let info = reg.available_app_info("mock").expect("catalog info");
+    assert_eq!(info.status, AppStatus::NotConfigured);
+    assert_eq!(info.status_detail.as_deref(), Some("Not configured"));
+    assert!(reg.available_app_info("ghost").is_none());
+}
+
+#[test]
+fn catalog_app_config_update_without_slot_persists_and_reflects_stopped() {
+    let (reg, app, tmp) = test_setup();
+    define_mock_catalog(&reg, app.clone());
+
+    reg.update_config("mock", "theme = \"light\"").unwrap();
+
+    let raw = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+    assert!(raw.contains("[apps.mock]"), "{raw}");
+    assert!(raw.contains("theme = \"light\""), "{raw}");
+    assert!(reg.all_app_infos().is_empty());
+
+    let info = reg.available_app_info("mock").expect("catalog info");
+    assert_eq!(info.status, AppStatus::Stopped);
+    assert_eq!(info.status_detail.as_deref(), Some("Not started"));
+    assert_eq!(info.config_json["theme"], "light");
+    assert!(info.config_toml.contains("light"));
+    assert!(info.uptime_secs.is_none());
+
+    // Registering after saving config picks up the persisted section.
+    reg.register(app.clone()).unwrap();
+    let slot_info = reg.app_info("mock").expect("slot registered");
+    assert_eq!(slot_info.status, AppStatus::Running);
+    assert_eq!(slot_info.config_json["theme"], "light");
+    let available = reg.available_app_infos();
+    assert_eq!(available.len(), 1);
+    assert_eq!(available[0].status, AppStatus::Running);
+}
+
+#[test]
+fn catalog_app_start_requires_config_then_lifecycle_works() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (reg, app, _tmp) = test_setup();
+    define_mock_catalog(&reg, app.clone());
+
+    let err = reg.start_app("mock").unwrap_err();
+    match &err {
+        CoreError::Config(msg) => {
+            assert!(msg.contains("not configured"), "{msg}");
+            assert!(msg.contains("apps.mock"), "{msg}");
+        }
+        other => panic!("expected config error, got {other:?}"),
+    }
+    assert!(!app.start_called.load(SeqCst));
+    assert!(reg.all_app_infos().is_empty());
+    assert_eq!(
+        reg.available_app_info("mock").unwrap().status,
+        AppStatus::NotConfigured
+    );
+
+    // Catalog-aware stop/restart on an unstarted app.
+    reg.stop_app("mock").unwrap();
+    let err = reg.restart_app("mock").unwrap_err();
+    assert!(matches!(err, CoreError::Config(_)));
+
+    reg.update_config("mock", "theme = \"dark\"").unwrap();
+    assert_eq!(
+        reg.available_app_info("mock").unwrap().status,
+        AppStatus::Stopped
+    );
+
+    reg.start_app("mock").unwrap();
+    assert!(app.start_called.load(SeqCst));
+    assert_eq!(app.start_count.load(SeqCst), 1);
+    let info = reg.app_info("mock").expect("slot registered");
+    assert_eq!(info.status, AppStatus::Running);
+    assert_eq!(info.config_json["theme"], "dark");
+    let available = reg.available_app_infos();
+    assert_eq!(available.len(), 1);
+    assert_eq!(available[0].status, AppStatus::Running);
+
+    reg.stop_app("mock").unwrap();
+    assert_eq!(app.stop_count.load(SeqCst), 1);
+    assert_eq!(reg.app_info("mock").unwrap().status, AppStatus::Stopped);
+    assert_eq!(reg.available_app_infos()[0].status, AppStatus::Stopped);
+
+    reg.restart_app("mock").unwrap();
+    assert_eq!(app.start_count.load(SeqCst), 2);
+    assert_eq!(reg.app_info("mock").unwrap().status, AppStatus::Running);
+
+    // Unknown apps keep the existing AppNotFound behavior.
+    assert!(matches!(
+        reg.stop_app("ghost").unwrap_err(),
+        CoreError::AppNotFound(_)
+    ));
+    assert!(matches!(
+        reg.start_app("ghost").unwrap_err(),
+        CoreError::AppNotFound(_)
+    ));
+    assert!(matches!(
+        reg.restart_app("ghost").unwrap_err(),
+        CoreError::AppNotFound(_)
+    ));
+}
+
+#[test]
+fn register_failure_retains_failed_slot_with_detail_and_can_retry() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (reg, app, _tmp) = test_setup();
+    app.fail_start.store(true, SeqCst);
+
+    let err = reg.register(app.clone()).unwrap_err();
+    assert!(matches!(err, CoreError::App(_)));
+    assert!(!app.stop_called.load(SeqCst));
+
+    let info = reg.app_info("mock").expect("failed slot retained");
+    assert_eq!(info.status, AppStatus::Failed);
+    let detail = info.status_detail.clone().expect("status detail");
+    assert!(detail.contains("mock start failure detail"), "{detail}");
+    assert!(info.uptime_secs.is_none());
+    assert_eq!(reg.all_app_infos().len(), 1);
+    let available = reg.available_app_infos();
+    assert_eq!(available.len(), 1);
+    assert_eq!(available[0].status, AppStatus::Failed);
+    assert!(available[0]
+        .status_detail
+        .as_deref()
+        .unwrap_or("")
+        .contains("mock start failure detail"));
+
+    // Update config and retry start on the failed slot.
+    reg.update_config("mock", "theme = \"light\"").unwrap();
+    app.fail_start.store(false, SeqCst);
+    reg.start_app("mock").unwrap();
+    let info = reg.app_info("mock").unwrap();
+    assert_eq!(info.status, AppStatus::Running);
+    assert_eq!(info.config_json["theme"], "light");
+    assert!(info.status_detail.is_none());
+}
+
+#[test]
+fn catalog_failed_start_retained_as_failed_and_slot_retry_includes_detail() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (reg, app, _tmp) = test_setup();
+    define_mock_catalog(&reg, app.clone());
+    reg.update_config("mock", "theme = \"dark\"").unwrap();
+
+    app.fail_start.store(true, SeqCst);
+    let err = reg.start_app("mock").unwrap_err();
+    assert!(err.to_string().contains("mock start failure detail"));
+
+    let info = reg.app_info("mock").expect("failed slot retained");
+    assert_eq!(info.status, AppStatus::Failed);
+    assert!(info
+        .status_detail
+        .as_deref()
+        .unwrap_or("")
+        .contains("mock start failure detail"));
+    assert!(info.uptime_secs.is_none());
+    assert_eq!(reg.all_app_infos().len(), 1);
+    let available = reg.available_app_infos();
+    assert_eq!(available.len(), 1);
+    assert_eq!(available[0].status, AppStatus::Failed);
+
+    // Update config, retry start from Failed slot: failure error includes detail.
+    reg.update_config("mock", "theme = \"light\"").unwrap();
+    reg.stop_app("mock").unwrap();
+    let err = reg.start_app("mock").unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("failed to start"), "{msg}");
+    assert!(msg.contains("mock start failure detail"), "{msg}");
+    assert_eq!(reg.app_info("mock").unwrap().status, AppStatus::Failed);
+
+    // Successful retry uses updated config.
+    app.fail_start.store(false, SeqCst);
+    reg.start_app("mock").unwrap();
+    let info = reg.app_info("mock").unwrap();
+    assert_eq!(info.status, AppStatus::Running);
+    assert_eq!(info.config_json["theme"], "light");
+    assert!(info.status_detail.is_none());
 }

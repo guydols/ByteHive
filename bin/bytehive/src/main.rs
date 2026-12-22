@@ -2,7 +2,7 @@ use bytehive_core::auth::Auth;
 use bytehive_core::config::FrameworkConfig;
 use bytehive_core::config_store::ConfigStore;
 use bytehive_core::logging;
-use bytehive_core::{ApiServer, AppRegistry, MessageBus, ShareStore, UserStore};
+use bytehive_core::{ApiServer, App, AppFactory, AppRegistry, MessageBus, ShareStore, UserStore};
 use bytehive_filebrowser::FileBrowserApp;
 use bytehive_notes::NotesApp;
 
@@ -121,6 +121,7 @@ fn main() {
         Arc::clone(&shares),
     );
 
+    define_builtin_apps(&registry);
     register_filesync(&registry, &cfg);
     register_filebrowser(&registry, &cfg);
     register_notes(&registry, &cfg);
@@ -163,6 +164,21 @@ fn main() {
 
 fn should_register_filesync(cfg: &FrameworkConfig) -> bool {
     cfg.apps.contains_key("filesync")
+}
+
+/// Register the built-in app catalog (without starting/registering any app).
+/// Startup registration stays gated on config sections below.
+fn define_builtin_apps(registry: &Arc<AppRegistry>) {
+    let filesync: AppFactory =
+        Arc::new(|_fw: &FrameworkConfig| -> Arc<dyn App> { bytehive_filesync::FileSyncApp::new() });
+    registry.define_app(filesync);
+
+    let filebrowser: AppFactory =
+        Arc::new(|fw: &FrameworkConfig| -> Arc<dyn App> { FileBrowserApp::new(fw) });
+    registry.define_app(filebrowser);
+
+    let notes: AppFactory = Arc::new(|_fw: &FrameworkConfig| -> Arc<dyn App> { NotesApp::new() });
+    registry.define_app(notes);
 }
 
 fn should_register_filebrowser(cfg: &FrameworkConfig) -> bool {

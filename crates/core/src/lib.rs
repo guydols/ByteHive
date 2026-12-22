@@ -24,7 +24,7 @@ pub use config::{
 pub use config_store::ConfigStore;
 pub use error::CoreError;
 pub use http::{ApiServer, HttpRequest, HttpResponse};
-pub use registry::{AppInfo, AppRegistry, AppStatus};
+pub use registry::{AppFactory, AppInfo, AppRegistry, AppStatus};
 pub use settings::{SettingsError, SettingsStore, UserSettings, UserSettingsPatch};
 pub use shares::{
     normalize_prefix, role_at, CascadeReport, Role, ShareError, ShareId, ShareStore,

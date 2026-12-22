@@ -1705,8 +1705,9 @@
       if (detail) desc = desc ? desc + ' — ' + detail : detail;
     }
 
+    const pillText = statusRaw === 'not_configured' ? 'NOT CONFIGURED' : statusRaw.toUpperCase();
     const pill = !running
-      ? '<span class="pill ' + (statusRaw === 'failed' ? 'err' : 'hold') + '">' + esc(statusRaw.toUpperCase()) + '</span>'
+      ? '<span class="pill ' + (statusRaw === 'failed' ? 'err' : 'hold') + '">' + esc(pillText) + '</span>'
       : '';
 
     return '<button class="h-app" type="button" data-action="home-app" data-home-idx="' + idx + '"' +
@@ -2053,6 +2054,9 @@
     opts = opts || {};
     closeMenu(false);
     closeModal();
+    if (window.BH && typeof window.BH.resetSetupState === 'function') {
+      try { window.BH.resetSetupState(); } catch (e) { /* ignore */ }
+    }
     stopEventSource();
     runViewCleanup();
     viewEpoch++;
@@ -2152,6 +2156,10 @@
         lastAppliedHash = location.hash;
       }
     } catch (e) {}
+
+    if (isAdmin() && window.BH && typeof window.BH.maybeStartOnboarding === 'function') {
+      try { window.BH.maybeStartOnboarding(); } catch (e) { /* ignore */ }
+    }
 
     requestAnimationFrame(function () {
       $$('.view-enter').forEach(function (el) { el.classList.remove('view-enter'); });
@@ -2663,6 +2671,7 @@
   BH.boot = boot;
   BH.getPendingCount = getPendingCount;
   BH.refreshAttentionBadge = refreshAttentionBadge;
+  BH.refreshAdminStatus = loadAdminStatus;
   BH.setBusy = function (el, busy) {
     if (!el) return;
     if (busy) {

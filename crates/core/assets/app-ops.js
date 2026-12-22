@@ -682,6 +682,7 @@
     if (s === 'running') return { key: 'running', label: 'Running', cls: 'ok' };
     if (s === 'stopped') return { key: 'stopped', label: 'Stopped', cls: 'off' };
     if (s === 'failed') return { key: 'failed', label: 'Failed', cls: 'err' };
+    if (s === 'not_configured') return { key: 'not_configured', label: 'Not configured', cls: 'off' };
     return { key: s || 'unknown', label: s ? (s.charAt(0).toUpperCase() + s.slice(1)) : 'Unknown', cls: 'off' };
   }
 
@@ -733,7 +734,12 @@
     var open = st.overview.expanded.has(name);
     var info = appStatusInfo(a.status);
     var statusDetail = trim(a.status_detail);
-    var uptime = info.key === 'running' ? fmtUptime(a.uptime_secs) : '—';
+    var isRunning = info.key === 'running';
+    var isNotConf = info.key === 'not_configured';
+    var canStart = !isRunning && !isNotConf;
+    var canStop = isRunning;
+    var canRestart = !isNotConf;
+    var uptime = isRunning ? fmtUptime(a.uptime_secs) : '—';
     var desc = str(a.description);
     var html = '<tr class="r' + (open ? ' open' : '') + '" tabindex="0" data-ops-action="toggle-app" data-app="' + esc(name) + '" aria-expanded="' + open + '"' + (open ? ' aria-controls="app-d-' + esc(name) + '"' : '') + '>' +
       '<td class="caret">' + ic('chevR', 'chev') + '</td>' +
@@ -754,7 +760,13 @@
       var configToml = str(a.config_toml);
       var busyAny = isBusy('app:' + name + ':start') || isBusy('app:' + name + ':stop') || isBusy('app:' + name + ':restart');
       var disAny = busyAny ? ' disabled' : '';
-      var startCls = info.key === 'running' ? 'btn-secondary' : 'btn-primary';
+      var disWiz = busyAny ? ' disabled' : '';
+      var wizardBtn = !isRunning
+        ? '<button class="btn btn-primary sm" type="button" data-ops-action="app-wizard" data-app="' + esc(name) + '" title="Open the setup wizard for ' + esc(name) + '"' + disWiz + '>' + ic('settings') + 'Setup wizard</button>'
+        : '<button class="btn btn-ghost sm" type="button" data-ops-action="app-wizard" data-app="' + esc(name) + '" title="Reconfigure ' + esc(name) + ' with the setup wizard"' + disWiz + '>' + ic('edit') + 'Reconfigure</button>';
+      var configHtml = configToml
+        ? esc(configToml)
+        : '<span class="dex">' + (isNotConf ? 'Not configured yet — use the setup wizard to choose settings.' : 'No configuration.') + '</span>';
       html += '<tr class="detail"><td colspan="5"><div class="detail-in" id="app-d-' + esc(name) + '">' +
         '<div class="kv-grid">' + kv.map(function (item) {
           return '<div class="kv"><span class="k">' + esc(item[0]) + '</span><span class="v">' + esc(item[1]) + '</span></div>';
@@ -763,13 +775,15 @@
           '<div class="ev-body-head"><span class="cap">config.toml</span>' +
             '<button class="tt" type="button" data-ops-action="copy-app-config" data-app="' + esc(name) + '">' + ic('copy', 'ico-inline') + 'Copy TOML</button>' +
           '</div>' +
-          '<pre class="json">' + (configToml ? esc(configToml) : '<span class="dex">No configuration.</span>') + '</pre>' +
+          '<pre class="json">' + configHtml + '</pre>' +
         '</div>' +
         '<div class="detail-acts">' +
-          '<button class="btn ' + startCls + ' sm" type="button" data-ops-action="app-op" data-app="' + esc(name) + '" data-op="start"' + (info.key === 'running' ? ' disabled' : disAny) + '>' + ic('play') + 'Start</button>' +
-          '<button class="btn btn-danger sm" type="button" data-ops-action="app-op" data-app="' + esc(name) + '" data-op="stop"' + (info.key !== 'running' ? ' disabled' : disAny) + '>' + ic('stop') + 'Stop</button>' +
-          '<button class="btn btn-secondary sm" type="button" data-ops-action="app-op" data-app="' + esc(name) + '" data-op="restart"' + disAny + '>' + ic('refresh') + 'Restart</button>' +
+          (isRunning ? '' : wizardBtn) +
+          '<button class="btn btn-secondary sm" type="button" data-ops-action="app-op" data-app="' + esc(name) + '" data-op="start"' + (!canStart || busyAny ? ' disabled' : '') + '>' + ic('play') + 'Start</button>' +
+          '<button class="btn btn-danger sm" type="button" data-ops-action="app-op" data-app="' + esc(name) + '" data-op="stop"' + (!canStop || busyAny ? ' disabled' : '') + '>' + ic('stop') + 'Stop</button>' +
+          '<button class="btn btn-secondary sm" type="button" data-ops-action="app-op" data-app="' + esc(name) + '" data-op="restart"' + (!canRestart || busyAny ? ' disabled' : '') + '>' + ic('refresh') + 'Restart</button>' +
           '<span class="spacer"></span>' +
+          (isRunning ? wizardBtn : '') +
           (a.ui_prefix && (name === 'filebrowser' || name === 'notes')
             ? '<button class="btn btn-ghost sm" type="button" data-ops-action="open-view" data-view="' + (name === 'notes' ? 'notes' : 'files') + '">' + ic(name === 'notes' ? 'notes' : 'files') + (name === 'notes' ? 'Open notes' : 'Open files') + '</button>'
             : '') +
@@ -888,13 +902,15 @@
     var running = apps.filter(function (a) { return String(a.status || '').toLowerCase() === 'running'; }).length;
     var stopped = apps.filter(function (a) { return String(a.status || '').toLowerCase() === 'stopped'; }).length;
     var failed = apps.filter(function (a) { return String(a.status || '').toLowerCase() === 'failed'; }).length;
+    var notConfigured = apps.filter(function (a) { return String(a.status || '').toLowerCase() === 'not_configured'; }).length;
 
     var appSub;
     if (o.statusErr) appSub = 'unavailable';
-    else if (!apps.length) appSub = 'none registered';
+    else if (!apps.length) appSub = 'none available';
     else if (running === apps.length) appSub = 'all running';
     else {
       var appParts = [running + ' running'];
+      if (notConfigured) appParts.push(notConfigured + ' not configured');
       if (stopped) appParts.push(stopped + ' stopped');
       if (failed) appParts.push(failed + ' failed');
       appSub = appParts.join(' · ');
@@ -943,13 +959,13 @@
     var appsBlock =
       '<section class="block" aria-labelledby="h-ops-apps">' +
         '<div class="sec-head"><h2 id="h-ops-apps">Applications</h2><span class="sec-rule"></span>' +
-          '<span class="sec-meta">' + esc(o.loading ? 'Refreshing…' : (apps.length + ' registered · select a row to expand')) +
+          '<span class="sec-meta">' + esc(o.loading ? 'Refreshing…' : (apps.length + ' app' + (apps.length === 1 ? '' : 's') + ' · select a row to expand')) +
             ' <button class="tt" type="button" data-ops-action="overview-refresh"' + (o.loading ? ' disabled' : '') + '>Refresh</button>' +
           '</span></div>' +
         (o.statusErr && !apps.length
           ? '<div class="attn-list">' + emptyHtml('alert', 'Applications unavailable.', o.statusErr) + '</div>'
           : (!apps.length
-            ? '<div class="attn-list">' + emptyHtml('ops', 'No applications registered.') + '</div>'
+            ? '<div class="attn-list">' + emptyHtml('ops', 'No applications available.') + '</div>'
             : '<div class="tbl-wrap"><table class="lg"><thead><tr>' +
                 '<th class="caret"><span class="sr">Expand</span></th><th>Application</th><th class="hide-sm">Description</th><th>Status</th><th class="num">Uptime</th>' +
               '</tr></thead><tbody>' + apps.map(appRowHtml).join('') + '</tbody></table></div>')) +
@@ -2616,31 +2632,31 @@
     if (id === 'framework') {
       if (!status) {
         return {
-          id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc,
+          id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc, key: 'checking',
           statusLabel: st.settings.metaError ? 'Unknown' : 'Checking', stCls: 'off', version: '—'
         };
       }
       return {
-        id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc,
+        id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc, key: 'running',
         statusLabel: 'Running', stCls: 'ok', version: status.framework ? str(status.framework) : '—'
       };
     }
     if (!status) {
       return {
-        id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc,
+        id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc, key: 'checking',
         statusLabel: st.settings.metaError ? 'Unknown' : 'Checking', stCls: 'off', version: '—'
       };
     }
     var app = (status.apps || []).find(function (a) { return str(a.name) === id; });
     if (!app) {
       return {
-        id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc,
+        id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc, key: 'missing',
         statusLabel: 'Not registered', stCls: 'off', version: '—'
       };
     }
     var info = appStatusInfo(app.status);
     return {
-      id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc,
+      id: id, label: def.label, tag: def.tag, icon: def.icon, web: def.web, desc: def.desc, key: info.key,
       statusLabel: info.label, stCls: info.cls, version: app.version ? str(app.version) : '—'
     };
   }
@@ -2794,9 +2810,9 @@
     return JSON.stringify(a) !== JSON.stringify(b);
   }
 
-  function settingsHelp(scope, field) {
+  function settingsHelp(scope, field, draft) {
     var s = st.settings.scopes[scope];
-    var d = s && s.draft ? s.draft : {};
+    var d = draft || (s && s.draft ? s.draft : {});
     if (scope === 'filesync' && field === 'bind_addr') {
       return trim(d.mode) === 'client' ? 'Ignored in client mode — the client connects out to a server.' : SETTINGS_HELP['filesync.bind_addr'];
     }
@@ -3139,49 +3155,71 @@
   }
 
   /* ---------- Settings markup ---------- */
-  function sRow(scope, field, label, helperHtml, controlHtml, opts) {
+  function fieldIds(scope, field, ctx) {
+    var p = ctx && ctx.idp ? String(ctx.idp) + '-' : '';
+    if (p) {
+      var base = p + scope + '-' + field;
+      return { ctrl: base, help: 'help-' + base, err: 'err-' + base, label: 'lbl-' + base };
+    }
+    return {
+      ctrl: 'set-' + scope + '-' + field,
+      help: 'help-' + scope + '-' + field,
+      err: 'err-' + scope + '-' + field,
+      label: 'lbl-' + scope + '-' + field
+    };
+  }
+
+  function sRow(scope, field, label, helperHtml, controlHtml, opts, ctx) {
     opts = opts || {};
+    var ids = fieldIds(scope, field, ctx);
+    var rowAttr = (ctx && ctx.rowAttr) ? ctx.rowAttr : 'data-set-row';
     var key = opts.labelledBy
-      ? '<span class="set-key mono" id="' + opts.labelledBy + '">' + esc(label) + '</span>'
-      : '<label class="set-key mono" for="set-' + scope + '-' + field + '">' + esc(label) + '</label>';
-    return '<div class="set-row' + (opts.rowCls ? ' ' + opts.rowCls : '') + '" data-set-row="' + esc(field) + '">' +
+      ? '<span class="set-key mono" id="' + esc(opts.labelledBy) + '">' + esc(label) + '</span>'
+      : '<label class="set-key mono" for="' + esc(ids.ctrl) + '">' + esc(label) + '</label>';
+    return '<div class="set-row' + (opts.rowCls ? ' ' + opts.rowCls : '') + '" ' + rowAttr + '="' + esc(field) + '">' +
       '<div class="set-label"><div class="set-key-row">' + key + (opts.tag ? '<span class="set-mini">' + esc(opts.tag) + '</span>' : '') + '</div>' +
-        '<p class="set-help" id="help-' + scope + '-' + field + '">' + helperHtml + '</p></div>' +
+        '<p class="set-help" id="' + esc(ids.help) + '">' + helperHtml + '</p></div>' +
       '<div class="set-control' + (opts.ctrlCls ? ' ' + opts.ctrlCls : '') + '">' + controlHtml +
-        '<p class="set-err" id="err-' + scope + '-' + field + '" role="alert" hidden></p></div>' +
+        '<p class="set-err" id="' + esc(ids.err) + '" role="alert" hidden></p></div>' +
     '</div>';
   }
 
-  function sInput(scope, field, val, opts) {
+  function sInput(scope, field, val, opts, ctx) {
     opts = opts || {};
+    var ids = fieldIds(scope, field, ctx);
+    var fieldAttr = (ctx && ctx.fieldAttr) || 'data-ops-setting';
     var type = opts.type || 'text';
-    return '<input class="inp set-inp" id="set-' + scope + '-' + field + '" data-ops-setting="' + esc(field) + '" type="' + type + '" value="' + esc(val == null ? '' : val) + '"' +
+    return '<input class="inp set-inp" id="' + esc(ids.ctrl) + '" ' + fieldAttr + '="' + esc(field) + '" type="' + type + '" value="' + esc(val == null ? '' : val) + '"' +
       (opts.placeholder ? ' placeholder="' + esc(opts.placeholder) + '"' : '') +
       (opts.min !== undefined ? ' min="' + opts.min + '"' : '') +
       (opts.step !== undefined ? ' step="' + opts.step + '"' : '') +
-      (opts.inputmode ? ' inputmode="' + opts.inputmode + '"' : '') +
-      ' autocomplete="' + (opts.autocomplete || 'off') + '"' + (type === 'password' ? '' : ' spellcheck="false"') +
+      (opts.inputmode ? ' inputmode="' + esc(opts.inputmode) + '"' : '') +
+      ' autocomplete="' + esc(opts.autocomplete || 'off') + '"' + (type === 'password' ? '' : ' spellcheck="false"') +
       (opts.disabled ? ' disabled' : '') +
-      ' aria-describedby="help-' + scope + '-' + field + ' err-' + scope + '-' + field + '">';
+      ' aria-describedby="' + esc(ids.help + ' ' + ids.err) + '">';
   }
 
-  function sSelect(scope, field, val, options, opts) {
+  function sSelect(scope, field, val, options, opts, ctx) {
     opts = opts || {};
-    return '<select class="inp set-select" id="set-' + scope + '-' + field + '" data-ops-setting="' + esc(field) + '"' +
-      (opts.disabled ? ' disabled' : '') + ' aria-describedby="help-' + scope + '-' + field + ' err-' + scope + '-' + field + '">' +
+    var ids = fieldIds(scope, field, ctx);
+    var fieldAttr = (ctx && ctx.fieldAttr) || 'data-ops-setting';
+    return '<select class="inp set-select" id="' + esc(ids.ctrl) + '" ' + fieldAttr + '="' + esc(field) + '"' +
+      (opts.disabled ? ' disabled' : '') + ' aria-describedby="' + esc(ids.help + ' ' + ids.err) + '">' +
       options.map(function (o) {
         return '<option value="' + esc(o[0]) + '"' + (String(val) === String(o[0]) ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
       }).join('') +
     '</select>';
   }
 
-  function sTextarea(scope, field, val, cls, rows) {
-    return '<textarea class="inp set-inp set-textarea ' + cls + '" id="set-' + scope + '-' + field + '" data-ops-setting="' + esc(field) + '" rows="' + rows + '" spellcheck="false" autocomplete="off" aria-describedby="help-' + scope + '-' + field + ' err-' + scope + '-' + field + '">' + esc(val == null ? '' : val) + '</textarea>';
+  function sTextarea(scope, field, val, cls, rows, ctx) {
+    var ids = fieldIds(scope, field, ctx);
+    var fieldAttr = (ctx && ctx.fieldAttr) || 'data-ops-setting';
+    return '<textarea class="inp set-inp set-textarea ' + cls + '" id="' + esc(ids.ctrl) + '" ' + fieldAttr + '="' + esc(field) + '" rows="' + rows + '" spellcheck="false" autocomplete="off" aria-describedby="' + esc(ids.help + ' ' + ids.err) + '">' + esc(val == null ? '' : val) + '</textarea>';
   }
 
-  function shareOptions(current) {
+  function shareOptions(current, shareList) {
     var out = [['', 'Select a share…']];
-    var list = Array.isArray(st.settings.shares) ? st.settings.shares : [];
+    var list = Array.isArray(shareList) ? shareList : (Array.isArray(st.settings.shares) ? st.settings.shares : []);
     list.forEach(function (s) {
       var id = str(s.id || s.share_id);
       if (!id) return;
@@ -3195,52 +3233,62 @@
     return out;
   }
 
-  function shareOptionsHtml(current) {
-    return shareOptions(current).map(function (o) {
+  function shareOptionsHtml(current, shareList) {
+    return shareOptions(current, shareList).map(function (o) {
       return '<option value="' + esc(o[0]) + '"' + (String(current) === String(o[0]) ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
     }).join('');
   }
 
-  function settingsFieldsHtml(scope) {
-    var s = st.settings.scopes[scope];
-    var d = s.draft;
+  function settingsFieldsHtml(scope, ctx) {
+    var s = st.settings.scopes[scope] || {};
+    var d = (ctx && ctx.draft) ? ctx.draft : (s.draft || {});
+    var saved = ctx && ctx.saved !== undefined ? ctx.saved : s.saved;
+    var shareList = ctx && ctx.shares !== undefined ? ctx.shares : st.settings.shares;
+    var actionAttr = (ctx && ctx.actionAttr) || 'data-ops-action';
+    var storageAction = (ctx && ctx.storageAction) || 'settings-storage';
+    var toggleAction = (ctx && ctx.toggleAction) || 'settings-toggle';
+    var idsFor = function (field) { return fieldIds(scope, field, ctx); };
+    var help = function (field) { return settingsHelp(scope, field, d); };
     if (scope === 'framework') {
-      var tokenPh = (s.saved && s.saved.token_set) ? 'Set — leave blank to keep' : 'Not set — disabled';
-      var tokenCtl = sInput('framework', 'http_token', d.http_token, { type: 'password', placeholder: tokenPh, autocomplete: 'new-password' });
-      if (s.saved && s.saved.token_set) {
-        tokenCtl += '<label class="bh-ops-check" for="set-framework-token_clear"><input class="cb" type="checkbox" id="set-framework-token_clear" data-ops-setting="token_clear"' + (d.token_clear ? ' checked' : '') + '><span>Clear stored token on save</span></label>';
+      var tokenPh = (saved && saved.token_set) ? 'Set — leave blank to keep' : 'Not set — disabled';
+      var tokenCtl = sInput('framework', 'http_token', d.http_token, { type: 'password', placeholder: tokenPh, autocomplete: 'new-password' }, ctx);
+      if (saved && saved.token_set) {
+        var clearIds = idsFor('token_clear');
+        tokenCtl += '<label class="bh-ops-check" for="' + esc(clearIds.ctrl) + '"><input class="cb" type="checkbox" id="' + esc(clearIds.ctrl) + '" ' + ((ctx && ctx.fieldAttr) || 'data-ops-setting') + '="token_clear"' + (d.token_clear ? ' checked' : '') + '><span>Clear stored token on save</span></label>';
       }
-      return sRow('framework', 'http_addr', 'http_addr', settingsHelp('framework', 'http_addr'), sInput('framework', 'http_addr', d.http_addr, { placeholder: '0.0.0.0:9000' }), { tag: 'restart', ctrlCls: 'is-mid' }) +
-        sRow('framework', 'web_root', 'web_root', settingsHelp('framework', 'web_root'), sInput('framework', 'web_root', d.web_root, { placeholder: 'Built-in portal (embedded)' }), { ctrlCls: 'is-mid' }) +
-        sRow('framework', 'log_level', 'log_level', settingsHelp('framework', 'log_level'), sSelect('framework', 'log_level', d.log_level, [['trace', 'trace'], ['debug', 'debug'], ['info', 'info'], ['warn', 'warn'], ['error', 'error']]), { ctrlCls: 'is-narrow' }) +
-        sRow('framework', 'http_token', 'http_token', settingsHelp('framework', 'http_token'), tokenCtl);
+      return sRow('framework', 'http_addr', 'http_addr', help('http_addr'), sInput('framework', 'http_addr', d.http_addr, { placeholder: '0.0.0.0:9000' }, ctx), { tag: 'restart', ctrlCls: 'is-mid' }, ctx) +
+        sRow('framework', 'web_root', 'web_root', help('web_root'), sInput('framework', 'web_root', d.web_root, { placeholder: 'Built-in portal (embedded)' }, ctx), { ctrlCls: 'is-mid' }, ctx) +
+        sRow('framework', 'log_level', 'log_level', help('log_level'), sSelect('framework', 'log_level', d.log_level, [['trace', 'trace'], ['debug', 'debug'], ['info', 'info'], ['warn', 'warn'], ['error', 'error']], {}, ctx), { ctrlCls: 'is-narrow' }, ctx) +
+        sRow('framework', 'http_token', 'http_token', help('http_token'), tokenCtl, {}, ctx);
     }
     if (scope === 'filesync') {
       var client = trim(d.mode) === 'client';
-      return sRow('filesync', 'mode', 'mode', settingsHelp('filesync', 'mode'), sSelect('filesync', 'mode', d.mode, [['server', 'server'], ['client', 'client']]), { ctrlCls: 'is-narrow' }) +
-        sRow('filesync', 'bind_addr', 'bind_addr', settingsHelp('filesync', 'bind_addr'), sInput('filesync', 'bind_addr', d.bind_addr, { placeholder: '0.0.0.0:7878', disabled: client }), { ctrlCls: 'is-mid', rowCls: client ? 'is-disabled' : '' }) +
-        sRow('filesync', 'exclude_patterns', 'exclude_patterns', settingsHelp('filesync', 'exclude_patterns'), sTextarea('filesync', 'exclude_patterns', d.exclude_patterns, 'set-patterns', 8)) +
-        sRow('filesync', 'exclude_regex', 'exclude_regex', settingsHelp('filesync', 'exclude_regex'), sTextarea('filesync', 'exclude_regex', d.exclude_regex, 'set-regex', 3)) +
-        sRow('filesync', 'trash_expiry_days', 'trash_expiry_days', settingsHelp('filesync', 'trash_expiry_days'), sInput('filesync', 'trash_expiry_days', d.trash_expiry_days, { type: 'number', min: 0, step: 1, inputmode: 'numeric' }), { ctrlCls: 'is-narrow' }) +
-        sRow('filesync', 'full_scan_interval_secs', 'full_scan_interval_secs', settingsHelp('filesync', 'full_scan_interval_secs'), sInput('filesync', 'full_scan_interval_secs', d.full_scan_interval_secs, { type: 'number', min: 1, step: 1, inputmode: 'numeric' }), { ctrlCls: 'is-narrow' });
+      return sRow('filesync', 'mode', 'mode', help('mode'), sSelect('filesync', 'mode', d.mode, [['server', 'server'], ['client', 'client']], {}, ctx), { ctrlCls: 'is-narrow' }, ctx) +
+        sRow('filesync', 'bind_addr', 'bind_addr', help('bind_addr'), sInput('filesync', 'bind_addr', d.bind_addr, { placeholder: '0.0.0.0:7878', disabled: client }, ctx), { ctrlCls: 'is-mid', rowCls: client ? 'is-disabled' : '' }, ctx) +
+        sRow('filesync', 'exclude_patterns', 'exclude_patterns', help('exclude_patterns'), sTextarea('filesync', 'exclude_patterns', d.exclude_patterns, 'set-patterns', 8, ctx), {}, ctx) +
+        sRow('filesync', 'exclude_regex', 'exclude_regex', help('exclude_regex'), sTextarea('filesync', 'exclude_regex', d.exclude_regex, 'set-regex', 3, ctx), {}, ctx) +
+        sRow('filesync', 'trash_expiry_days', 'trash_expiry_days', help('trash_expiry_days'), sInput('filesync', 'trash_expiry_days', d.trash_expiry_days, { type: 'number', min: 0, step: 1, inputmode: 'numeric' }, ctx), { ctrlCls: 'is-narrow' }, ctx) +
+        sRow('filesync', 'full_scan_interval_secs', 'full_scan_interval_secs', help('full_scan_interval_secs'), sInput('filesync', 'full_scan_interval_secs', d.full_scan_interval_secs, { type: 'number', min: 1, step: 1, inputmode: 'numeric' }, ctx), { ctrlCls: 'is-narrow' }, ctx);
     }
     if (scope === 'filebrowser') {
-      var sw = '<button class="set-switch" type="button" role="switch" id="set-filebrowser-allow_delete" data-ops-action="settings-toggle" data-field="allow_delete" aria-checked="' + (d.allow_delete ? 'true' : 'false') + '" aria-labelledby="lbl-filebrowser-allow_delete" aria-describedby="help-filebrowser-allow_delete">' +
+      var swIds = idsFor('allow_delete');
+      var sw = '<button class="set-switch" type="button" role="switch" id="' + esc(swIds.ctrl) + '" ' + actionAttr + '="' + esc(toggleAction) + '" data-field="allow_delete" aria-checked="' + (d.allow_delete ? 'true' : 'false') + '" aria-labelledby="' + esc(swIds.label) + '" aria-describedby="' + esc(swIds.help) + '">' +
         '<span class="set-switch-track" aria-hidden="true"><span class="set-switch-thumb"></span></span>' +
         '<span class="set-switch-text">' + (d.allow_delete ? 'On' : 'Off') + '</span></button>';
-      return sRow('filebrowser', 'root', 'root', settingsHelp('filebrowser', 'root'), sInput('filebrowser', 'root', d.root, { placeholder: '/srv/bytehive/data' }), { ctrlCls: 'is-mid' }) +
-        sRow('filebrowser', 'max_upload_mb', 'max_upload_mb', settingsHelp('filebrowser', 'max_upload_mb'), sInput('filebrowser', 'max_upload_mb', d.max_upload_mb, { type: 'number', min: 1, step: 1, inputmode: 'numeric' }), { ctrlCls: 'is-narrow' }) +
-        sRow('filebrowser', 'allow_delete', 'allow_delete', settingsHelp('filebrowser', 'allow_delete'), sw, { labelledBy: 'lbl-filebrowser-allow_delete' });
+      return sRow('filebrowser', 'root', 'root', help('root'), sInput('filebrowser', 'root', d.root, { placeholder: '/srv/bytehive/data' }, ctx), { ctrlCls: 'is-mid' }, ctx) +
+        sRow('filebrowser', 'max_upload_mb', 'max_upload_mb', help('max_upload_mb'), sInput('filebrowser', 'max_upload_mb', d.max_upload_mb, { type: 'number', min: 1, step: 1, inputmode: 'numeric' }, ctx), { ctrlCls: 'is-narrow' }, ctx) +
+        sRow('filebrowser', 'allow_delete', 'allow_delete', help('allow_delete'), sw, { labelledBy: swIds.label }, ctx);
     }
     var cloud = trim(d.storage_mode) === 'cloud';
-    var seg = '<div class="seg set-seg" role="group" id="set-notes-storage_mode" aria-labelledby="lbl-notes-storage_mode" aria-describedby="help-notes-storage_mode">' +
-      '<button class="seg-btn" type="button" data-ops-action="settings-storage" data-value="cloud" aria-pressed="' + (cloud ? 'true' : 'false') + '">Cloud (local JSON)</button>' +
-      '<button class="seg-btn" type="button" data-ops-action="settings-storage" data-value="share" aria-pressed="' + (cloud ? 'false' : 'true') + '">Share-backed</button>' +
+    var modeIds = idsFor('storage_mode');
+    var seg = '<div class="seg set-seg" role="group" id="' + esc(modeIds.ctrl) + '" aria-labelledby="' + esc(modeIds.label) + '" aria-describedby="' + esc(modeIds.help) + '">' +
+      '<button class="seg-btn" type="button" ' + actionAttr + '="' + esc(storageAction) + '" data-value="cloud" aria-pressed="' + (cloud ? 'true' : 'false') + '">Cloud (local JSON)</button>' +
+      '<button class="seg-btn" type="button" ' + actionAttr + '="' + esc(storageAction) + '" data-value="share" aria-pressed="' + (cloud ? 'false' : 'true') + '">Share-backed</button>' +
     '</div>';
-    return sRow('notes', 'storage_mode', 'storage_mode', settingsHelp('notes', 'storage_mode'), seg, { labelledBy: 'lbl-notes-storage_mode', ctrlCls: 'is-mid' }) +
-      sRow('notes', 'share_id', 'share_id', settingsHelp('notes', 'share_id'), sSelect('notes', 'share_id', d.share_id, shareOptions(d.share_id), { disabled: cloud }), { ctrlCls: 'is-narrow', rowCls: cloud ? 'is-disabled' : '' }) +
-      sRow('notes', 'folder', 'folder', settingsHelp('notes', 'folder'), sInput('notes', 'folder', d.folder, { placeholder: 'Notes', disabled: cloud }), { ctrlCls: 'is-mid', rowCls: cloud ? 'is-disabled' : '' }) +
-      sRow('notes', 'max_note_bytes', 'max_note_bytes', settingsHelp('notes', 'max_note_bytes'), sInput('notes', 'max_note_bytes', d.max_note_bytes, { type: 'number', min: 1, step: 1, inputmode: 'numeric' }), { ctrlCls: 'is-narrow' });
+    return sRow('notes', 'storage_mode', 'storage_mode', help('storage_mode'), seg, { labelledBy: modeIds.label, ctrlCls: 'is-mid' }, ctx) +
+      sRow('notes', 'share_id', 'share_id', help('share_id'), sSelect('notes', 'share_id', d.share_id, shareOptions(d.share_id, shareList), { disabled: cloud }, ctx), { ctrlCls: 'is-narrow', rowCls: cloud ? 'is-disabled' : '' }, ctx) +
+      sRow('notes', 'folder', 'folder', help('folder'), sInput('notes', 'folder', d.folder, { placeholder: 'Notes', disabled: cloud }, ctx), { ctrlCls: 'is-mid', rowCls: cloud ? 'is-disabled' : '' }, ctx) +
+      sRow('notes', 'max_note_bytes', 'max_note_bytes', help('max_note_bytes'), sInput('notes', 'max_note_bytes', d.max_note_bytes, { type: 'number', min: 1, step: 1, inputmode: 'numeric' }, ctx), { ctrlCls: 'is-narrow' }, ctx);
   }
 
   function settingsFootInnerHtml(scope) {
@@ -3299,6 +3347,14 @@
     var errHtml = problems.length
       ? '<p class="set-err" role="alert">' + esc(problems.join(' · ')) + ' <button class="tt" type="button" data-ops-action="settings-retry-meta">Retry</button></p>'
       : '';
+    var side = '';
+    if (scope !== 'framework' && meta.key !== 'checking' && meta.key !== 'missing') {
+      if (meta.key === 'running') {
+        side += '<button class="btn btn-secondary sm" type="button" data-ops-action="app-wizard" data-app="' + esc(scope) + '">' + ic('edit') + 'Reconfigure</button>';
+      } else {
+        side += '<button class="btn btn-primary sm" type="button" data-ops-action="app-wizard" data-app="' + esc(scope) + '">' + ic('settings') + 'Setup wizard</button>';
+      }
+    }
     return '<div>' +
       '<div class="set-title-row"><h2 id="settingsScopeTitle">' + esc(meta.label) + '</h2>' +
         '<span class="set-tag">' + esc(meta.tag) + '</span>' +
@@ -3308,7 +3364,7 @@
       '<p class="set-desc">' + esc(meta.desc) + '</p>' +
       errHtml +
     '</div>' +
-    '<div class="set-head-side"><span class="pill hold" id="settingsRestartPill"' + (s.notice ? '' : ' hidden') + '>Restart required</span></div>';
+    '<div class="set-head-side">' + side + '<span class="pill hold" id="settingsRestartPill"' + (s.notice ? '' : ' hidden') + '>Restart required</span></div>';
   }
 
   function settingsPaneBodyHtml(scope) {
@@ -3702,6 +3758,1322 @@
   }
 
   /* ==========================================================================
+     Setup wizard — first-run onboarding + per-app setup
+     ========================================================================== */
+  var WIZ_SCOPES = ['filesync', 'filebrowser', 'notes'];
+
+  var WIZ_APP_TIPS = {
+    filesync: 'Works out of the box as a server on 0.0.0.0:7878 — no extra setup needed.',
+    filebrowser: 'Needs an existing absolute folder path on this server, such as /srv/bytehive/files.',
+    notes: 'Cloud mode stores notes on the server and works immediately.'
+  };
+
+  var WIZ_CSS =
+    '.wiz-modal{width:min(760px,100%);max-width:760px}' +
+    '.wiz-shell{display:flex;flex-direction:column;max-height:calc(100dvh - 10vh - 48px);min-height:0;outline:none}' +
+    '.wiz-head{flex:none;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px 12px 14px 20px;border-bottom:1px solid var(--line);background:linear-gradient(180deg,rgba(255,172,28,.055),rgba(255,172,28,0) 78%)}' +
+    '.wiz-head-main{min-width:0}' +
+    '.wiz-kicker{display:flex;align-items:center;gap:7px;margin-bottom:7px;font:600 9.5px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--accent)}' +
+    '.wiz-kicker::before{content:"";width:14px;height:1px;background:var(--accent);display:inline-block}' +
+    '.wiz-head h2{margin:0;font:600 20px/1.15 var(--sans);letter-spacing:-.015em;color:var(--t1);outline:none}' +
+    '.wiz-sub{margin:6px 0 0;max-width:58ch;font-size:12px;line-height:1.5;color:var(--t2)}' +
+    '.wiz-close{flex:none}' +
+    '.wiz-close:disabled{opacity:.4;cursor:not-allowed}' +
+    '.wiz-steps{flex:none;display:flex;align-items:center;overflow-x:auto;padding:8px 20px;border-bottom:1px solid var(--line-soft);background:#14191d;scrollbar-width:none}' +
+    '.wiz-steps::-webkit-scrollbar{display:none}' +
+    '.wiz-step{display:inline-flex;align-items:center;gap:6px;flex:none;padding:3px 0;font:500 10.5px/1 var(--mono);letter-spacing:.03em;color:var(--t3);white-space:nowrap}' +
+    '.wiz-step-n{display:grid;place-items:center;width:17px;height:17px;border:1px solid var(--line-strong);border-radius:50%;background:var(--panel);color:var(--t3);font:600 9px/1 var(--mono);flex:none}' +
+    '.wiz-step-n .ic{width:10px;height:10px}' +
+    '.wiz-step.active{color:var(--t1)}' +
+    '.wiz-step.active .wiz-step-n{border-color:var(--accent);background:var(--accent);color:var(--accent-ink)}' +
+    '.wiz-step.done{color:var(--t2)}' +
+    '.wiz-step.done .wiz-step-n{border-color:var(--accent-line);background:var(--accent-wash);color:var(--accent)}' +
+    '.wiz-step.fail{color:var(--red)}' +
+    '.wiz-step.fail .wiz-step-n{border-color:var(--red-line);background:var(--red-wash);color:var(--red)}' +
+    '.wiz-step-sep{flex:none;width:14px;height:1px;margin:0 5px;background:var(--line)}' +
+    '.wiz-body{flex:1;min-height:0;overflow:auto;padding:18px 20px 20px;display:flex;flex-direction:column;gap:14px}' +
+    '.wiz-body .set-form{padding:0}' +
+    '.wiz-body .set-row:last-child{border-bottom:0;padding-bottom:0}' +
+    '.wiz-foot{flex:none;display:flex;align-items:center;justify-content:space-between;gap:10px 12px;flex-wrap:wrap;padding:11px 20px 12px;border-top:1px solid var(--line);background:#14191d}' +
+    '.wiz-foot-l{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}' +
+    '.wiz-foot-r{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-left:auto}' +
+    '.wiz-foot-note{font-size:11px;line-height:1.4;color:var(--red)}' +
+    '.wiz-skip{color:var(--t3)}' +
+    '.wiz-skip:hover{color:var(--t1);background:var(--hover)}' +
+    '.wiz-apps{display:flex;flex-direction:column;gap:8px}' +
+    '.wiz-app{position:relative;display:flex;align-items:flex-start;gap:12px;padding:12px 13px;border:1px solid var(--line);border-radius:var(--r);background:var(--panel);cursor:pointer;transition:border-color var(--tr),background var(--tr)}' +
+    '.wiz-app:hover{border-color:var(--line-strong);background:var(--panel-2)}' +
+    '.wiz-app.on{border-color:var(--accent-line);background:var(--accent-wash)}' +
+    '.wiz-app:focus-within{border-color:var(--accent-line)}' +
+    '.wiz-app-ic{flex:none;width:30px;height:30px;display:grid;place-items:center;border:1px solid var(--line);border-radius:var(--r);background:var(--panel-2);color:var(--t2)}' +
+    '.wiz-app-ic .ic{width:15px;height:15px}' +
+    '.wiz-app.on .wiz-app-ic{border-color:var(--accent-line);background:var(--accent-wash);color:var(--accent)}' +
+    '.wiz-app-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}' +
+    '.wiz-app-name{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}' +
+    '.wiz-app-name b{font:600 13px/1.2 var(--sans);color:var(--t1);letter-spacing:-.005em}' +
+    '.wiz-app-desc{font-size:11.5px;line-height:1.5;color:var(--t2)}' +
+    '.wiz-app-tip{font-size:11px;line-height:1.45;color:var(--t3)}' +
+    '.wiz-app-cb{flex:none;margin:1px 2px 0 2px}' +
+    '.wiz-app-cb:focus-visible{outline:2px solid var(--accent);outline-offset:2px}' +
+    '.wiz-note{display:flex;align-items:flex-start;gap:8px;padding:9px 10px;border:1px solid var(--line);border-radius:var(--r);background:rgba(255,255,255,.018);font-size:11.5px;line-height:1.5;color:var(--t2)}' +
+    '.wiz-note .ic{flex:none;width:13px;height:13px;margin-top:2px;color:var(--t3)}' +
+    '.wiz-note.warn{border-color:var(--amber-line);background:var(--amber-wash);color:var(--t2)}' +
+    '.wiz-note.warn .ic{color:var(--amber)}' +
+    '.wiz-alert{display:flex;align-items:flex-start;gap:8px;padding:9px 10px;border:1px solid var(--red-line);border-radius:var(--r);background:var(--red-wash);font-size:11.5px;line-height:1.5;color:var(--red);overflow-wrap:anywhere}' +
+    '.wiz-alert .ic{flex:none;width:13px;height:13px;margin-top:2px}' +
+    '.wiz-alert b{font-weight:600;color:var(--t1);margin-right:4px}' +
+    '.wiz-app-head{display:flex;align-items:flex-start;gap:11px;padding:1px 0 0}' +
+    '.wiz-app-head .wiz-app-ic{width:34px;height:34px}' +
+    '.wiz-app-head .wiz-app-ic .ic{width:17px;height:17px}' +
+    '.wiz-app-headmain{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}' +
+    '.wiz-detail{color:var(--t3)}' +
+    '.wiz-body .set-tag{font:400 11px/1.3 var(--mono);color:var(--t3)}' +
+    '.wiz-review{display:flex;flex-direction:column;gap:8px}' +
+    '.wiz-rev{border:1px solid var(--line);border-radius:var(--r);background:var(--panel);padding:11px 12px;display:flex;flex-direction:column;gap:9px}' +
+    '.wiz-rev.ok{border-color:var(--ok-line)}' +
+    '.wiz-rev.err{border-color:var(--red-line);background:rgba(255,107,87,.035)}' +
+    '.wiz-rev-top{display:flex;align-items:center;gap:9px;flex-wrap:wrap;min-width:0}' +
+    '.wiz-rev-ic{flex:none;width:26px;height:26px;display:grid;place-items:center;border:1px solid var(--line);border-radius:var(--r);background:var(--panel-2);color:var(--t2)}' +
+    '.wiz-rev-ic .ic{width:14px;height:14px}' +
+    '.wiz-rev-name{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}' +
+    '.wiz-rev-name b{font:600 12.5px/1.2 var(--sans);color:var(--t1)}' +
+    '.wiz-rev-top .spacer{flex:1}' +
+    '.wiz-rev .kv-grid{gap:6px 18px}' +
+    '.wiz-rev .kv .k{font-size:8.5px}' +
+    '.wiz-rev .kv .v{font-size:11px;line-height:1.4}' +
+    '.wiz-rev-err{display:flex;align-items:flex-start;gap:7px;padding:8px 9px;border:1px solid var(--red-line);border-radius:2px;background:var(--red-wash);font-size:11.5px;line-height:1.5;color:var(--red);overflow-wrap:anywhere}' +
+    '.wiz-rev-err .ic{flex:none;width:13px;height:13px;margin-top:2px}' +
+    '.wiz-rev-err b{color:var(--t1);font-weight:600}' +
+    '.wiz-none{display:flex;flex-direction:column;align-items:center;gap:7px;padding:22px 14px;border:1px dashed var(--line-strong);border-radius:var(--r);text-align:center;color:var(--t3);font-size:11.5px;line-height:1.5}' +
+    '.wiz-none .ic{width:20px;height:20px;color:var(--t3)}' +
+    '.wiz-none b{font:600 13px/1.2 var(--sans);color:var(--t1)}' +
+    '.pill.ok{color:var(--ok);border-color:var(--ok-line);background:var(--ok-wash)}' +
+    '.pill .dot{width:5px;height:5px}' +
+    '.wiz-foot .btn .dot{width:5px;height:5px}' +
+    '@media (max-width:720px){' +
+      '.wiz-shell{max-height:calc(100dvh - 7vh - 24px)}' +
+      '.wiz-head{padding:14px 10px 12px 14px}' +
+      '.wiz-head h2{font-size:18px}' +
+      '.wiz-steps{padding:8px 14px}' +
+      '.wiz-body{padding:14px}' +
+      '.wiz-foot{padding:10px 14px 11px}' +
+      '.wiz-foot-l{flex:1 1 100%}' +
+      '.wiz-foot-r{flex:1 1 100%;margin-left:0}' +
+      '.wiz-foot-r .btn{flex:1 1 auto}' +
+      '.wiz-foot-l .btn{flex:0 1 auto}' +
+      '.wiz-app{padding:11px 10px;gap:10px}' +
+      '.wiz-body .set-row{grid-template-columns:1fr;gap:7px;padding:12px 0 13px}' +
+    '}';
+
+  var wiz = {
+    open: false,
+    launching: false,
+    listenerBound: false,
+    mode: '',
+    scope: '',
+    step: 0,
+    apps: {},
+    selected: {},
+    drafts: {},
+    raw: {},
+    shares: [],
+    sharesErr: '',
+    results: {},
+    touched: {},
+    initialRunning: false,
+    initialStatus: '',
+    busy: false,
+    phase: '',
+    actionError: '',
+    completeError: '',
+    confirmClose: false,
+    session: 0,
+    observer: null,
+    captureAttached: false,
+    autoChecked: false,
+    autoCheckInFlight: false,
+    autoDefer: 0,
+    autoDeferTimer: null
+  };
+
+  function wizIsAdmin() {
+    return typeof BH.isAdmin === 'function' && !!BH.isAdmin();
+  }
+
+  function wizDraftFor(scope, rawCfg) {
+    var d = initScopeDraft(scope, isPlainObject(rawCfg) ? rawCfg : {});
+    if (scope === 'filesync' && !trim(d.bind_addr)) d.bind_addr = '0.0.0.0:7878';
+    return d;
+  }
+
+  function wizEnabledScopes() {
+    return WIZ_SCOPES.filter(function (s) { return !!wiz.selected[s]; });
+  }
+
+  function wizAppInfo(scope) {
+    return wiz.apps && wiz.apps[scope] ? wiz.apps[scope] : null;
+  }
+
+  function wizAppDesc(scope) {
+    var def = scopeDef(scope);
+    var info = wizAppInfo(scope);
+    var d = info && info.description ? str(info.description) : '';
+    return d || def.desc;
+  }
+
+  function wizStatusPillHtml(status, detail) {
+    var s = str(status).toLowerCase();
+    if (!s) return '';
+    var info = appStatusInfo(s);
+    var cls = info.key === 'running' ? ' ok' : (info.key === 'failed' ? ' err' : '');
+    return '<span class="pill' + cls + '"' + (detail ? ' title="' + esc(detail) + '"' : '') + '>' + esc(info.label) + '</span>';
+  }
+
+  function wizFieldCtx(scope) {
+    return {
+      idp: 'wiz',
+      draft: wiz.drafts[scope],
+      saved: null,
+      shares: wiz.shares || [],
+      fieldAttr: 'data-wiz-setting',
+      actionAttr: 'data-wiz-action',
+      storageAction: 'storage',
+      toggleAction: 'toggle',
+      rowAttr: 'data-wiz-row'
+    };
+  }
+
+  function wizStepList() {
+    if (wiz.mode === 'app') {
+      return [{ type: 'app', key: wiz.scope, scope: wiz.scope, label: scopeDef(wiz.scope).label }];
+    }
+    var steps = [{ type: 'choose', key: 'choose', label: 'Apps' }];
+    wizEnabledScopes().forEach(function (scope) {
+      steps.push({ type: 'app', key: scope, scope: scope, label: scopeDef(scope).label });
+    });
+    steps.push({ type: 'review', key: 'review', label: 'Review' });
+    return steps;
+  }
+
+  function wizCurStep() {
+    var steps = wizStepList();
+    var idx = Math.max(0, Math.min(wiz.step, steps.length - 1));
+    return steps[idx] || { type: 'choose', key: 'choose', label: 'Apps' };
+  }
+
+  function wizCurrentFormScope() {
+    var step = wizCurStep();
+    return step && step.type === 'app' ? step.scope : '';
+  }
+
+  function wizInitState(mode, scope, appsList, sharesRes) {
+    wiz.mode = mode;
+    wiz.scope = scope || '';
+    wiz.step = 0;
+    wiz.apps = {};
+    wiz.selected = {};
+    wiz.drafts = {};
+    wiz.raw = {};
+    wiz.results = {};
+    wiz.touched = {};
+    wiz.initialRunning = false;
+    wiz.initialStatus = '';
+    wiz.busy = false;
+    wiz.phase = '';
+    wiz.actionError = '';
+    wiz.completeError = '';
+    wiz.confirmClose = false;
+    WIZ_SCOPES.forEach(function (s) {
+      var info = null;
+      (appsList || []).forEach(function (a) {
+        if (a && str(a.name) === s) info = a;
+      });
+      wiz.apps[s] = info || null;
+      var rawCfg = parseConfigJson(info && info.config_json);
+      wiz.raw[s] = rawCfg ? cloneJson(rawCfg) : {};
+      wiz.drafts[s] = wizDraftFor(s, rawCfg || {});
+      wiz.selected[s] = false;
+    });
+    if (sharesRes && sharesRes.ok && sharesRes.data && Array.isArray(sharesRes.data.shares)) {
+      wiz.shares = sharesRes.data.shares;
+      wiz.sharesErr = '';
+    } else {
+      wiz.shares = [];
+      wiz.sharesErr = sharesRes && !sharesRes.ok ? errorText(sharesRes) : '';
+    }
+    if (mode === 'app' && scope) {
+      var info = wiz.apps[scope];
+      wiz.selected[scope] = true;
+      wiz.initialStatus = info ? str(info.status).toLowerCase() : '';
+      wiz.initialRunning = wiz.initialStatus === 'running';
+    }
+    wiz.session += 1;
+  }
+
+  async function openOnboardingWizard() {
+    if (!wizIsAdmin() || wiz.open || wiz.launching) return false;
+    wiz.launching = true;
+    var results = await Promise.all([
+      apiCall('GET', '/api/core/apps'),
+      apiCall('GET', '/api/core/shares')
+    ]);
+    wiz.launching = false;
+    if (!wizIsAdmin() || wiz.open) return false;
+    var appsRes = results[0];
+    var sharesRes = results[1];
+    if (!appsRes || !appsRes.ok || !appsRes.data || !Array.isArray(appsRes.data.apps)) {
+      toast('Could not load apps for setup' + (appsRes ? ': ' + errorText(appsRes) : '.'), 'err');
+      return false;
+    }
+    wizInitState('onboarding', '', appsRes.data.apps, sharesRes);
+    WIZ_SCOPES.forEach(function (scope) {
+      var info = wiz.apps[scope];
+      var running = info && str(info.status).toLowerCase() === 'running';
+      wiz.selected[scope] = (scope === 'filesync' || scope === 'notes' || running);
+      if (wiz.selected[scope]) wiz.results[scope] = { state: 'pending', error: '' };
+    });
+    return wizOpenModal();
+  }
+
+  async function openAppWizard(name, btn) {
+    if (!wizIsAdmin() || !name || SCOPE_IDS.indexOf(name) === -1 || name === 'framework') return;
+    if (wiz.open || wiz.launching) return;
+    wiz.launching = true;
+    var results = await pendingCall('wizard:open:' + name, btn, function () {
+      return Promise.all([
+        apiCall('GET', '/api/core/apps/' + encodeURIComponent(name)),
+        apiCall('GET', '/api/core/shares')
+      ]);
+    });
+    wiz.launching = false;
+    if (!wizIsAdmin() || wiz.open) return;
+    if (!results || results.skipped) return;
+    if (!results[0] || !results[1]) {
+      toast('Could not load ' + scopeDef(name).label + ' settings.', 'err');
+      return;
+    }
+    var infoRes = results[0];
+    var sharesRes = results[1];
+    if (!infoRes.ok || !infoRes.data) {
+      toast('Could not load ' + scopeDef(name).label + ' settings: ' + errorText(infoRes), 'err');
+      return;
+    }
+    wizInitState('app', name, [infoRes.data], sharesRes);
+    wizOpenModal();
+  }
+
+  async function maybeStartOnboarding() {
+    if (!wizIsAdmin() || wiz.open || wiz.launching || wiz.autoCheckInFlight) return;
+    if (wiz.autoChecked) return;
+    wiz.autoCheckInFlight = true;
+    var res = await apiCall('GET', '/api/core/onboarding');
+    wiz.autoCheckInFlight = false;
+    if (!wizIsAdmin() || wiz.open) return;
+    if (!res || !res.ok || !res.data || typeof res.data.completed === 'undefined') return;
+    if (res.data.completed !== false) { wiz.autoChecked = true; return; }
+    var modalRoot = document.getElementById('modalRoot');
+    if (modalRoot && !modalRoot.hidden) {
+      if (wiz.autoDefer < 8) {
+        wiz.autoDefer += 1;
+        wiz.autoDeferTimer = setTimeout(function () { maybeStartOnboarding(); }, 650);
+      }
+      return;
+    }
+    wiz.autoChecked = true;
+    var opened = await openOnboardingWizard();
+    if (!opened) wiz.autoChecked = false;
+  }
+
+  function resetSetupState() {
+    wiz.autoChecked = false;
+    wiz.autoCheckInFlight = false;
+    wiz.autoDefer = 0;
+    if (wiz.autoDeferTimer) {
+      clearTimeout(wiz.autoDeferTimer);
+      wiz.autoDeferTimer = null;
+    }
+  }
+
+  function wizModalLabel() {
+    if (wiz.mode === 'app') return (wiz.initialRunning ? 'Reconfigure ' : 'Set up ') + scopeDef(wiz.scope).label + ' — setup wizard';
+    return 'ByteHive setup wizard';
+  }
+
+  function wizOpenModal() {
+    if (!wizIsAdmin()) return false;
+    wiz.open = true;
+    wiz.confirmClose = false;
+    wizAttachCapture();
+    try {
+      if (typeof BH.openModal !== 'function') throw new Error('Modal unavailable');
+      BH.openModal('<div class="wiz-shell" id="wizRoot"></div>', {
+        label: wizModalLabel(),
+        kind: 'wizard',
+        className: 'wiz-modal',
+        focus: '#wizTitle',
+        onOpen: function () {
+          renderWizard('#wizTitle');
+          wizObserveModal();
+        }
+      });
+      return true;
+    } catch (e) {
+      wiz.open = false;
+      wizCleanupDom();
+      toast('Could not open the setup wizard', 'err');
+      return false;
+    }
+  }
+
+  function wizObserveModal() {
+    var root = document.getElementById('modalRoot');
+    if (!root || typeof MutationObserver === 'undefined') return;
+    if (wiz.observer) { try { wiz.observer.disconnect(); } catch (e) {} }
+    wiz.observer = new MutationObserver(function () {
+      if (!wiz.open) return;
+      if (document.getElementById('wizRoot')) return;
+      var touched = Object.keys(wiz.touched || {});
+      wiz.open = false;
+      wiz.busy = false;
+      wiz.phase = '';
+      wiz.session += 1;
+      wizCleanupDom();
+      refreshAfterWizard(touched);
+    });
+    wiz.observer.observe(root, { childList: true });
+  }
+
+  function wizOnDocKeydownCapture(e) {
+    if (!wiz.open) return;
+    if (e.key === 'Escape') {
+      if (e.preventDefault) e.preventDefault();
+      if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+      else if (e.stopPropagation) e.stopPropagation();
+      wizRequestClose();
+    }
+  }
+
+  function wizOnDocClickCapture(e) {
+    if (!wiz.open) return;
+    var t = e.target;
+    if (!t || !t.closest) return;
+    if (t.classList && t.classList.contains('scrim') && t.closest('#modalRoot')) {
+      if (e.preventDefault) e.preventDefault();
+      if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+      else if (e.stopPropagation) e.stopPropagation();
+      wizRequestClose();
+    }
+  }
+
+  function wizAttachCapture() {
+    if (wiz.captureAttached) return;
+    document.addEventListener('keydown', wizOnDocKeydownCapture, true);
+    document.addEventListener('click', wizOnDocClickCapture, true);
+    wiz.captureAttached = true;
+  }
+
+  function wizCleanupDom() {
+    if (wiz.captureAttached) {
+      document.removeEventListener('keydown', wizOnDocKeydownCapture, true);
+      document.removeEventListener('click', wizOnDocClickCapture, true);
+      wiz.captureAttached = false;
+    }
+    if (wiz.observer) {
+      try { wiz.observer.disconnect(); } catch (e) {}
+      wiz.observer = null;
+    }
+  }
+
+  function wizStepBarInnerHtml() {
+    var steps = wizStepList();
+    return steps.map(function (st, idx) {
+      var cls = 'wiz-step';
+      var num = String(idx + 1);
+      var rs = st.type === 'app' && wiz.results[st.scope] ? wiz.results[st.scope].state : '';
+      if (rs === 'ok') { cls += ' done'; num = ic('check'); }
+      else if (rs === 'err') { cls += ' fail'; num = '!'; }
+      if (idx === wiz.step) cls += ' active';
+      else if (idx < wiz.step && cls.indexOf('done') === -1 && cls.indexOf('fail') === -1) { cls += ' done'; num = ic('check'); }
+      return '<span class="' + cls + '" role="listitem"' + (idx === wiz.step ? ' aria-current="step"' : '') + '><span class="wiz-step-n" aria-hidden="true">' + num + '</span>' + esc(st.label) + '</span>';
+    }).join('<span class="wiz-step-sep" aria-hidden="true"></span>');
+  }
+
+  function wizStepBarHtml() {
+    if (wiz.mode !== 'onboarding' || wiz.confirmClose) return '';
+    return '<div class="wiz-steps" id="wizSteps" role="list" aria-label="Setup steps">' + wizStepBarInnerHtml() + '</div>';
+  }
+
+  function wizHeaderHtml() {
+    var kicker = 'ByteHive / Setup';
+    var title = 'Setup wizard';
+    var sub = '';
+    if (wiz.confirmClose) {
+      kicker = 'ByteHive / First-run setup';
+      title = 'Skip setup?';
+      sub = 'No apps will be configured or started. You can set them up anytime from Operations.';
+    } else if (wiz.mode === 'app') {
+      var def = scopeDef(wiz.scope);
+      kicker = 'ByteHive / App setup';
+      title = (wiz.initialRunning ? 'Reconfigure ' : 'Set up ') + def.label;
+      sub = 'Updates ' + def.tag + ' in config.toml, then ' + (wiz.initialRunning ? 'restarts' : 'starts') + ' the app.';
+    } else {
+      var step = wizCurStep();
+      kicker = 'ByteHive / First-run setup';
+      if (step.type === 'choose') {
+        title = 'Set up ByteHive';
+        sub = 'Choose which built-in apps to run. We will save their settings and start them for you.';
+      } else if (step.type === 'app') {
+        title = 'Configure ' + scopeDef(step.scope).label;
+        sub = 'These values are written to ' + scopeDef(step.scope).tag + ' in config.toml.';
+      } else {
+        title = 'Review & finish';
+        sub = 'Selected apps are saved and started one at a time. You can go back and edit before applying.';
+      }
+    }
+    var closeAction = wiz.confirmClose ? 'skip-cancel' : 'close';
+    var closeLabel = wiz.confirmClose ? 'Keep setting up' : 'Close setup wizard';
+    return '<div class="wiz-head-main">' +
+        '<div class="wiz-kicker">' + esc(kicker) + '</div>' +
+        '<h2 id="wizTitle" tabindex="-1">' + esc(title) + '</h2>' +
+        '<p class="wiz-sub">' + esc(sub) + '</p>' +
+      '</div>' +
+      '<button class="icon-btn wiz-close" type="button" data-wiz-action="' + closeAction + '" aria-label="' + esc(closeLabel) + '"' + (wiz.busy ? ' disabled' : '') + '>' + ic('x') + '</button>';
+  }
+
+  function wizAlertHtml(message, heading) {
+    if (!message) return '';
+    return '<div class="wiz-alert" role="alert" data-wiz-action-error>' + ic('alert') + '<span>' + (heading ? '<b>' + esc(heading) + '</b> ' : '') + esc(message) + '</span></div>';
+  }
+
+  function wizChooseNoteHtml() {
+    var selected = wizEnabledScopes();
+    var prefix = selected.length ? (selected.length + ' app' + (selected.length === 1 ? '' : 's') + ' selected. ') : 'No apps selected. ';
+    return ic('info') + '<span>' + esc(prefix + 'Unselected apps stay off. You can set any app up later from Operations → Overview or Settings.') + '</span>';
+  }
+
+  function wizAppCardHtml(scope) {
+    var def = scopeDef(scope);
+    var info = wizAppInfo(scope);
+    var on = !!wiz.selected[scope];
+    var status = info ? info.status : '';
+    var detail = info ? trim(info.status_detail) : '';
+    var pill = status ? wizStatusPillHtml(status, detail) : '';
+    return '<label class="wiz-app' + (on ? ' on' : '') + '" data-wiz-app-card="' + esc(scope) + '">' +
+      '<span class="wiz-app-ic" aria-hidden="true">' + ic(def.icon) + '</span>' +
+      '<span class="wiz-app-main">' +
+        '<span class="wiz-app-name"><b>' + esc(def.label) + '</b>' + pill + '</span>' +
+        '<span class="wiz-app-desc">' + esc(wizAppDesc(scope)) + '</span>' +
+        '<span class="wiz-app-tip">' + esc(WIZ_APP_TIPS[scope] || '') + '</span>' +
+      '</span>' +
+      '<input class="cb wiz-app-cb" type="checkbox" data-wiz-app="' + esc(scope) + '"' + (on ? ' checked' : '') + ' aria-label="' + esc('Run ' + def.label) + '">' +
+    '</label>';
+  }
+
+  function wizChooseBodyHtml() {
+    return '<div class="wiz-body">' +
+      (wiz.completeError ? wizAlertHtml(wiz.completeError, 'Could not save your choice.') : '') +
+      '<div class="wiz-apps" role="group" aria-label="Built-in apps">' + WIZ_SCOPES.map(wizAppCardHtml).join('') + '</div>' +
+      '<div class="wiz-note" id="wizChooseNote">' + wizChooseNoteHtml() + '</div>' +
+    '</div>';
+  }
+
+  function wizAppStepBodyHtml(scope) {
+    var def = scopeDef(scope);
+    var info = wizAppInfo(scope);
+    var statusRaw = info ? str(info.status) : '';
+    var detail = info ? trim(info.status_detail) : '';
+    var statusInfo = appStatusInfo(statusRaw);
+    var showDetail = detail && detail.toLowerCase() !== statusInfo.label.toLowerCase();
+    var alert = '';
+    if (wiz.mode === 'app' && wiz.actionError) {
+      alert = wizAlertHtml(wiz.actionError, (wiz.initialRunning ? 'Apply & restart failed.' : 'Save & start failed.'));
+    }
+    var sharesNote = '';
+    if (scope === 'notes') {
+      if (wiz.sharesErr) {
+        sharesNote = '<div class="wiz-note warn">' + ic('alert') + '<span>Could not load shares: ' + esc(wiz.sharesErr) + ' Share-backed notes need a share; Cloud mode still works.</span></div>';
+      } else if (!(wiz.shares || []).length) {
+        sharesNote = '<div class="wiz-note">' + ic('info') + '<span>No shares exist yet. Cloud mode works without one; create a share in Files first to use Share-backed notes.</span></div>';
+      }
+    }
+    return '<div class="wiz-body">' +
+      alert +
+      '<div class="wiz-app-head">' +
+        '<span class="wiz-app-ic" aria-hidden="true">' + ic(def.icon) + '</span>' +
+        '<div class="wiz-app-headmain">' +
+          '<div class="wiz-app-name"><b>' + esc(def.label) + '</b>' +
+            (statusRaw ? wizStatusPillHtml(statusRaw, detail) : '') +
+            '<span class="set-tag">' + esc(def.tag) + '</span>' +
+          '</div>' +
+          '<p class="wiz-app-desc">' + esc(wizAppDesc(scope)) +
+            (showDetail ? ' <span class="wiz-detail">' + esc(detail) + '</span>' : '') +
+          '</p>' +
+        '</div>' +
+      '</div>' +
+      '<div class="wiz-note">' + ic('info') + '<span>' + esc(WIZ_APP_TIPS[scope] || '') + '</span></div>' +
+      '<div class="set-form wiz-form" id="wizForm">' + settingsFieldsHtml(scope, wizFieldCtx(scope)) + '</div>' +
+      sharesNote +
+    '</div>';
+  }
+
+  function wizReviewFacts(scope) {
+    var d = normalizeDraft(scope, wiz.drafts[scope] || {});
+    if (scope === 'filesync') {
+      var facts = [['mode', d.mode]];
+      if (d.mode === 'server') facts.push(['bind_addr', d.bind_addr]);
+      facts.push(['trash_expiry_days', d.trash_expiry_days]);
+      facts.push(['full_scan_interval_secs', d.full_scan_interval_secs]);
+      var pat = linesToArray(d.exclude_patterns).length;
+      var rx = linesToArray(d.exclude_regex).length;
+      if (pat || rx) {
+        facts.push(['excludes', (pat ? pat + ' pattern' + (pat === 1 ? '' : 's') : '') +
+          (pat && rx ? ' · ' : '') + (rx ? rx + ' regex' + (rx === 1 ? '' : 'es') : '')]);
+      }
+      return facts;
+    }
+    if (scope === 'filebrowser') {
+      return [
+        ['root', d.root],
+        ['max_upload_mb', d.max_upload_mb + ' MiB'],
+        ['allow_delete', d.allow_delete ? 'On' : 'Off']
+      ];
+    }
+    if (d.storage_mode === 'share') {
+      return [
+        ['storage', 'Share-backed'],
+        ['share_id', d.share_id],
+        ['folder', d.folder || '(share root)'],
+        ['max_note_bytes', d.max_note_bytes + ' bytes']
+      ];
+    }
+    return [
+      ['storage', 'Cloud (local JSON)'],
+      ['max_note_bytes', d.max_note_bytes + ' bytes']
+    ];
+  }
+
+  function wizResultBadgeHtml(result) {
+    var stt = result && result.state ? result.state : 'pending';
+    if (stt === 'saving') return '<span class="pill hold"><i class="dot warn pulse" aria-hidden="true"></i>Saving…</span>';
+    if (stt === 'starting') return '<span class="pill hold"><i class="dot warn pulse" aria-hidden="true"></i>Starting…</span>';
+    if (stt === 'ok') return '<span class="pill ok">' + ic('check') + 'Started</span>';
+    if (stt === 'err') return '<span class="pill err">' + ic('alert') + 'Failed</span>';
+    return '<span class="pill">Ready to apply</span>';
+  }
+
+  function wizReviewCardHtml(scope) {
+    var def = scopeDef(scope);
+    var result = wiz.results[scope] || { state: 'pending', error: '' };
+    var stt = result.state || 'pending';
+    var facts = wizReviewFacts(scope);
+    var editBtn = wiz.busy
+      ? ''
+      : '<button class="btn btn-ghost sm" type="button" data-wiz-action="edit" data-scope="' + esc(scope) + '">' + ic('edit') + 'Edit</button>';
+    return '<div class="wiz-rev' + (stt === 'err' ? ' err' : '') + (stt === 'ok' ? ' ok' : '') + '" data-wiz-rev="' + esc(scope) + '">' +
+      '<div class="wiz-rev-top">' +
+        '<span class="wiz-rev-ic" aria-hidden="true">' + ic(def.icon) + '</span>' +
+        '<span class="wiz-rev-name"><b>' + esc(def.label) + '</b><span class="set-tag">' + esc(def.tag) + '</span></span>' +
+        wizResultBadgeHtml(result) +
+        '<span class="spacer"></span>' +
+        editBtn +
+      '</div>' +
+      '<div class="kv-grid wiz-kv">' + facts.map(function (item) {
+        return '<div class="kv"><span class="k">' + esc(item[0]) + '</span><span class="v">' + esc(item[1]) + '</span></div>';
+      }).join('') + '</div>' +
+      (result.error ? '<div class="wiz-rev-err" role="alert">' + ic('alert') + '<span><b>Could not start ' + esc(def.label) + '.</b> ' + esc(result.error) + '</span></div>' : '') +
+    '</div>';
+  }
+
+  function wizReviewBodyHtml() {
+    var selected = wizEnabledScopes();
+    var alert = wiz.completeError ? wizAlertHtml(wiz.completeError, 'Setup could not be completed.') : '';
+    if (!selected.length) {
+      return '<div class="wiz-body">' + alert +
+        '<div class="wiz-none">' + ic('grid') + '<b>No apps selected</b><span>Nothing will be started. You can set up apps later from Operations → Overview or Settings.</span></div>' +
+        '<div class="wiz-note">' + ic('info') + '<span>Finish setup to close this wizard. No app configuration will be written.</span></div>' +
+      '</div>';
+    }
+    return '<div class="wiz-body">' + alert +
+      '<div class="wiz-review">' + selected.map(wizReviewCardHtml).join('') + '</div>' +
+    '</div>';
+  }
+
+  function wizConfirmBodyHtml() {
+    return '<div class="wiz-body">' +
+      (wiz.completeError ? wizAlertHtml(wiz.completeError, 'Could not skip setup.') : '') +
+      '<div class="wiz-note warn">' + ic('alert') + '<span>No apps will be configured or started. You can run setup later from Operations → Overview (Setup wizard) or Settings for each app.</span></div>' +
+    '</div>';
+  }
+
+  function wizBodyHtml() {
+    if (wiz.confirmClose) return wizConfirmBodyHtml();
+    var step = wizCurStep();
+    if (step.type === 'choose') return wizChooseBodyHtml();
+    if (step.type === 'app') return wizAppStepBodyHtml(step.scope);
+    return wizReviewBodyHtml();
+  }
+
+  function wizFootHtml() {
+    var left = '';
+    var right = '';
+    var note = '';
+    var busy = !!wiz.busy;
+    var dis = busy ? ' disabled' : '';
+    if (wiz.confirmClose) {
+      var skipLabel = busy && wiz.phase === 'skipping' ? 'Skipping…' : 'Skip setup';
+      left = '<button class="btn btn-ghost sm wiz-skip" type="button" data-wiz-action="skip-confirm"' + dis + '>' + esc(skipLabel) + '</button>';
+      right = '<button class="btn btn-primary" type="button" data-wiz-action="skip-cancel"' + dis + '>Keep setting up</button>';
+    } else if (wiz.mode === 'app') {
+      var scope = wiz.scope;
+      var errors = validateSettings(scope, wiz.drafts[scope] || {});
+      var invalid = Object.keys(errors).length > 0;
+      left = '<button class="btn btn-secondary" type="button" data-wiz-action="cancel"' + dis + '>Cancel</button>';
+      var label = wiz.initialRunning ? 'Apply & restart' : 'Save & start';
+      var iconName = wiz.initialRunning ? 'refresh' : 'play';
+      if (busy) {
+        label = wiz.phase === 'starting' ? 'Starting…' : 'Saving…';
+        iconName = '';
+      }
+      right = '<button class="btn btn-primary" type="button" data-wiz-action="apply"' + ((invalid || busy) ? ' disabled' : '') + '>' +
+        (busy ? '<span class="dot warn pulse" aria-hidden="true"></span>' : ic(iconName)) + esc(label) + '</button>';
+      if (invalid && !busy) note = 'Resolve errors to continue.';
+    } else {
+      var step = wizCurStep();
+      var steps = wizStepList();
+      if (step.type === 'choose') {
+        var skipText = busy && wiz.phase === 'skipping' ? 'Skipping…' : 'Skip setup';
+        left = '<button class="btn btn-ghost sm wiz-skip" type="button" data-wiz-action="skip"' + dis + '>' + esc(skipText) + '</button>';
+        right = '<button class="btn btn-primary" type="button" data-wiz-action="next"' + dis + '>Continue' + ic('arrowRight') + '</button>';
+      } else if (step.type === 'app') {
+        var appErrors = validateSettings(step.scope, wiz.drafts[step.scope] || {});
+        var bad = Object.keys(appErrors).length > 0;
+        var appIdx = -1;
+        steps.forEach(function (s, i) { if (s.type === 'app' && s.scope === step.scope) appIdx = i; });
+        var nextIsReview = appIdx >= 0 && appIdx === steps.length - 2;
+        left = '<button class="btn btn-secondary" type="button" data-wiz-action="back"' + dis + '>Back</button>';
+        right = '<button class="btn btn-primary" type="button" data-wiz-action="next"' + ((bad || busy) ? ' disabled' : '') + '>' + esc(nextIsReview ? 'Review' : 'Next') + ic('arrowRight') + '</button>';
+        if (bad) note = 'Resolve errors to continue.';
+      } else {
+        left = '<button class="btn btn-secondary" type="button" data-wiz-action="back"' + dis + '>Back</button>' +
+          '<button class="btn btn-ghost" type="button" data-wiz-action="change-apps"' + dis + '>Change apps</button>';
+        var selected = wizEnabledScopes();
+        var need = selected.filter(function (s) { var r = wiz.results[s]; return !r || r.state !== 'ok'; });
+        var failures = selected.filter(function (s) { var r = wiz.results[s]; return r && r.state === 'err'; }).length;
+        var btnLabel = 'Finish setup';
+        var btnIcon = 'check';
+        if (busy) {
+          btnLabel = wiz.phase === 'completing' ? 'Finishing…' : 'Applying…';
+          btnIcon = '';
+        } else if (failures > 0) {
+          btnLabel = 'Retry failed';
+          btnIcon = 'refresh';
+        } else if (selected.length && need.length > 0) {
+          btnLabel = 'Finish & start';
+          btnIcon = 'play';
+        }
+        right = '<button class="btn btn-primary" type="button" data-wiz-action="finish"' + dis + '>' +
+          (busy ? '<span class="dot warn pulse" aria-hidden="true"></span>' : ic(btnIcon)) + esc(btnLabel) + '</button>';
+        if (failures > 0 && !busy) note = failures + ' failed';
+      }
+    }
+    return '<div class="wiz-foot-l">' + left + '</div>' +
+      '<div class="wiz-foot-r">' + (note ? '<span class="wiz-foot-note">' + esc(note) + '</span>' : '') + right + '</div>';
+  }
+
+  function wizShellHtml() {
+    return '<div class="wiz-head">' + wizHeaderHtml() + '</div>' +
+      wizStepBarHtml() +
+      wizBodyHtml() +
+      '<div class="wiz-foot" id="wizFoot">' + wizFootHtml() + '</div>';
+  }
+
+  function wizSetBodyDisabled(disabled) {
+    var root = document.getElementById('wizRoot');
+    if (!root) return;
+    var els = root.querySelectorAll('.wiz-body input, .wiz-body select, .wiz-body textarea, .wiz-body button');
+    for (var i = 0; i < els.length; i++) els[i].disabled = !!disabled;
+    var close = root.querySelector('.wiz-close');
+    if (close) close.disabled = !!disabled;
+  }
+
+  function renderWizard(focusSel) {
+    if (!wiz.open) return;
+    var root = document.getElementById('wizRoot');
+    if (!root) return;
+    var oldBody = root.querySelector('.wiz-body');
+    var scrollTop = oldBody ? oldBody.scrollTop : 0;
+    root.innerHTML = wizShellHtml();
+    var body = root.querySelector('.wiz-body');
+    if (body && scrollTop) body.scrollTop = scrollTop;
+    if (wiz.busy) wizSetBodyDisabled(true);
+    if (!wiz.confirmClose && wizCurrentFormScope()) refreshWizardUI();
+    if (focusSel) {
+      var f = root.querySelector(focusSel);
+      if (f && typeof f.focus === 'function') {
+        try { f.focus({ preventScroll: true }); } catch (e) { try { f.focus(); } catch (e2) {} }
+      }
+    }
+  }
+
+  function updateWizStepper() {
+    if (!wiz.open) return;
+    var el = document.getElementById('wizSteps');
+    if (!el || wiz.mode !== 'onboarding' || wiz.confirmClose) return;
+    el.innerHTML = wizStepBarInnerHtml();
+  }
+
+  function updateWizFoot() {
+    if (!wiz.open) return;
+    var el = document.getElementById('wizFoot');
+    if (el) el.innerHTML = wizFootHtml();
+  }
+
+  function updateWizChooseNote() {
+    var el = document.getElementById('wizChooseNote');
+    if (el) el.innerHTML = wizChooseNoteHtml();
+  }
+
+  function refreshWizardUI() {
+    if (!wiz.open) return;
+    updateWizFoot();
+    updateWizStepper();
+    var scope = wizCurrentFormScope();
+    if (!scope) return;
+    var root = document.getElementById('wizRoot');
+    var form = root ? root.querySelector('#wizForm') : null;
+    var d = wiz.drafts[scope];
+    if (!root || !form || !d) return;
+    if (scope === 'filesync') {
+      var bind = document.getElementById('wiz-filesync-bind_addr');
+      if (bind) {
+        var clientMode = trim(d.mode) === 'client';
+        bind.disabled = clientMode || wiz.busy;
+        var bindRow = bind.closest('.set-row');
+        if (bindRow) bindRow.classList.toggle('is-disabled', clientMode);
+      }
+    } else if (scope === 'filebrowser') {
+      var sw = document.getElementById('wiz-filebrowser-allow_delete');
+      if (sw) {
+        sw.setAttribute('aria-checked', String(!!d.allow_delete));
+        var txt = sw.querySelector('.set-switch-text');
+        if (txt) txt.textContent = d.allow_delete ? 'On' : 'Off';
+      }
+    } else if (scope === 'notes') {
+      var cloud = trim(d.storage_mode) === 'cloud';
+      var shareSel = document.getElementById('wiz-notes-share_id');
+      if (shareSel) {
+        shareSel.disabled = cloud || wiz.busy;
+        var sr = shareSel.closest('.set-row');
+        if (sr) sr.classList.toggle('is-disabled', cloud);
+      }
+      var folder = document.getElementById('wiz-notes-folder');
+      if (folder) {
+        folder.disabled = cloud || wiz.busy;
+        var fr = folder.closest('.set-row');
+        if (fr) fr.classList.toggle('is-disabled', cloud);
+      }
+      var segBtns = form.querySelectorAll('[data-wiz-action="storage"]');
+      for (var i = 0; i < segBtns.length; i++) {
+        segBtns[i].setAttribute('aria-pressed', String(segBtns[i].getAttribute('data-value') === trim(d.storage_mode)));
+      }
+    }
+    var rows = form.querySelectorAll('.set-row');
+    var errors = validateSettings(scope, d);
+    for (var r = 0; r < rows.length; r++) {
+      var row = rows[r];
+      var field = row.getAttribute('data-wiz-row');
+      if (!field) continue;
+      var help = row.querySelector('.set-help');
+      if (help) help.innerHTML = settingsHelp(scope, field, d);
+      var errEl = row.querySelector('.set-err');
+      var msg = errors[field] || '';
+      if (errEl) { errEl.textContent = msg; errEl.hidden = !msg; }
+      var ctrl = row.querySelector('[data-wiz-setting]');
+      if (ctrl) {
+        if (msg) ctrl.setAttribute('aria-invalid', 'true');
+        else ctrl.removeAttribute('aria-invalid');
+      }
+    }
+  }
+
+  function wizFocusFirstInvalid(scope) {
+    var errors = validateSettings(scope, wiz.drafts[scope] || {});
+    var keys = Object.keys(errors);
+    if (!keys.length) return false;
+    var root = document.getElementById('wizRoot');
+    if (!root) return false;
+    for (var i = 0; i < keys.length; i++) {
+      var el = root.querySelector('#wiz-' + scope + '-' + keys[i]);
+      if (el && !el.disabled && typeof el.focus === 'function') {
+        try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
+        if (typeof el.scrollIntoView === 'function') {
+          try { el.scrollIntoView({ block: 'nearest' }); } catch (e3) {}
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function wizClearActionError() {
+    wiz.actionError = '';
+    var root = document.getElementById('wizRoot');
+    if (!root) return;
+    var alerts = root.querySelectorAll('.wiz-body .wiz-alert[data-wiz-action-error]');
+    for (var i = 0; i < alerts.length; i++) {
+      if (alerts[i].parentNode) alerts[i].parentNode.removeChild(alerts[i]);
+    }
+  }
+
+  function wizTouchScope(scope) {
+    if (scope && wiz.results[scope] && wiz.results[scope].state !== 'pending') {
+      wiz.results[scope] = { state: 'pending', error: '' };
+    }
+  }
+
+  function wizHandleSettingChange(el, fromChange) {
+    if (!wiz.open || wiz.busy) return;
+    var field = el.getAttribute('data-wiz-setting');
+    if (!field) return;
+    var scope = wizCurrentFormScope();
+    if (!scope) return;
+    var d = wiz.drafts[scope];
+    if (!d) return;
+    var type = String(el.type || '').toLowerCase();
+    var value = (type === 'checkbox' || type === 'radio') ? !!el.checked : (el.value == null ? '' : String(el.value));
+    if (d[field] === value) return;
+    d[field] = value;
+    wizTouchScope(scope);
+    if (wiz.mode === 'app') wizClearActionError();
+    refreshWizardUI();
+  }
+
+  function wizSetSelected(scope, on) {
+    if (!wiz.open || wiz.busy) return;
+    if (WIZ_SCOPES.indexOf(scope) === -1) return;
+    on = !!on;
+    wiz.selected[scope] = on;
+    if (on) {
+      if (!wiz.results[scope]) wiz.results[scope] = { state: 'pending', error: '' };
+    } else {
+      delete wiz.results[scope];
+    }
+    var card = document.querySelector('#wizRoot [data-wiz-app-card="' + scope + '"]');
+    if (card) card.classList.toggle('on', on);
+    updateWizStepper();
+    updateWizChooseNote();
+    updateWizFoot();
+  }
+
+  function wizSetStorageValue(value) {
+    if (!wiz.open || wiz.busy || (value !== 'cloud' && value !== 'share')) return;
+    var scope = wizCurrentFormScope();
+    if (scope !== 'notes') return;
+    var d = wiz.drafts.notes;
+    if (!d || d.storage_mode === value) return;
+    d.storage_mode = value;
+    wizTouchScope(scope);
+    if (wiz.mode === 'app') wizClearActionError();
+    refreshWizardUI();
+  }
+
+  function wizToggleAllowDelete() {
+    if (!wiz.open || wiz.busy) return;
+    var scope = wizCurrentFormScope();
+    if (scope !== 'filebrowser') return;
+    var d = wiz.drafts.filebrowser;
+    if (!d) return;
+    d.allow_delete = !d.allow_delete;
+    wizTouchScope(scope);
+    if (wiz.mode === 'app') wizClearActionError();
+    refreshWizardUI();
+  }
+
+  function wizNext() {
+    if (!wiz.open || wiz.busy) return;
+    var step = wizCurStep();
+    if (step.type === 'choose') {
+      wiz.step = 1;
+      renderWizard('#wizTitle');
+      return;
+    }
+    if (step.type === 'app') {
+      var errors = validateSettings(step.scope, wiz.drafts[step.scope] || {});
+      if (Object.keys(errors).length) {
+        refreshWizardUI();
+        wizFocusFirstInvalid(step.scope);
+        return;
+      }
+      wiz.step += 1;
+      renderWizard('#wizTitle');
+      return;
+    }
+    wizFinishOnboarding();
+  }
+
+  function wizBack() {
+    if (!wiz.open || wiz.busy) return;
+    if (wiz.step > 0) wiz.step -= 1;
+    renderWizard('#wizTitle');
+  }
+
+  function wizChangeApps() {
+    if (!wiz.open || wiz.busy) return;
+    wiz.step = 0;
+    wiz.completeError = '';
+    renderWizard('#wizTitle');
+  }
+
+  function wizEditScope(scope) {
+    if (!wiz.open || wiz.busy) return;
+    var steps = wizStepList();
+    for (var i = 0; i < steps.length; i++) {
+      if (steps[i].type === 'app' && steps[i].scope === scope) {
+        wiz.step = i;
+        renderWizard('#wizTitle');
+        return;
+      }
+    }
+  }
+
+  function wizCancelSkipConfirm() {
+    if (!wiz.open || wiz.busy) return;
+    wiz.confirmClose = false;
+    wiz.completeError = '';
+    renderWizard('#wizTitle');
+  }
+
+  function wizRequestClose() {
+    if (!wiz.open || wiz.busy) return;
+    if (wiz.confirmClose) { wizCancelSkipConfirm(); return; }
+    if (wiz.mode === 'onboarding') {
+      wiz.confirmClose = true;
+      wiz.completeError = '';
+      renderWizard('#wizTitle');
+      return;
+    }
+    wizCancelApp();
+  }
+
+  function wizCancelApp() {
+    if (!wiz.open || wiz.busy) return;
+    var touched = Object.keys(wiz.touched || {});
+    wizCloseAndRefresh({ touched: touched, toastMsg: 'Setup cancelled', toastKind: 'warn' });
+  }
+
+  function wizCloseAndRefresh(opts) {
+    opts = opts || {};
+    if (!wiz.open) return;
+    var touched = opts.touched || Object.keys(wiz.touched || {});
+    wiz.open = false;
+    wiz.busy = false;
+    wiz.phase = '';
+    wiz.session += 1;
+    wizCleanupDom();
+    try {
+      if (typeof BH.closeModal === 'function') BH.closeModal();
+    } catch (e) { /* ignore */ }
+    if (opts.toastMsg) toast(opts.toastMsg, opts.toastKind || 'ok');
+    refreshAfterWizard(touched);
+  }
+
+  async function refreshSettingsScopeAfterWizard(scope) {
+    if (SCOPE_IDS.indexOf(scope) === -1 || scope === 'framework') return;
+    var s = st.settings.scopes[scope];
+    if (!s || !s.loaded || s.loading) return;
+    var r = await apiCall('GET', '/api/core/apps/' + encodeURIComponent(scope));
+    if (!r.ok || !r.data) return;
+    var rawCfg = parseConfigJson(r.data.config_json);
+    if (!rawCfg) return;
+    var wasDirty = settingsDirty(scope);
+    s.raw = cloneJson(rawCfg);
+    var fresh = initScopeDraft(scope, rawCfg);
+    s.saved = cloneJson(fresh);
+    if (!wasDirty) s.draft = cloneJson(fresh);
+    s.loaded = true;
+    s.error = '';
+    s.saveError = '';
+    updateMetaAppFromInfo(r.data);
+    if (isSettingsActive()) {
+      if (st.settings.scope === scope) renderSettings();
+      else updateSettingsNav();
+    }
+  }
+
+  function refreshAfterWizard(touchedScopes) {
+    if (!wizIsAdmin()) return;
+    var touched = Array.isArray(touchedScopes) ? touchedScopes.slice() : [];
+    try {
+      if (typeof BH.refreshAdminStatus === 'function') {
+        var p = BH.refreshAdminStatus();
+        if (p && typeof p.catch === 'function') p.catch(function () {});
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      if (typeof BH.refreshAttentionBadge === 'function') {
+        var a = BH.refreshAttentionBadge();
+        if (a && typeof a.catch === 'function') a.catch(function () {});
+      }
+    } catch (e2) { /* ignore */ }
+    try {
+      if (BH.state && BH.state.currentView === 'home' && typeof BH.rerender === 'function') {
+        var rr = BH.rerender();
+        if (rr && typeof rr.catch === 'function') rr.catch(function () {});
+      }
+    } catch (e3) { /* ignore */ }
+    if (isTabAlive('overview')) {
+      try {
+        var lo = loadOverview();
+        if (lo && typeof lo.catch === 'function') lo.catch(function () {});
+      } catch (e4) { /* ignore */ }
+    }
+    if ((st.active && st.tab === 'settings') || st.settings.metaLoaded) {
+      Promise.resolve()
+        .then(function () { return ensureSettingsMeta(true); })
+        .then(function () {
+          return Promise.all(touched.map(function (scope) {
+            return refreshSettingsScopeAfterWizard(scope);
+          }));
+        })
+        .then(function () {
+          if (!isSettingsActive()) return;
+          var active = document.activeElement;
+          if (!active || active === document.body) {
+            var btn = document.querySelector('#settingsHead [data-ops-action="app-wizard"]');
+            if (btn && typeof btn.focus === 'function') {
+              try { btn.focus({ preventScroll: true }); } catch (e5) {}
+            } else {
+              focusScopeButton(st.settings.scope);
+            }
+          }
+        })
+        .catch(function () {});
+    }
+  }
+
+  async function wizApplyAppScope(scope, session, onPhase) {
+    var toml;
+    try {
+      toml = buildAppToml(scope, wiz.drafts[scope], wiz.raw[scope] || {});
+    } catch (err) {
+      return { ok: false, error: (err && err.message) ? err.message : 'Could not serialize configuration.' };
+    }
+    var put = await apiCall('PUT', '/api/core/apps/' + encodeURIComponent(scope) + '/config', { toml: toml });
+    if (!wiz.open || session !== wiz.session) return { ok: false, cancelled: true, error: '' };
+    if (!put.ok) return { ok: false, error: put.error || 'Could not save configuration.' };
+    wiz.touched[scope] = true;
+    if (typeof onPhase === 'function') onPhase('starting');
+    var restart = await apiCall('POST', '/api/core/apps/' + encodeURIComponent(scope) + '/restart');
+    if (!wiz.open || session !== wiz.session) return { ok: false, cancelled: true, error: '' };
+    if (!restart.ok) return { ok: false, error: restart.error || 'Could not start app.' };
+    return { ok: true };
+  }
+
+  async function wizApplyApp() {
+    if (!wiz.open || wiz.mode !== 'app' || wiz.busy) return;
+    var scope = wiz.scope;
+    var errors = validateSettings(scope, wiz.drafts[scope] || {});
+    if (Object.keys(errors).length) {
+      refreshWizardUI();
+      wizFocusFirstInvalid(scope);
+      return;
+    }
+    var session = wiz.session;
+    wiz.busy = true;
+    wiz.phase = 'saving';
+    wiz.actionError = '';
+    renderWizard();
+    var res = await wizApplyAppScope(scope, session, function (phase) {
+      if (!wiz.open || session !== wiz.session) return;
+      wiz.phase = phase;
+      updateWizFoot();
+    });
+    if (!wiz.open || session !== wiz.session) return;
+    wiz.busy = false;
+    wiz.phase = '';
+    if (!res || res.cancelled) return;
+    if (!res.ok) {
+      wiz.actionError = res.error || 'Could not save and start the app.';
+      renderWizard('#wizTitle');
+      return;
+    }
+    var label = scopeDef(scope).label + (wiz.initialRunning ? ' restarted' : ' started');
+    wizCloseAndRefresh({ touched: Object.keys(wiz.touched || {}), toastMsg: label });
+  }
+
+  async function wizSkipOnboarding() {
+    if (!wiz.open || wiz.mode !== 'onboarding' || wiz.busy) return;
+    var session = wiz.session;
+    wiz.busy = true;
+    wiz.phase = 'skipping';
+    wiz.completeError = '';
+    renderWizard();
+    var res = await apiCall('POST', '/api/core/onboarding/complete', {});
+    if (!wiz.open || session !== wiz.session) return;
+    wiz.busy = false;
+    wiz.phase = '';
+    if (!res.ok) {
+      wiz.completeError = res.error || 'Could not complete setup.';
+      renderWizard('#wizTitle');
+      return;
+    }
+    wizCloseAndRefresh({
+      touched: Object.keys(wiz.touched || {}),
+      toastMsg: 'Setup skipped — configure apps anytime from Operations'
+    });
+  }
+
+  async function wizCompleteOnboarding(session) {
+    if (!wiz.open || session !== wiz.session) return;
+    wiz.busy = true;
+    wiz.phase = 'completing';
+    wiz.completeError = '';
+    renderWizard();
+    var res = await apiCall('POST', '/api/core/onboarding/complete', {});
+    if (!wiz.open || session !== wiz.session) return;
+    wiz.busy = false;
+    wiz.phase = '';
+    if (!res.ok) {
+      wiz.completeError = res.error || 'Could not complete setup.';
+      renderWizard('#wizTitle');
+      return;
+    }
+    var selected = wizEnabledScopes();
+    var started = selected.filter(function (s) { var r = wiz.results[s]; return r && r.state === 'ok'; }).length;
+    var msg = selected.length
+      ? ('Setup complete · ' + started + ' app' + (started === 1 ? '' : 's') + ' started')
+      : 'Setup complete — no apps selected';
+    wizCloseAndRefresh({ touched: Object.keys(wiz.touched || {}), toastMsg: msg });
+  }
+
+  async function wizFinishOnboarding() {
+    if (!wiz.open || wiz.mode !== 'onboarding' || wiz.busy) return;
+    var selected = wizEnabledScopes();
+    for (var v = 0; v < selected.length; v++) {
+      var vErrs = validateSettings(selected[v], wiz.drafts[selected[v]] || {});
+      if (Object.keys(vErrs).length) {
+        var steps = wizStepList();
+        for (var si = 0; si < steps.length; si++) {
+          if (steps[si].type === 'app' && steps[si].scope === selected[v]) { wiz.step = si; break; }
+        }
+        renderWizard('#wizTitle');
+        wizFocusFirstInvalid(selected[v]);
+        return;
+      }
+    }
+    selected.forEach(function (scope) {
+      if (!wiz.results[scope]) wiz.results[scope] = { state: 'pending', error: '' };
+    });
+    var session = wiz.session;
+    wiz.busy = true;
+    wiz.phase = 'applying';
+    wiz.completeError = '';
+    if (!selected.length) {
+      await wizCompleteOnboarding(session);
+      return;
+    }
+    renderWizard();
+    for (var i = 0; i < selected.length; i++) {
+      var scope = selected[i];
+      var r = wiz.results[scope] || { state: 'pending', error: '' };
+      if (r.state === 'ok') continue;
+      r.state = 'saving';
+      r.error = '';
+      wiz.results[scope] = r;
+      renderWizard();
+      var res = await wizApplyAppScope(scope, session, function (phase) {
+        if (!wiz.open || session !== wiz.session) return;
+        r.state = phase;
+        renderWizard();
+      });
+      if (!wiz.open || session !== wiz.session) return;
+      if (!res || res.cancelled) return;
+      if (res.ok) { r.state = 'ok'; r.error = ''; }
+      else { r.state = 'err'; r.error = res.error || 'Could not start app.'; }
+      wiz.results[scope] = r;
+      renderWizard();
+    }
+    if (!wiz.open || session !== wiz.session) return;
+    wiz.busy = false;
+    wiz.phase = '';
+    var failed = selected.filter(function (s) { var rr = wiz.results[s]; return rr && rr.state === 'err'; });
+    if (failed.length) {
+      renderWizard('#wizTitle');
+      toast(failed.length + ' app' + (failed.length === 1 ? '' : 's') + ' failed to start — review and retry', 'err');
+      return;
+    }
+    await wizCompleteOnboarding(session);
+  }
+
+  function wizOnClick(e) {
+    if (!wiz.open) return;
+    var root = document.getElementById('wizRoot');
+    if (!root) return;
+    var t = e.target;
+    if (!t || !t.closest) return;
+    var el = t.closest('[data-wiz-action]');
+    if (!el || !root.contains(el)) return;
+    if (el.disabled) return;
+    var action = el.getAttribute('data-wiz-action');
+    switch (action) {
+      case 'close': e.preventDefault(); wizRequestClose(); break;
+      case 'cancel': e.preventDefault(); wizCancelApp(); break;
+      case 'next': e.preventDefault(); wizNext(); break;
+      case 'back': e.preventDefault(); wizBack(); break;
+      case 'finish': e.preventDefault(); wizFinishOnboarding(); break;
+      case 'skip': e.preventDefault(); wizSkipOnboarding(); break;
+      case 'skip-confirm': e.preventDefault(); wizSkipOnboarding(); break;
+      case 'skip-cancel': e.preventDefault(); wizCancelSkipConfirm(); break;
+      case 'change-apps': e.preventDefault(); wizChangeApps(); break;
+      case 'edit': e.preventDefault(); wizEditScope(el.getAttribute('data-scope') || ''); break;
+      case 'apply': e.preventDefault(); wizApplyApp(); break;
+      case 'storage': e.preventDefault(); wizSetStorageValue(el.getAttribute('data-value') || ''); break;
+      case 'toggle': e.preventDefault(); wizToggleAllowDelete(); break;
+      default: break;
+    }
+  }
+
+  function wizOnInput(e) {
+    if (!wiz.open) return;
+    var t = e.target;
+    if (!t || !t.getAttribute) return;
+    if (!t.getAttribute('data-wiz-setting')) return;
+    var type = String(t.type || '').toLowerCase();
+    if (type === 'checkbox' || type === 'radio' || String(t.tagName || '').toUpperCase() === 'SELECT') return;
+    wizHandleSettingChange(t, false);
+  }
+
+  function wizOnChange(e) {
+    if (!wiz.open) return;
+    var t = e.target;
+    if (!t || !t.getAttribute) return;
+    if (t.getAttribute('data-wiz-app')) {
+      wizSetSelected(t.getAttribute('data-wiz-app'), !!t.checked);
+      return;
+    }
+    if (!t.getAttribute('data-wiz-setting')) return;
+    var type = String(t.type || '').toLowerCase();
+    var tag = String(t.tagName || '').toUpperCase();
+    if (tag === 'SELECT' || type === 'checkbox' || type === 'radio') {
+      wizHandleSettingChange(t, true);
+    }
+  }
+
+  function injectWizardStyle() {
+    try {
+      if (typeof BH.addStyle === 'function') BH.addStyle(WIZ_CSS, 'bh-ops-wizard-css');
+    } catch (e) { /* ignore */ }
+  }
+
+  function initWizard() {
+    if (wiz.listenerBound) return;
+    document.addEventListener('click', wizOnClick);
+    document.addEventListener('input', wizOnInput);
+    document.addEventListener('change', wizOnChange);
+    wiz.listenerBound = true;
+  }
+
+  /* ==========================================================================
      Delegated events
      ========================================================================== */
   function onDocClick(e) {
@@ -3846,6 +5218,11 @@
       case 'app-op': {
         if (e) e.preventDefault();
         appOp(el.getAttribute('data-app') || '', el.getAttribute('data-op') || '', el);
+        break;
+      }
+      case 'app-wizard': {
+        if (e) e.preventDefault();
+        openAppWizard(el.getAttribute('data-app') || '', el);
         break;
       }
       case 'copy-app-config': {
@@ -4054,6 +5431,10 @@
      Init
      ========================================================================== */
   injectStyle();
+  injectWizardStyle();
+  initWizard();
+  BH.maybeStartOnboarding = maybeStartOnboarding;
+  BH.resetSetupState = resetSetupState;
   // Settings scope entries are already provided by app-core's admin palette;
   // keeping this registration would duplicate them.
   if (typeof BH.registerView === 'function') {
