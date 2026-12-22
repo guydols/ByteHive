@@ -141,6 +141,120 @@ impl Default for FrameworkSection {
     }
 }
 
+impl FrameworkSection {
+    /// Return a copy with surrounding whitespace trimmed from the fields
+    /// where trimming is meaningful (`http_addr`, `web_root`, `log_level`).
+    /// The token is left verbatim so secrets are never silently altered.
+    pub fn normalized(&self) -> Self {
+        Self {
+            http_addr: self.http_addr.trim().to_string(),
+            http_token: self.http_token.clone(),
+            web_root: self.web_root.trim().to_string(),
+            log_level: self.log_level.trim().to_string(),
+        }
+    }
+
+    /// Validate the framework settings edited through the admin UI.
+    ///
+    /// * `http_addr`: trimmed non-empty `host:port` (hostname or bracketed
+    ///   IPv6; port 1..=65535; no whitespace or control characters).
+    /// * `log_level`: one of `trace|debug|info|warn|error`.
+    /// * `web_root`: may be empty; no control characters or newlines.
+    /// * `http_token`: may be empty; no control characters or newlines.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        let addr = self.http_addr.trim();
+        if addr.is_empty() {
+            return Err(CoreError::Config("http_addr must not be empty".into()));
+        }
+        if addr.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(CoreError::Config(
+                "http_addr must not contain whitespace or control characters".into(),
+            ));
+        }
+        let (host, port_str) = if let Some(rest) = addr.strip_prefix('[') {
+            let Some(close) = rest.find(']') else {
+                return Err(CoreError::Config(
+                    "http_addr has an unterminated IPv6 bracket".into(),
+                ));
+            };
+            let host = &rest[..close];
+            if host.is_empty() || host.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(CoreError::Config(
+                    "http_addr has an invalid bracketed IPv6 host".into(),
+                ));
+            }
+            let after = &rest[close + 1..];
+            let Some(port) = after.strip_prefix(':') else {
+                return Err(CoreError::Config(
+                    "http_addr must be host:port (missing port)".into(),
+                ));
+            };
+            (host, port)
+        } else {
+            let Some((host, port)) = addr.rsplit_once(':') else {
+                return Err(CoreError::Config(
+                    "http_addr must be host:port".into(),
+                ));
+            };
+            if host.is_empty() {
+                return Err(CoreError::Config(
+                    "http_addr host must not be empty".into(),
+                ));
+            }
+            if host.contains(':') || host.contains('[') || host.contains(']') {
+                return Err(CoreError::Config(
+                    "http_addr has an invalid host".into(),
+                ));
+            }
+            let host_ok = host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+            if !host_ok {
+                return Err(CoreError::Config(
+                    "http_addr has an invalid host".into(),
+                ));
+            }
+            (host, port)
+        };
+        let _ = host;
+        if port_str.is_empty() || !port_str.chars().all(|c| c.is_ascii_digit()) {
+            return Err(CoreError::Config(
+                "http_addr port must be a number between 1 and 65535".into(),
+            ));
+        }
+        let port: u32 = port_str
+            .parse()
+            .map_err(|_| CoreError::Config("http_addr port is out of range".into()))?;
+        if !(1..=65535).contains(&port) {
+            return Err(CoreError::Config(
+                "http_addr port must be between 1 and 65535".into(),
+            ));
+        }
+
+        let log_level = self.log_level.trim();
+        match log_level {
+            "trace" | "debug" | "info" | "warn" | "error" => {}
+            _ => {
+                return Err(CoreError::Config(
+                    "log_level must be one of trace, debug, info, warn, error".into(),
+                ))
+            }
+        }
+
+        if self.web_root.chars().any(|c| c.is_control() || c == '\n' || c == '\r') {
+            return Err(CoreError::Config(
+                "web_root must not contain control characters or newlines".into(),
+            ));
+        }
+        if self.http_token.chars().any(|c| c.is_control() || c == '\n' || c == '\r') {
+            return Err(CoreError::Config(
+                "http_token must not contain control characters or newlines".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn default_http_addr() -> String {
     "0.0.0.0:9000".into()
 }

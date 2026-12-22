@@ -1,6 +1,7 @@
 use crate::app::{App, AppContext, AppManifest};
 use crate::bus::MessageBus;
-use crate::config::{AppConfig, FrameworkConfig};
+use crate::config::{AppConfig, FrameworkConfig, FrameworkSection};
+use crate::config_store::ConfigStore;
 use crate::error::CoreError;
 use crate::http::{HttpRequest, HttpResponse};
 use crate::shares::ShareStore;
@@ -42,6 +43,10 @@ pub struct AppInfo {
 
     pub config_toml: String,
 
+    /// Structured form of `config_toml` for the dashboard's visual setting
+    /// controls. Falls back to an empty object if serialization fails.
+    pub config_json: serde_json::Value,
+
     pub uptime_secs: Option<u64>,
 }
 
@@ -78,6 +83,8 @@ impl Slot {
             status: self.status.clone(),
             status_detail: self.status_detail.clone(),
             config_toml: toml::to_string_pretty(&self.config.inner).unwrap_or_default(),
+            config_json: serde_json::to_value(&self.config.inner)
+                .unwrap_or_else(|_| serde_json::json!({})),
             uptime_secs: self.started_at.map(|t| t.elapsed().as_secs()),
         }
     }
@@ -282,6 +289,16 @@ impl AppRegistry {
         self.start_app(name)
     }
 
+    /// Load the current `[framework]` section from disk via [`ConfigStore`].
+    pub fn framework_section(&self) -> Result<FrameworkSection, CoreError> {
+        Ok(ConfigStore::new(&self.config_path).load()?.framework)
+    }
+
+    /// Validate and persist the `[framework]` section to disk.
+    pub fn update_framework_config(&self, section: &FrameworkSection) -> Result<(), CoreError> {
+        ConfigStore::new(&self.config_path).save_framework_section(section)
+    }
+
     pub fn update_config(&self, name: &str, toml_str: &str) -> Result<(), CoreError> {
         let value: toml::Value = toml::from_str(toml_str)
             .map_err(|e| CoreError::Config(format!("TOML parse error: {e}")))?;
@@ -291,6 +308,10 @@ impl AppRegistry {
             .iter_mut()
             .find(|s| s.manifest.name == name)
             .ok_or_else(|| CoreError::AppNotFound(name.to_string()))?;
+
+        // Persist before mutating the live slot: if the file write fails, the
+        // in-memory config stays untouched.
+        ConfigStore::new(&self.config_path).save_app_config(name, &value)?;
 
         slot.config = AppConfig { inner: value };
         log::info!("config updated for app '{name}' — restart to apply");

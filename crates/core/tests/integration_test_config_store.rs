@@ -1,5 +1,5 @@
 use bytehive_core::config::{GrantDef, ShareDef, SpacesConfig};
-use bytehive_core::config_store::{splice_shares_grants, ConfigStore};
+use bytehive_core::config_store::{splice_app_sections, splice_shares_grants, ConfigStore};
 use bytehive_core::error::CoreError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -283,6 +283,130 @@ fn store_splice_shares_grants_persists_and_roundtrips() {
     assert_eq!(cfg2.grants, grants);
     assert_eq!(cfg2.spaces, spaces);
     assert!(std::fs::read_to_string(&path).unwrap().contains("# keep me"));
+}
+
+#[test]
+fn save_app_config_replaces_nested_sections_and_preserves_other_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let store = ConfigStore::new(&path);
+    std::fs::write(
+        &path,
+        r#"# header comment
+[framework]
+http_addr = "127.0.0.1:9000"
+
+# alpha old config
+[apps.alpha]
+mode = "old"
+
+[[apps.alpha.shares]]
+id = "old-share"
+name = "Old"
+
+# beta stays put
+[apps.beta]
+root = "/srv/beta"
+
+[[users]]
+username = "admin"
+password_hash = "hash"
+
+# footer comment
+"#,
+    )
+    .unwrap();
+
+    let value: toml::Value = toml::from_str(
+        "mode = \"new\"\n\n[[shares]]\nid = \"s1\"\nname = \"Docs\"\npath = \"/srv/docs\"\nowner = \"admin\"\n",
+    )
+    .unwrap();
+    store.save_app_config("alpha", &value).unwrap();
+
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("# header comment"), "{raw}");
+    assert!(raw.contains("# alpha old config"), "{raw}");
+    assert!(raw.contains("# beta stays put"), "{raw}");
+    assert!(raw.contains("# footer comment"), "{raw}");
+    assert!(raw.contains("[framework]"), "{raw}");
+    assert!(raw.contains("[apps.beta]"), "{raw}");
+    assert!(raw.contains("root = \"/srv/beta\""), "{raw}");
+    assert!(raw.contains("[[users]]"), "{raw}");
+    assert!(!raw.contains("mode = \"old\""), "{raw}");
+    assert!(!raw.contains("old-share"), "{raw}");
+    assert!(raw.contains("[apps.alpha]"), "{raw}");
+    assert!(raw.contains("mode = \"new\""), "{raw}");
+    assert!(raw.contains("[[apps.alpha.shares]]"), "{raw}");
+    assert!(raw.contains("id = \"s1\""), "{raw}");
+
+    let cfg = store.load().unwrap();
+    assert_eq!(cfg.apps["alpha"], value);
+    assert_eq!(cfg.apps["beta"]["root"].as_str(), Some("/srv/beta"));
+    assert_eq!(cfg.framework.http_addr, "127.0.0.1:9000");
+    assert_eq!(cfg.users[0].username, "admin");
+
+    // Saving a simpler value removes all previously nested sections.
+    let simple: toml::Value = toml::from_str("mode = \"plain\"").unwrap();
+    store.save_app_config("alpha", &simple).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("[[apps.alpha.shares]]"), "{raw}");
+    assert!(!raw.contains("id = \"s1\""), "{raw}");
+    assert!(raw.contains("mode = \"plain\""), "{raw}");
+    assert!(raw.contains("# footer comment"), "{raw}");
+    assert_eq!(store.load().unwrap().apps["alpha"], simple);
+}
+
+#[test]
+fn save_app_config_appends_absent_app_and_handles_quoted_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let store = ConfigStore::new(&path);
+    std::fs::write(
+        &path,
+        "# existing\n[framework]\nhttp_addr = \"127.0.0.1:9000\"\n",
+    )
+    .unwrap();
+
+    let value: toml::Value = toml::from_str("enabled = true").unwrap();
+    store.save_app_config("gamma", &value).unwrap();
+
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.starts_with("# existing"), "{raw}");
+    assert!(raw.contains("[apps.gamma]"), "{raw}");
+    assert!(raw.contains("enabled = true"), "{raw}");
+    assert_eq!(store.load().unwrap().apps["gamma"], value);
+
+    // Quoted app names round-trip through serialization and splicing.
+    let quoted_name = "my app";
+    store.save_app_config(quoted_name, &value).unwrap();
+    let updated: toml::Value = toml::from_str("enabled = false").unwrap();
+    store.save_app_config(quoted_name, &updated).unwrap();
+    let cfg = store.load().unwrap();
+    assert_eq!(cfg.apps[quoted_name], updated);
+    assert_eq!(cfg.apps["gamma"], value);
+}
+
+#[test]
+fn splice_app_sections_matches_path_components_not_name_prefixes() {
+    let original = r#"[apps.notes]
+a = 1
+
+[apps.notes_extra]
+keep = true
+
+[[apps.notes.files]]
+path = "old"
+"#;
+    let fresh = "[apps.notes]\na = 2\n";
+    let out = splice_app_sections(original, "notes", fresh);
+    assert!(out.contains("[apps.notes_extra]"), "{out}");
+    assert!(out.contains("keep = true"), "{out}");
+    assert!(!out.contains("[[apps.notes.files]]"), "{out}");
+    assert!(!out.contains("path = \"old\""), "{out}");
+    assert!(out.contains("a = 2"), "{out}");
+    let parsed: toml::Value = toml::from_str(&out).expect("spliced TOML is valid");
+    assert_eq!(parsed["apps"]["notes"]["a"].as_integer(), Some(2));
+    assert_eq!(parsed["apps"]["notes_extra"]["keep"].as_bool(), Some(true));
 }
 
 #[test]
