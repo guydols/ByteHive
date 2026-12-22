@@ -729,6 +729,183 @@ fn drain_action_journal_empty_stop_partial_and_wire_order() {
 }
 
 #[test]
+fn send_paths_to_server_filters_excluded_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_client, engine) = test_client(root, "cli");
+    engine.set_exclusions(Arc::new(Exclusions::compile(&ExclusionConfig {
+        exclude_patterns: vec!["*.log".into()],
+        exclude_regex: vec![],
+    })));
+    write_old(root, "skip.log", b"secret");
+    write_old(root, "ok.txt", b"hello");
+    engine.scan().unwrap();
+    let gs = new_shared_state();
+    {
+        let mut s = gs.write();
+        s.status = ConnectionStatus::Idle;
+        s.files_sent = 3;
+        s.bytes_sent = 30;
+    }
+    let (conn, peer) = loopback_pair();
+
+    send_paths_to_server(
+        &engine,
+        &conn,
+        &None,
+        &Some(gs.clone()),
+        vec![PathBuf::from("skip.log"), PathBuf::from("ok.txt")],
+    )
+    .unwrap();
+    match recv_msg(&peer) {
+        Message::Bundle(b) => {
+            let paths: Vec<PathBuf> = b
+                .files
+                .iter()
+                .map(|f| f.metadata.rel_path.clone())
+                .collect();
+            assert_eq!(paths, vec![PathBuf::from("ok.txt")]);
+        }
+        other => panic!("expected Bundle for ok.txt, got {other:?}"),
+    }
+    let snap = gs.read().clone();
+    assert_eq!(snap.files_sent, 4);
+    assert_eq!(snap.bytes_sent, 35);
+    assert_eq!(snap.transfer_done, 5);
+
+    // A batch consisting solely of excluded paths sends nothing and does not
+    // adjust cumulative counters.
+    send_paths_to_server(
+        &engine,
+        &conn,
+        &None,
+        &Some(gs.clone()),
+        vec![PathBuf::from("skip.log")],
+    )
+    .unwrap();
+    assert!(recv_none(&peer, Duration::from_millis(100)));
+    let snap = gs.read().clone();
+    assert_eq!(snap.files_sent, 4);
+    assert_eq!(snap.bytes_sent, 35);
+}
+
+#[test]
+fn flush_to_server_skips_excluded_renames_ready_and_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_client, engine) = test_client(root, "cli");
+    engine.set_exclusions(Arc::new(Exclusions::compile(&ExclusionConfig {
+        exclude_patterns: vec!["*.log".into()],
+        exclude_regex: vec![],
+    })));
+    write_old(root, "ok.txt", b"ok");
+    write_old(root, "skip.log", b"secret");
+    write_old(root, "drop.log", b"drop");
+    engine.scan().unwrap();
+    let (conn, peer) = loopback_pair();
+    let mut pending = PendingChanges::new();
+    pending
+        .renames
+        .push((PathBuf::from("a.log"), PathBuf::from("b.log")));
+    pending
+        .renames
+        .push((PathBuf::from("a.txt"), PathBuf::from("b.txt")));
+    pending.ready.insert(PathBuf::from("skip.log"));
+    pending.ready.insert(PathBuf::from("ok.txt"));
+    pending.deletes.insert(PathBuf::from("drop.log"));
+    pending.deletes.insert(PathBuf::from("gone.txt"));
+
+    flush_to_server(&engine, &conn, &mut pending, &None, &None).unwrap();
+
+    let mut saw_rename = false;
+    let mut saw_bundle = false;
+    let mut saw_delete = false;
+    for _ in 0..3 {
+        match recv_msg(&peer) {
+            Message::Rename { from, to, .. } => {
+                assert_eq!(from, PathBuf::from("a.txt"));
+                assert_eq!(to, PathBuf::from("b.txt"));
+                saw_rename = true;
+            }
+            Message::Bundle(b) => {
+                let paths: Vec<PathBuf> = b
+                    .files
+                    .iter()
+                    .map(|f| f.metadata.rel_path.clone())
+                    .collect();
+                assert_eq!(paths, vec![PathBuf::from("ok.txt")]);
+                saw_bundle = true;
+            }
+            Message::Delete { paths, .. } => {
+                assert_eq!(paths, vec![PathBuf::from("gone.txt")]);
+                saw_delete = true;
+            }
+            other => panic!("unexpected message after excluded flush: {other:?}"),
+        }
+    }
+    assert!(saw_rename && saw_bundle && saw_delete);
+    assert!(recv_none(&peer, Duration::from_millis(100)));
+    let ledger = engine.ledger_snapshot();
+    assert!(ledger.contains(Path::new("gone.txt")));
+    assert!(!ledger.contains(Path::new("drop.log")));
+}
+
+#[test]
+fn drain_action_journal_skips_excluded_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_client, engine) = test_client(root, "cli");
+    engine.set_exclusions(Arc::new(Exclusions::compile(&ExclusionConfig {
+        exclude_patterns: vec!["*.log".into()],
+        exclude_regex: vec![],
+    })));
+    write_old(root, "ok.txt", b"hello");
+    write_old(root, "skip.log", b"secret");
+    engine.scan().unwrap();
+    engine
+        .journal()
+        .upsert(PathBuf::from("skip.log"), 10)
+        .unwrap();
+    engine
+        .journal()
+        .upsert(PathBuf::from("ok.txt"), 11)
+        .unwrap();
+    engine
+        .journal()
+        .delete(PathBuf::from("gone.log"), 12)
+        .unwrap();
+
+    let mut sent: Vec<Message> = Vec::new();
+    let mut send = |m: Message| -> io::Result<()> {
+        sent.push(m);
+        Ok(())
+    };
+    let mut ack = |upto: u64| -> io::Result<u64> { Ok(upto) };
+    let stats = drain_action_journal(&engine, &mut send, &mut ack).unwrap();
+    assert_eq!(stats.files_sent, 1);
+    assert_eq!(stats.bytes_sent, 5);
+    assert!(engine.journal().snapshot().is_empty());
+    assert!(!sent.iter().any(|m| match m {
+        Message::Delete { paths, .. } => paths.iter().any(|p| p == Path::new("gone.log")),
+        Message::Rename { from, to, .. } => {
+            from.to_string_lossy().contains(".log") || to.to_string_lossy().contains(".log")
+        }
+        Message::Bundle(b) => b
+            .files
+            .iter()
+            .any(|f| f.metadata.rel_path == Path::new("skip.log")),
+        _ => false,
+    }));
+    assert!(sent.iter().any(|m| match m {
+        Message::Bundle(b) => b
+            .files
+            .iter()
+            .any(|f| f.metadata.rel_path == Path::new("ok.txt")),
+        _ => false,
+    }));
+}
+
+#[test]
 fn send_paths_to_server_veto_empty_and_success() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -799,6 +976,47 @@ fn send_paths_to_server_veto_empty_and_success() {
     }
     assert!(saw_stats);
     client.bus = None;
+}
+
+#[test]
+fn send_paths_to_server_accumulates_over_cumulative_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_client, engine) = test_client(root, "cli");
+    write_old(root, "ok.txt", b"hello");
+    engine.scan().unwrap();
+    let gs = new_shared_state();
+    {
+        let mut s = gs.write();
+        s.status = ConnectionStatus::Idle;
+        s.files_sent = 10;
+        s.bytes_sent = 1000;
+        s.files_received = 4;
+        s.bytes_received = 500;
+        s.transfer_total = 9999;
+        s.transfer_done = 1234;
+    }
+    let (conn, _peer) = loopback_pair();
+
+    send_paths_to_server(
+        &engine,
+        &conn,
+        &None,
+        &Some(gs.clone()),
+        vec![PathBuf::from("ok.txt")],
+    )
+    .unwrap();
+
+    let snap = gs.read().clone();
+    assert_eq!(snap.status, ConnectionStatus::Syncing);
+    // Existing cumulative counters are preserved and incremented.
+    assert_eq!(snap.files_sent, 11);
+    assert_eq!(snap.bytes_sent, 1005);
+    assert_eq!(snap.files_received, 4);
+    assert_eq!(snap.bytes_received, 500);
+    // Progress-only fields reset on Idle->Syncing, then track this batch.
+    assert_eq!(snap.transfer_total, 0);
+    assert_eq!(snap.transfer_done, 5);
 }
 
 #[test]
@@ -899,6 +1117,47 @@ fn flush_to_server_renames_ready_stable_deletes_and_stats() {
     let mut empty = PendingChanges::new();
     flush_to_server(&engine, &conn, &mut empty, &None, &None).unwrap();
     assert!(recv_none(&peer, Duration::from_millis(100)));
+}
+
+#[test]
+fn flush_to_server_burst_accumulates_cumulative_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_client, engine) = test_client(root, "cli");
+    write_old(root, "ready.txt", b"ready");
+    write_old(root, "stable.txt", b"stable");
+    engine.scan().unwrap();
+    let gs = new_shared_state();
+    {
+        let mut s = gs.write();
+        s.status = ConnectionStatus::Idle;
+        s.files_sent = 7;
+        s.bytes_sent = 700;
+        s.files_received = 2;
+        s.bytes_received = 200;
+        s.transfer_total = 100;
+        s.transfer_done = 90;
+    }
+    let (conn, _peer) = loopback_pair();
+    let mut pending = PendingChanges::new();
+    pending
+        .renames
+        .push((PathBuf::from("old.txt"), PathBuf::from("new.txt")));
+    pending.live.push((PathBuf::from("stable.txt"), 123));
+    pending.ready.insert(PathBuf::from("ready.txt"));
+    pending.changes.insert(PathBuf::from("stable.txt"));
+    pending.deletes.insert(PathBuf::from("gone.txt"));
+
+    flush_to_server(&engine, &conn, &mut pending, &None, &Some(gs.clone())).unwrap();
+
+    let snap = gs.read().clone();
+    assert_eq!(snap.status, ConnectionStatus::Syncing);
+    assert_eq!(snap.files_sent, 9, "7 + ready + stable");
+    assert_eq!(snap.bytes_sent, 711, "700 + 5 + 6");
+    assert_eq!(snap.files_received, 2);
+    assert_eq!(snap.bytes_received, 200);
+    assert_eq!(snap.transfer_total, 0);
+    assert_eq!(snap.transfer_done, 11, "5 + 6 bytes in this batch");
 }
 
 #[test]

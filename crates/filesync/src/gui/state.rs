@@ -274,6 +274,9 @@ pub struct SyncSnapshot {
     pub bytes_received: u64,
 
     pub transfer_total: u64,
+    /// Bytes transferred so far in the current progress operation
+    /// (initial sync or the active live-sync batch).
+    pub transfer_done: u64,
 
     /// Timestamp of the most recent incremental (live) sync activity —
     /// used to detect when a live-sync batch has gone quiet so the UI can
@@ -303,6 +306,7 @@ impl Default for SyncSnapshot {
             files_received: 0,
             bytes_received: 0,
             transfer_total: 0,
+            transfer_done: 0,
             last_activity: None,
             conflicts: Vec::new(),
             shares: Vec::new(),
@@ -320,15 +324,14 @@ impl SyncSnapshot {
 
     /// Marks the start (or continuation) of a live incremental-sync batch.
     /// Transitions the status to `Syncing` and, if this is the start of a
-    /// new batch (status was previously `Idle`), resets the transfer
-    /// counters so the UI reflects only this batch's progress.
+    /// new batch (status was previously `Idle`), resets the progress-only
+    /// transfer fields. Cumulative lifetime counters (`files_sent`,
+    /// `bytes_sent`, `files_received`, `bytes_received`) are never reset
+    /// while the app runs.
     pub fn begin_sync_activity(&mut self) {
         if self.status == ConnectionStatus::Idle {
-            self.files_sent = 0;
-            self.bytes_sent = 0;
-            self.files_received = 0;
-            self.bytes_received = 0;
             self.transfer_total = 0;
+            self.transfer_done = 0;
             self.status = ConnectionStatus::Syncing;
         }
         self.last_activity = Some(Instant::now());

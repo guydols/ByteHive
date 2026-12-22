@@ -155,6 +155,7 @@ fn sync_snapshot_default_values() {
     assert_eq!(snap.files_received, 0);
     assert_eq!(snap.bytes_received, 0);
     assert_eq!(snap.transfer_total, 0);
+    assert_eq!(snap.transfer_done, 0);
     assert!(snap.last_connected.is_none());
     assert!(snap.last_activity.is_none());
     assert!(snap.log.entries().is_empty());
@@ -170,15 +171,25 @@ fn sync_snapshot_log_event_appends() {
 }
 
 #[test]
-fn begin_sync_activity_transitions_from_idle_and_resets_counters() {
+fn begin_sync_activity_transitions_from_idle_and_preserves_cumulative_counters() {
     let mut snap = SyncSnapshot::default();
     snap.status = ConnectionStatus::Idle;
+    snap.files_sent = 7;
     snap.bytes_sent = 500;
     snap.files_received = 3;
+    snap.bytes_received = 120;
+    snap.transfer_total = 1000;
+    snap.transfer_done = 250;
     snap.begin_sync_activity();
     assert_eq!(snap.status, ConnectionStatus::Syncing);
-    assert_eq!(snap.bytes_sent, 0);
-    assert_eq!(snap.files_received, 0);
+    // Cumulative counters must never be reset while the app runs.
+    assert_eq!(snap.files_sent, 7);
+    assert_eq!(snap.bytes_sent, 500);
+    assert_eq!(snap.files_received, 3);
+    assert_eq!(snap.bytes_received, 120);
+    // Only the current-progress fields reset on a fresh Idle->Syncing batch.
+    assert_eq!(snap.transfer_total, 0);
+    assert_eq!(snap.transfer_done, 0);
     assert!(snap.last_activity.is_some());
 }
 
@@ -187,9 +198,15 @@ fn begin_sync_activity_does_not_reset_counters_mid_batch() {
     let mut snap = SyncSnapshot::default();
     snap.status = ConnectionStatus::Syncing;
     snap.bytes_received = 42;
+    snap.files_received = 2;
+    snap.transfer_total = 300;
+    snap.transfer_done = 75;
     snap.begin_sync_activity();
     assert_eq!(snap.status, ConnectionStatus::Syncing);
     assert_eq!(snap.bytes_received, 42);
+    assert_eq!(snap.files_received, 2);
+    assert_eq!(snap.transfer_total, 300);
+    assert_eq!(snap.transfer_done, 75);
 }
 
 #[test]

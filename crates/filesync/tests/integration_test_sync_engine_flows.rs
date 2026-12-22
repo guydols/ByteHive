@@ -313,6 +313,133 @@ fn trash_restore_wrapper_and_purge_expired_lifts_tombstones() {
 }
 
 #[test]
+fn dynamic_exclusions_filter_inbound_scan_capture_and_reinclude() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let engine = make_engine(root, "test-node");
+    fs::write(root.join("keep.txt"), b"keep").unwrap();
+    fs::write(root.join("secret.log"), b"secret").unwrap();
+    engine.scan().unwrap();
+    assert!(engine.get_manifest().files.contains_key(Path::new("secret.log")));
+
+    // Toggle exclusion dynamically at runtime.
+    let ex = Arc::new(Exclusions::compile(&ExclusionConfig {
+        exclude_patterns: vec!["*.log".into()],
+        exclude_regex: vec![],
+    }));
+    engine.set_exclusions(ex);
+    assert!(engine.is_excluded(Path::new("secret.log")));
+    assert!(!engine.is_excluded(Path::new("keep.txt")));
+
+    // Watcher capture ignores newly excluded changes/deletes/renames.
+    engine.capture_fs_event(FsEvent::Changed(PathBuf::from("secret.log")));
+    engine.capture_fs_event(FsEvent::Deleted(PathBuf::from("secret.log")));
+    engine.capture_fs_event(FsEvent::Renamed(
+        PathBuf::from("secret.log"),
+        PathBuf::from("moved.log"),
+    ));
+    engine.capture_fs_event(FsEvent::Changed(PathBuf::from("keep.txt")));
+    assert!(engine.live_delete_tags().is_empty());
+    let journal_ops: Vec<PathBuf> = engine
+        .journal()
+        .snapshot()
+        .iter()
+        .map(|e| e.path.clone())
+        .collect();
+    assert_eq!(journal_ops, vec![PathBuf::from("keep.txt")]);
+
+    // Inbound bundle skips excluded entries without touching existing or
+    // creating new local files.
+    let before = fs::read(root.join("secret.log")).unwrap();
+    let res = engine
+        .apply_bundle(&file_bundle("secret.log", b"new", 2000, None))
+        .unwrap();
+    assert_eq!(res.written, 0);
+    assert_eq!(fs::read(root.join("secret.log")).unwrap(), before);
+    let res = engine
+        .apply_bundle(&file_bundle("fresh.log", b"new", 2000, None))
+        .unwrap();
+    assert_eq!(res.written, 0);
+    assert!(!root.join("fresh.log").exists());
+
+    // Inbound rename skips when either endpoint is excluded.
+    engine
+        .apply_rename_at(
+            &PathBuf::from("secret.log"),
+            &PathBuf::from("kept2.txt"),
+            2000,
+            "node",
+        )
+        .unwrap();
+    assert!(root.join("secret.log").exists());
+    assert!(!root.join("kept2.txt").exists());
+    engine
+        .apply_rename_at(
+            &PathBuf::from("keep.txt"),
+            &PathBuf::from("out.log"),
+            2000,
+            "node",
+        )
+        .unwrap();
+    assert!(root.join("keep.txt").exists());
+    assert!(!root.join("out.log").exists());
+
+    // Inbound delete skips excluded target (no count/tombstone/removal).
+    let n = engine
+        .apply_deletes(&[PathBuf::from("secret.log")], 3000, "node")
+        .unwrap();
+    assert_eq!(n, 0);
+    assert!(root.join("secret.log").exists());
+    assert!(!engine.ledger_snapshot().contains(Path::new("secret.log")));
+
+    // Inbound large-file messages skip excluded paths cleanly.
+    let big_path = PathBuf::from("big.log");
+    let big_meta = meta("big.log", b"data", 2000, hash_of(b"data"));
+    engine
+        .begin_large_file_with_action(big_meta, 1, None)
+        .unwrap();
+    assert!(matches!(
+        engine
+            .receive_large_file_chunk(&big_path, 0, b"data")
+            .unwrap(),
+        ChunkResult::Pending
+    ));
+    assert!(matches!(
+        engine
+            .finish_large_file(&big_path, hash_of(b"data"))
+            .unwrap(),
+        FinishResult::Committed
+    ));
+    assert!(!root.join("big.log").exists());
+
+    // Scan removes the now-excluded path from the manifest but does not
+    // report it as a deletion/tripwire delete.
+    let scanned = engine.scan().unwrap();
+    assert!(!scanned.files.contains_key(Path::new("secret.log")));
+    assert!(scanned.files.contains_key(Path::new("keep.txt")));
+    let report = engine.take_scan_report().unwrap();
+    assert!(
+        report.deleted_paths.is_empty(),
+        "excluded path reported as deleted: {:?}",
+        report.deleted_paths
+    );
+    assert!(report.removed_entries.is_empty());
+    assert!(!engine.ledger_snapshot().contains(Path::new("secret.log")));
+
+    // Re-including resumes normal scanning and watcher capture.
+    engine.set_exclusions(Arc::new(Exclusions::compile(&ExclusionConfig::default())));
+    let reincluded = engine.scan().unwrap();
+    assert!(reincluded.files.contains_key(Path::new("secret.log")));
+    let _ = engine.take_scan_report();
+    engine.capture_fs_event(FsEvent::Changed(PathBuf::from("secret.log")));
+    assert!(engine
+        .journal()
+        .snapshot()
+        .iter()
+        .any(|e| e.path == Path::new("secret.log")));
+}
+
+#[test]
 fn capture_fs_event_policy_journal_branches() {
     let dir = tempdir().unwrap();
     let root = dir.path();

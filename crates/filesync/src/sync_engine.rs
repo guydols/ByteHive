@@ -151,7 +151,7 @@ pub struct SyncEngine {
     suppressed: Arc<RwLock<HashSet<PathBuf>>>,
     suppressed_deletes: Arc<RwLock<HashSet<PathBuf>>>,
     in_progress: RwLock<HashMap<PathBuf, LargeFileAssembly>>,
-    exclusions: Arc<Exclusions>,
+    exclusions: RwLock<Arc<Exclusions>>,
     trash_manager: Arc<TrashManager>,
     full_scan_interval_secs: u64,
     change_sequences: RwLock<HashMap<PathBuf, FileChangeHistory>>,
@@ -335,7 +335,7 @@ impl SyncEngine {
             suppressed: Arc::new(RwLock::new(HashSet::new())),
             suppressed_deletes: Arc::new(RwLock::new(HashSet::new())),
             in_progress: RwLock::new(HashMap::new()),
-            exclusions,
+            exclusions: RwLock::new(exclusions),
             trash_manager,
             full_scan_interval_secs,
             change_sequences: RwLock::new(HashMap::new()),
@@ -505,8 +505,22 @@ impl SyncEngine {
         &self.node_id
     }
 
+    fn exclusions_snapshot(&self) -> Arc<Exclusions> {
+        self.exclusions.read().clone()
+    }
+
+    /// Replace the active exclusion rules. Takes effect immediately for all
+    /// subsequent scans, watcher capture, inbound applies and outbound sends.
+    pub fn set_exclusions(&self, exclusions: Arc<Exclusions>) {
+        log::debug!(
+            "SyncEngine: exclusions updated — {} active rule(s)",
+            exclusions.rule_count()
+        );
+        *self.exclusions.write() = exclusions;
+    }
+
     pub fn is_excluded(&self, rel: &Path) -> bool {
-        self.exclusions.is_excluded(rel)
+        self.exclusions.read().is_excluded(rel)
     }
 
     pub fn is_suppressed(&self, p: &Path) -> bool {
@@ -621,7 +635,7 @@ impl SyncEngine {
             suppressed: self.suppressed.clone(),
             suppressed_deletes: self.suppressed_deletes.clone(),
             in_progress: RwLock::new(HashMap::new()),
-            exclusions: self.exclusions.clone(),
+            exclusions: RwLock::new(self.exclusions_snapshot()),
             trash_manager: self.trash_manager.clone(),
             full_scan_interval_secs: self.full_scan_interval_secs,
             change_sequences: RwLock::new(HashMap::new()),
@@ -781,10 +795,11 @@ impl SyncEngine {
         let _ = self.cleanup_stale_staging();
         let cache = ManifestCache::load(&self.root);
         let prior_cache_for_tripwire = cache.clone();
+        let exclusions = self.exclusions_snapshot();
         let (mut m, mut updated, stats) = manifest::build_manifest(
             &self.root,
             &self.node_id,
-            &self.exclusions,
+            &exclusions,
             Some(&cache),
             dirty,
         )?;
@@ -869,6 +884,12 @@ impl SyncEngine {
             if m.files.contains_key(p) {
                 continue;
             }
+            // A path that was manifested before it became excluded is not a
+            // deletion: exclusion removes it from sync scope without telling
+            // the peer to remove its copy.
+            if exclusions.is_excluded(p) {
+                continue;
+            }
             let tagged = live_tags
                 .iter()
                 .any(|t| p == t || p.starts_with(t));
@@ -884,10 +905,11 @@ impl SyncEngine {
             deleted_paths,
             removed_entries,
         });
-        // Drop live-delete tags for paths that reappeared.
+        // Drop live-delete tags for paths that reappeared or are currently
+        // excluded, so re-including a path resumes normal delete detection.
         {
             let mut tags = self.live_delete_tags.write();
-            tags.retain(|t| !m.files.contains_key(t));
+            tags.retain(|t| !m.files.contains_key(t) && !exclusions.is_excluded(t));
         }
         *self.manifest.write() = m.clone();
         // Cheap upkeep (persisted only when entries actually expire).
@@ -1384,9 +1406,10 @@ impl SyncEngine {
 
     pub fn send_paths(&self, paths: &[PathBuf], conn: &Arc<Connection>) -> std::io::Result<()> {
         let policy = self.policy.read().clone();
+        let exclusions = self.exclusions_snapshot();
         let paths: Vec<PathBuf> = paths
             .iter()
-            .filter(|p| policy.can_write(p))
+            .filter(|p| policy.can_write(p) && !exclusions.is_excluded(p))
             .cloned()
             .collect();
         if paths.is_empty() {
@@ -1425,7 +1448,12 @@ impl SyncEngine {
     pub fn create_bundles(&self, paths: &[PathBuf]) -> Vec<FileBundle> {
         let (tx, rx) = bounded::<Message>(PIPELINE_DEPTH);
         let root = self.root.clone();
-        let paths = paths.to_vec();
+        let exclusions = self.exclusions_snapshot();
+        let paths: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| !exclusions.is_excluded(p))
+            .cloned()
+            .collect();
         let engine = Arc::new(self.clone_with_fresh_state());
         thread::spawn(move || {
             let stamp_engine = engine.clone();
@@ -1469,6 +1497,7 @@ impl SyncEngine {
         let mut written = Vec::new();
         let mut result = ApplyResult::default();
         let mut dir_mtimes: Vec<(RelPath, u64)> = Vec::new();
+        let exclusions = self.exclusions_snapshot();
 
         let outcome = self.apply_bundle_files(
             &safe,
@@ -1476,6 +1505,7 @@ impl SyncEngine {
             &mut written,
             &mut result,
             &mut dir_mtimes,
+            &exclusions,
         );
 
         // Even on a partial failure: persist admitted ledger records, stamp
@@ -1509,12 +1539,20 @@ impl SyncEngine {
         written: &mut Vec<PathBuf>,
         result: &mut ApplyResult,
         dir_mtimes: &mut Vec<(RelPath, u64)>,
+        exclusions: &Exclusions,
     ) -> std::io::Result<()> {
         for fd in &bundle.files {
             let Some(rp) = engine_rel(&fd.metadata.rel_path) else {
                 warn!("rejected unsafe path: {:?}", fd.metadata.rel_path);
                 continue;
             };
+            if exclusions.is_excluded(&fd.metadata.rel_path) {
+                log::debug!(
+                    "apply_bundle: skipping excluded path {:?}",
+                    fd.metadata.rel_path
+                );
+                continue;
+            }
 
             // Resurrection guard: a covering tombstone strictly newer than
             // the comparand (live action stamp, or mtime for catch-up) vetoes
@@ -1664,6 +1702,13 @@ impl SyncEngine {
             warn!("rejected unsafe large-file path: {:?}", metadata.rel_path);
             return Ok(());
         };
+        if self.is_excluded(&metadata.rel_path) {
+            log::debug!(
+                "begin_large_file: skipping excluded path {:?}",
+                metadata.rel_path
+            );
+            return Ok(());
+        }
         let safe = SafeRoot::open(&self.root)?;
 
         // Resurrection guard (same policy as apply_bundle): veto the stream
@@ -1748,6 +1793,10 @@ impl SyncEngine {
     ) -> std::io::Result<ChunkResult> {
         use std::io::{Seek, SeekFrom, Write};
 
+        if self.is_excluded(path) {
+            log::debug!("receive_large_file_chunk: skipping excluded path {path:?}");
+            return Ok(ChunkResult::Pending);
+        }
         let mut map = self.in_progress.write();
         let asm = match map.get_mut(path) {
             Some(a) => a,
@@ -1779,6 +1828,11 @@ impl SyncEngine {
         path: &PathBuf,
         final_hash: [u8; 32],
     ) -> std::io::Result<FinishResult> {
+        if self.is_excluded(path) {
+            log::debug!("finish_large_file: skipping excluded path {path:?}");
+            self.abort_large_file(path);
+            return Ok(FinishResult::Committed);
+        }
         {
             let mut map = self.in_progress.write();
             let asm = match map.get_mut(path) {
@@ -1806,6 +1860,11 @@ impl SyncEngine {
         path: &PathBuf,
         final_hash: [u8; 32],
     ) -> std::io::Result<FinishResult> {
+        if self.is_excluded(path) {
+            log::debug!("commit_large_file: skipping excluded path {path:?}");
+            self.abort_large_file(path);
+            return Ok(FinishResult::Committed);
+        }
         let asm = match self.in_progress.write().remove(path) {
             Some(a) => a,
             None => {
@@ -2054,6 +2113,10 @@ impl SyncEngine {
         action_ms: u64,
         deleter: &str,
     ) -> std::io::Result<()> {
+        if self.is_excluded(from) || self.is_excluded(to) {
+            log::debug!("apply_rename: skipping excluded endpoint: {from:?} → {to:?}");
+            return Ok(());
+        }
         let Some(from_rp) = engine_rel(from) else {
             warn!("apply_rename: rejected unsafe path: {from:?} → {to:?}");
             return Ok(());
@@ -2278,6 +2341,10 @@ impl SyncEngine {
             let Some(rel_rp) = engine_rel(rel) else {
                 continue;
             };
+            if self.is_excluded(rel) {
+                log::debug!("apply_deletes: skipping excluded path {rel:?}");
+                continue;
+            }
             if matches!(
                 safe.kind(&rel_rp)?,
                 Some(EntryKind::Symlink)
@@ -2333,6 +2400,12 @@ impl SyncEngine {
                 .unwrap_or((None, None));
 
             let kind = safe.kind(&rel_rp)?;
+            if kind == Some(EntryKind::Dir) && self.dir_has_excluded_descendant(safe, &rel_rp) {
+                warn!(
+                    "apply_deletes: skipping directory {rel:?} — contains excluded descendant(s)"
+                );
+                continue;
+            }
             if protected.is_empty() {
                 {
                     let mut sup = self.suppressed_deletes.write();
@@ -2403,6 +2476,21 @@ impl SyncEngine {
             *count += 1;
         }
         Ok(())
+    }
+
+    /// True when any filesystem entry beneath `dir` currently matches an
+    /// exclusion rule (used to avoid trashing excluded descendants when a
+    /// remote delete targets their parent directory).
+    fn dir_has_excluded_descendant(&self, safe: &SafeRoot, dir: &RelPath) -> bool {
+        let exclusions = self.exclusions_snapshot();
+        let (entries, _) = safe.walk();
+        entries.iter().any(|(rp, _)| {
+            let p = rp.as_path();
+            p != dir.as_path()
+                && p.starts_with(dir.as_path())
+                && engine_rel(p).is_some()
+                && exclusions.is_excluded(p)
+        })
     }
 
     fn schedule_unsuppress(&self, paths: Vec<PathBuf>) {

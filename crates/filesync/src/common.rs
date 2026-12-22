@@ -191,12 +191,29 @@ impl PendingChanges {
         if self.last_full_scan.elapsed().as_secs() < engine.full_scan_interval_secs() {
             return;
         }
+        // Drop pending work for paths that are now excluded so a stale
+        // pre-toggle action cannot be flushed.
+        self.changes.retain(|p| !engine.is_excluded(p));
+        self.ready.retain(|p| !engine.is_excluded(p));
+        self.deletes.retain(|p| !engine.is_excluded(p));
+        self.delete_origins.retain(|p, _| !engine.is_excluded(p));
+        self.renames
+            .retain(|(from, to)| !engine.is_excluded(from) && !engine.is_excluded(to));
+        self.live.retain(|(p, _)| !engine.is_excluded(p));
         info!("{label}: periodic full re-scan starting …");
         let old = engine.get_manifest();
         match engine.scan() {
             Ok(new) => {
                 self.last_scan_report = engine.take_scan_report();
                 let (changed, deleted) = crate::manifest::diff_manifests(&old, &new);
+                let changed: Vec<PathBuf> = changed
+                    .into_iter()
+                    .filter(|p| !engine.is_excluded(p))
+                    .collect();
+                let deleted: Vec<PathBuf> = deleted
+                    .into_iter()
+                    .filter(|p| !engine.is_excluded(p))
+                    .collect();
                 if !changed.is_empty() {
                     info!(
                         "{label}: periodic scan found {} new/changed path(s)",
@@ -279,6 +296,9 @@ impl PendingChanges {
         let paths: Vec<PathBuf> = self.changes.drain().collect();
         let mut stable = Vec::with_capacity(paths.len());
         for path in paths {
+            if engine.is_excluded(&path) {
+                continue;
+            }
             if engine.is_file_stable(&path) {
                 stable.push(path.clone());
                 // Clear change history for this file since we're processing it
@@ -311,6 +331,10 @@ impl PendingChanges {
         &mut self,
         engine: &SyncEngine,
     ) -> (Vec<PathBuf>, usize, u64) {
+        // Exclusion takes precedence: a now-excluded delete must neither be
+        // sent nor record a tombstone.
+        self.deletes.retain(|p| !engine.is_excluded(p));
+        self.delete_origins.retain(|p, _| !engine.is_excluded(p));
         let (mut paths, original_count) = self.take_deletes(engine.root());
         if original_count < paths.len() {
             // Extras are appended by expand_deleted_ancestors; prune any
@@ -323,7 +347,7 @@ impl PendingChanges {
                 if manifest.files.contains_key(&extra) {
                     continue;
                 }
-                if engine.is_suppressed(&extra) {
+                if engine.is_suppressed(&extra) || engine.is_excluded(&extra) {
                     continue;
                 }
                 kept.push(extra);
@@ -468,9 +492,22 @@ pub fn handle_recv_bundle(
     };
     let apply_result = engine.apply_bundle(effective)?;
 
-    let files_count = bundle.files.iter().filter(|f| !f.metadata.is_dir).count();
-    let dirs_count = bundle.files.iter().filter(|f| f.metadata.is_dir).count();
-    let bytes: u64 = bundle.files.iter().map(|f| f.metadata.size).sum();
+    let files_count = effective
+        .files
+        .iter()
+        .filter(|f| !f.metadata.is_dir && !engine.is_excluded(&f.metadata.rel_path))
+        .count();
+    let dirs_count = effective
+        .files
+        .iter()
+        .filter(|f| f.metadata.is_dir && !engine.is_excluded(&f.metadata.rel_path))
+        .count();
+    let bytes: u64 = effective
+        .files
+        .iter()
+        .filter(|f| !engine.is_excluded(&f.metadata.rel_path))
+        .map(|f| f.metadata.size)
+        .sum();
 
     let applied = apply_result.written;
 
@@ -529,6 +566,10 @@ pub fn handle_recv_large_file_start(
     peer: &str,
     log_prefix: &str,
 ) -> io::Result<()> {
+    if engine.is_excluded(&metadata.rel_path) {
+        info!("{log_prefix}: skipping excluded large-file start {:?} from {peer}", metadata.rel_path);
+        return Ok(());
+    }
     let action_ms = clamp_future_stamp_opt(action_ms, peer, "large-file-start", log_prefix);
     engine
         .begin_large_file_with_action(metadata, total_chunks, action_ms)
@@ -546,6 +587,10 @@ pub fn handle_recv_large_file_chunk(
     peer: &str,
     log_prefix: &str,
 ) -> io::Result<ChunkOutcome> {
+    if engine.is_excluded(path) {
+        log::debug!("{log_prefix}: skipping excluded large-file chunk {path:?} from {peer}");
+        return Ok(ChunkOutcome::Pending);
+    }
     match engine.receive_large_file_chunk(path, chunk_index, data)? {
         ChunkResult::ReadyToCommit(hash) => {
             match engine.commit_large_file(path, hash).map_err(|e| {
@@ -576,6 +621,13 @@ pub fn handle_recv_large_file_end(
     bus: &Option<Arc<MessageBus>>,
     log_prefix: &str,
 ) -> io::Result<LargeFileEndOutcome> {
+    if engine.is_excluded(path) {
+        info!("{log_prefix}: skipping excluded large-file end {path:?} from {peer}");
+        engine.abort_large_file(path);
+        // Preserve the existing outcome enum (no wire failure): the path is
+        // intentionally outside sync scope, so nothing is written or counted.
+        return Ok(LargeFileEndOutcome::Committed);
+    }
     match engine.finish_large_file(path, final_hash)? {
         FinishResult::Committed => {
             info!("{log_prefix}: large file committed {path:?} from {peer}");
@@ -653,7 +705,15 @@ pub fn handle_recv_delete_with_meta(
     log_prefix: &str,
 ) -> io::Result<usize> {
     let deleted_at_ms = clamp_future_stamp(deleted_at_ms, peer, "delete", log_prefix);
-    let n = engine.apply_deletes(paths, deleted_at_ms, deleter)?;
+    let paths: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| !engine.is_excluded(p))
+        .cloned()
+        .collect();
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    let n = engine.apply_deletes(&paths, deleted_at_ms, deleter)?;
     info!("{log_prefix}: -{n} path(s) from {peer}");
     if let Some(ref bus) = bus {
         bus.publish(
@@ -710,6 +770,10 @@ pub fn handle_recv_rename(
     bus: &Option<Arc<MessageBus>>,
     log_prefix: &str,
 ) -> io::Result<()> {
+    if engine.is_excluded(from) || engine.is_excluded(to) {
+        info!("{log_prefix}: skipping excluded rename {from:?} → {to:?} from {peer}");
+        return Ok(());
+    }
     let action_ms = clamp_future_stamp(action_ms, peer, "rename", log_prefix);
     engine.apply_rename_at(from, to, action_ms, peer)?;
     info!("{log_prefix}: renamed {from:?} → {to:?} from {peer}");

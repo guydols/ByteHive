@@ -257,9 +257,22 @@ fn gui_manager_multiple_engines_statuses_adopt_and_retry() {
     assert!(manager.retry_share("Media"));
     assert!(!manager.adopt_share("Missing"));
     assert!(!manager.retry_share("Missing"));
-    let logs = state.read().log.entries().join("\n");
-    assert!(logs.contains("Adopt requested"), "logs: {logs}");
-    assert!(logs.contains("Retry requested"), "logs: {logs}");
+    let docs_logs = manager
+        .state_for("Docs")
+        .expect("Docs state")
+        .read()
+        .log
+        .entries()
+        .join("\n");
+    assert!(docs_logs.contains("Adopt requested"), "logs: {docs_logs}");
+    let media_logs = manager
+        .state_for("Media")
+        .expect("Media state")
+        .read()
+        .log
+        .entries()
+        .join("\n");
+    assert!(media_logs.contains("Retry requested"), "logs: {media_logs}");
     manager.stop();
 }
 

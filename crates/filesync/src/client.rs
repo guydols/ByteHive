@@ -1060,11 +1060,8 @@ impl Client {
                 if let Some(ref gs) = self.gui_state {
                     let mut s = gs.write();
                     s.status = ConnectionStatus::InitialSync;
-                    s.bytes_received = 0;
-                    s.bytes_sent = 0;
-                    s.files_received = 0;
-                    s.files_sent = 0;
                     s.transfer_total = 0;
+                    s.transfer_done = 0;
                 }
                 info!("filesync: server node_id={node_id}");
                 debug!(
@@ -1514,6 +1511,7 @@ impl Client {
 
         let bytes_incoming: u64 = manifest::compute_send_list(&remote, &local, true)
             .iter()
+            .filter(|p| !self.engine.is_excluded(p))
             .filter_map(|p| remote.files.get(p))
             .filter(|m| !m.is_dir)
             .map(|m| m.size)
@@ -1553,18 +1551,27 @@ impl Client {
         let expected_rx: u64 = remote
             .files
             .iter()
-            .filter(|(p, m)| !m.is_dir && !local.files.contains_key(*p))
+            .filter(|(p, m)| {
+                !m.is_dir
+                    && !local.files.contains_key(*p)
+                    && !self.engine.is_excluded(p)
+            })
             .map(|(_, m)| m.size)
             .sum();
         let expected_rx_files = remote
             .files
             .iter()
-            .filter(|(p, m)| !m.is_dir && !local.files.contains_key(*p))
+            .filter(|(p, m)| {
+                !m.is_dir
+                    && !local.files.contains_key(*p)
+                    && !self.engine.is_excluded(p)
+            })
             .count();
         let expected_tx: u64 = {
             let to_send_preview = manifest::compute_send_list(&local, &remote, false);
             to_send_preview
                 .iter()
+                .filter(|p| !self.engine.is_excluded(p))
                 .filter_map(|p| local.files.get(p))
                 .filter(|m| !m.is_dir)
                 .map(|m| m.size)
@@ -1590,9 +1597,28 @@ impl Client {
         loop {
             match recv_with_heartbeat(&conn)? {
                 Message::Bundle(b) => {
-                    let n_files = b.files.iter().filter(|f| !f.metadata.is_dir).count();
-                    let n_dirs = b.files.iter().filter(|f| f.metadata.is_dir).count();
-                    let bundle_bytes: u64 = b.files.iter().map(|f| f.metadata.size).sum();
+                    let n_files = b
+                        .files
+                        .iter()
+                        .filter(|f| {
+                            !f.metadata.is_dir
+                                && !self.engine.is_excluded(&f.metadata.rel_path)
+                        })
+                        .count();
+                    let n_dirs = b
+                        .files
+                        .iter()
+                        .filter(|f| {
+                            f.metadata.is_dir
+                                && !self.engine.is_excluded(&f.metadata.rel_path)
+                        })
+                        .count();
+                    let bundle_bytes: u64 = b
+                        .files
+                        .iter()
+                        .filter(|f| !self.engine.is_excluded(&f.metadata.rel_path))
+                        .map(|f| f.metadata.size)
+                        .sum();
                     debug!(
                         "filesync session: recv Bundle id={} files={} dirs={} size={} B (rx_total={} B)",
                         b.bundle_id, n_files, n_dirs, bundle_bytes,
@@ -1601,19 +1627,27 @@ impl Client {
                     let apply_result = self.engine.apply_bundle(&b)?;
                     let n = apply_result.written;
                     push_gui_conflicts(&self.gui_state, &self.engine, &apply_result.conflicts);
+                    let mut delta_files = 0u64;
+                    let mut delta_bytes = 0u64;
                     for fd in &b.files {
+                        if self.engine.is_excluded(&fd.metadata.rel_path) {
+                            continue;
+                        }
                         if fd.metadata.is_dir {
                             dirs_received += 1;
                         } else {
                             files_received += 1;
                             bytes_received += fd.metadata.size;
+                            delta_files += 1;
+                            delta_bytes += fd.metadata.size;
                         }
                     }
 
                     if let Some(ref gs) = self.gui_state {
                         let mut s = gs.write();
-                        s.bytes_received = bytes_received;
-                        s.files_received = files_received as u64;
+                        s.files_received += delta_files;
+                        s.bytes_received += delta_bytes;
+                        s.transfer_done += delta_bytes;
                     }
                     info!("filesync: initial sync +{n} file(s) from server");
                     common::publish_changed(&self.bus, &b, "server");
@@ -1628,8 +1662,18 @@ impl Client {
                         metadata.rel_path, metadata.size, total_chunks,
                         metadata.size / total_chunks.max(1) as u64
                     );
-                    self.engine
-                        .begin_large_file_with_action(metadata.clone(), total_chunks, action_ms)?;
+                    if self.engine.is_excluded(&metadata.rel_path) {
+                        debug!(
+                            "filesync session: skipping excluded LargeFileStart {:?}",
+                            metadata.rel_path
+                        );
+                    } else {
+                        self.engine.begin_large_file_with_action(
+                            metadata.clone(),
+                            total_chunks,
+                            action_ms,
+                        )?;
+                    }
                 }
                 Message::LargeFileChunk {
                     ref path,
@@ -1640,10 +1684,16 @@ impl Client {
                         "filesync session: recv LargeFileChunk path={path:?} chunk={chunk_index} size={} B rx_total={} B",
                         data.len(), bytes_received
                     );
+                    if self.engine.is_excluded(path) {
+                        debug!("filesync session: skipping excluded LargeFileChunk {path:?}");
+                        continue;
+                    }
                     bytes_received += data.len() as u64;
 
                     if let Some(ref gs) = self.gui_state {
-                        gs.write().bytes_received = bytes_received;
+                        let mut s = gs.write();
+                        s.bytes_received += data.len() as u64;
+                        s.transfer_done += data.len() as u64;
                     }
                     match self
                         .engine
@@ -1656,7 +1706,7 @@ impl Client {
                             self.engine.commit_large_file(path, hash)?;
                             files_received += 1;
                             if let Some(ref gs) = self.gui_state {
-                                gs.write().files_received = files_received as u64;
+                                gs.write().files_received += 1;
                             }
                             info!("filesync: initial sync large file committed {path:?} (after retransmit)");
                         }
@@ -1668,11 +1718,16 @@ impl Client {
                     final_hash,
                 } => {
                     debug!("filesync session: recv LargeFileEnd path={path:?}");
+                    if self.engine.is_excluded(path) {
+                        debug!("filesync session: skipping excluded LargeFileEnd {path:?}");
+                        self.engine.abort_large_file(path);
+                        continue;
+                    }
                     match self.engine.finish_large_file(path, final_hash)? {
                         crate::sync_engine::FinishResult::Committed => {
                             files_received += 1;
                             if let Some(ref gs) = self.gui_state {
-                                gs.write().files_received = files_received as u64;
+                                gs.write().files_received += 1;
                             }
                             debug!(
                                 "filesync session: large file committed {path:?} (files_received={})",
@@ -1683,7 +1738,7 @@ impl Client {
                         crate::sync_engine::FinishResult::CommittedWithConflict(ci) => {
                             files_received += 1;
                             if let Some(ref gs) = self.gui_state {
-                                gs.write().files_received = files_received as u64;
+                                gs.write().files_received += 1;
                             }
                             debug!(
                                 "filesync session: large file committed {path:?} (files_received={})",
@@ -1806,7 +1861,11 @@ impl Client {
         let policy_send = self.engine.policy();
         let to_send: Vec<PathBuf> = manifest::compute_send_list(&local, &remote, false)
             .into_iter()
-            .filter(|p| policy_send.can_write(p) && !self.engine.is_path_held(p))
+            .filter(|p| {
+                !self.engine.is_excluded(p)
+                    && policy_send.can_write(p)
+                    && !self.engine.is_path_held(p)
+            })
             .collect();
         let snap = self.engine.ledger_snapshot();
         let (mut to_send, recreated) =
@@ -1819,7 +1878,10 @@ impl Client {
         let local = self.engine.get_manifest();
         // Tell the server about deletes it missed while we were offline.
         for (path, deleted_at_ms, deleter) in compute_deletes_to_push(&local, &remote, &snap) {
-            if !self.engine.can_write(&path) || self.engine.is_path_held(&path) {
+            if self.engine.is_excluded(&path)
+                || !self.engine.can_write(&path)
+                || self.engine.is_path_held(&path)
+            {
                 continue;
             }
             debug!("filesync session: pushing missed delete {path:?} to server");
@@ -1849,6 +1911,9 @@ impl Client {
         if !to_send.is_empty() {
             info!("filesync: sending {} file(s) to server", to_send.len());
             self.engine.send_paths(&to_send, &conn)?;
+            if let Some(ref gs) = self.gui_state {
+                gs.write().transfer_done += bytes_sent;
+            }
             debug!("filesync session: send_paths complete");
         }
         // Legitimate recreates were just uploaded — lift their tombstones.
@@ -1864,9 +1929,10 @@ impl Client {
 
         if let Some(ref gs) = self.gui_state {
             let mut s = gs.write();
-            s.bytes_sent = bytes_sent;
-            s.files_sent = files_sent as u64;
+            s.files_sent += files_sent as u64;
+            s.bytes_sent += bytes_sent;
             s.transfer_total = 0;
+            s.transfer_done = 0;
             s.status = ConnectionStatus::Idle;
             s.last_connected = Some(Instant::now());
             s.file_count = local_file_count;
@@ -2236,11 +2302,21 @@ fn apply_access_changed_live(
     let mut newly: Vec<PathBuf> = manifest
         .files
         .iter()
-        .filter(|(p, m)| !m.is_dir && !old.can_write(p) && new.can_write(p) && !engine.is_path_held(p))
+        .filter(|(p, m)| {
+            !m.is_dir
+                && !old.can_write(p)
+                && new.can_write(p)
+                && !engine.is_path_held(p)
+                && !engine.is_excluded(p)
+        })
         .map(|(p, _)| p.clone())
         .collect();
     for p in local_disk_files(engine.root()) {
-        if !old.can_write(&p) && new.can_write(&p) && !engine.is_path_held(&p) {
+        if !old.can_write(&p)
+            && new.can_write(&p)
+            && !engine.is_path_held(&p)
+            && !engine.is_excluded(&p)
+        {
             newly.push(p);
         }
     }
@@ -2452,10 +2528,17 @@ fn recv_loop(
                 match common::handle_recv_bundle(&engine, &b, "server", &bus, prefix) {
                     Ok(applied) => {
                         if let Some(ref gs) = gui_state {
-                            let mut s = gs.write();
-                            s.begin_sync_activity();
-                            s.files_received += applied.files_count as u64;
-                            s.bytes_received += applied.bytes;
+                            if applied.files_count > 0
+                                || applied.dirs_count > 0
+                                || applied.bytes > 0
+                                || !applied.conflicts.is_empty()
+                            {
+                                let mut s = gs.write();
+                                s.begin_sync_activity();
+                                s.files_received += applied.files_count as u64;
+                                s.bytes_received += applied.bytes;
+                                s.transfer_done += applied.bytes;
+                            }
                         }
                         push_gui_conflicts(&gui_state, &engine, &applied.conflicts);
                     }
@@ -2494,6 +2577,13 @@ fn recv_loop(
                 total_chunks,
                 action_ms,
             }) => {
+                if engine.is_excluded(&metadata.rel_path) {
+                    debug!(
+                        "{prefix}: skipping excluded LargeFileStart {:?}",
+                        metadata.rel_path
+                    );
+                    continue;
+                }
                 debug!(
                     "{prefix}: LargeFileStart path={:?} size={} B chunks={}",
                     metadata.rel_path, metadata.size, total_chunks
@@ -2517,6 +2607,10 @@ fn recv_loop(
                 chunk_index,
                 ref data,
             }) => {
+                if engine.is_excluded(path) {
+                    debug!("{prefix}: skipping excluded LargeFileChunk {path:?}");
+                    continue;
+                }
                 debug!(
                     "{prefix}: LargeFileChunk path={path:?} chunk={chunk_index} size={} B",
                     data.len()
@@ -2535,12 +2629,18 @@ fn recv_loop(
                     let mut s = gs.write();
                     s.begin_sync_activity();
                     s.bytes_received += data.len() as u64;
+                    s.transfer_done += data.len() as u64;
                 }
             }
             Ok(Message::LargeFileEnd {
                 ref path,
                 final_hash,
             }) => {
+                if engine.is_excluded(path) {
+                    debug!("{prefix}: skipping excluded LargeFileEnd {path:?}");
+                    engine.abort_large_file(path);
+                    continue;
+                }
                 debug!("{prefix}: LargeFileEnd path={path:?}");
                 match common::handle_recv_large_file_end(
                     &engine, path, final_hash, "server", &bus, prefix,
@@ -2590,8 +2690,10 @@ fn recv_loop(
                 ) {
                     error!("{prefix}: apply_deletes: {e}");
                 }
-                if let Some(ref gs) = gui_state {
-                    gs.write().begin_sync_activity();
+                if paths.iter().any(|p| !engine.is_excluded(p)) {
+                    if let Some(ref gs) = gui_state {
+                        gs.write().begin_sync_activity();
+                    }
                 }
             }
             Ok(Message::Rename {
@@ -2599,6 +2701,10 @@ fn recv_loop(
                 to,
                 action_ms,
             }) => {
+                if engine.is_excluded(&from) || engine.is_excluded(&to) {
+                    debug!("{prefix}: skipping excluded Rename {from:?} → {to:?}");
+                    continue;
+                }
                 debug!("{prefix}: Rename {from:?} → {to:?}");
                 if let Err(e) = common::handle_recv_rename(
                     &engine, &from, &to, action_ms, "server", &bus, prefix,
@@ -2763,6 +2869,7 @@ fn send_loop(
                         s.begin_sync_activity();
                         s.files_sent += stats.files_sent as u64;
                         s.bytes_sent += stats.bytes_sent;
+                        s.transfer_done += stats.bytes_sent;
                     }
                     if let Some(ref bus) = bus {
                         bus.publish(
@@ -2966,6 +3073,14 @@ pub fn drain_action_journal(
     let mut stats = DrainStats::default();
     let mut i = 0usize;
 
+    // Excluded entries at the front are settled locally without any wire
+    // action (no bundle/rename/delete/ack round-trip).
+    while i < pending.len() && entry_is_excluded(engine, &pending[i]) {
+        journal.ack(pending[i].seq)?;
+        stats.settled_entries += 1;
+        i += 1;
+    }
+
     while i < pending.len() {
         let chunk_start = i;
         // At most DRAIN_CHUNK_MAX_ENTRIES wires per chunk.
@@ -3075,9 +3190,19 @@ pub fn drain_action_journal(
     Ok(stats)
 }
 
+fn entry_is_excluded(engine: &Arc<SyncEngine>, entry: &JournalEntry) -> bool {
+    engine.is_excluded(&entry.path)
+        || matches!(&entry.op, JournalOp::Rename { to } if engine.is_excluded(to))
+}
+
 /// Admission and local bookkeeping for one journal entry (see
 /// [`drain_action_journal`]).
 fn decide(engine: &Arc<SyncEngine>, node: &str, entry: &JournalEntry, size: u64) -> Decision {
+    // Entries captured before a path became excluded are settled locally and
+    // never relayed, even if the journal still holds them.
+    if entry_is_excluded(engine, entry) {
+        return Decision::Settled;
+    }
     match &entry.op {
         JournalOp::Upsert => {
             if !engine.can_write(&entry.path) || engine.is_path_held(&entry.path) {
@@ -3321,8 +3446,13 @@ fn flush_to_server(
     // so the wire carries a stamp newer than any tombstone the server may
     // hold (mirrors server `flush_local_changes`; single batch stamp).
     let rename_at = crate::ledger::now_ms();
-    let renames = pending.take_renames();
+    let renames: Vec<(PathBuf, PathBuf)> = pending
+        .take_renames()
+        .into_iter()
+        .filter(|(from, to)| !engine.is_excluded(from) && !engine.is_excluded(to))
+        .collect();
     let mut actions = pending.take_live();
+    actions.retain(|(path, _)| !engine.is_excluded(path));
     actions.extend(renames.iter().map(|(_, to)| (to.clone(), rename_at)));
     engine.record_live_actions(&actions);
 
@@ -3354,13 +3484,21 @@ fn flush_to_server(
         }
     }
 
-    let ready = pending.take_ready();
+    let ready: Vec<PathBuf> = pending
+        .take_ready()
+        .into_iter()
+        .filter(|p| !engine.is_excluded(p))
+        .collect();
     if !ready.is_empty() {
         debug!("filesync send: flushing {} ready path(s)", ready.len());
         send_paths_to_server(engine, conn, bus, gui_state, ready)?;
     }
 
-    let stable = pending.take_stable_changes(engine);
+    let stable: Vec<PathBuf> = pending
+        .take_stable_changes(engine)
+        .into_iter()
+        .filter(|p| !engine.is_excluded(p))
+        .collect();
     if !stable.is_empty() {
         debug!(
             "filesync send: flushing {} stable-change path(s)",
@@ -3369,7 +3507,12 @@ fn flush_to_server(
         send_paths_to_server(engine, conn, bus, gui_state, stable)?;
     }
 
-    let (paths, delete_count, deleted_at_ms) = pending.take_deletes_with_engine(engine);
+    let (paths, mut delete_count, deleted_at_ms) = pending.take_deletes_with_engine(engine);
+    let paths: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|p| !engine.is_excluded(p))
+        .collect();
+    delete_count = delete_count.min(paths.len());
     if !paths.is_empty() {
         debug!(
             "filesync send: flushing {} delete path(s) ({} pre-expansion)",
@@ -3421,6 +3564,7 @@ fn send_paths_to_server(
     let mut vetoed = 0usize;
     let paths: Vec<PathBuf> = paths
         .into_iter()
+        .filter(|p| !engine.is_excluded(p))
         .filter(|p| {
             match manifest.files.get(p) {
                 Some(meta)
@@ -3475,6 +3619,7 @@ fn send_paths_to_server(
         s.begin_sync_activity();
         s.files_sent += files_count as u64;
         s.bytes_sent += bytes_sent;
+        s.transfer_done += bytes_sent;
     }
 
     if files_count > 0 {
