@@ -5,6 +5,7 @@ use iced::{
     Alignment, Background, Border, Color, Element, Length,
 };
 
+use super::{medium_font, mono_medium_font, rule};
 use crate::gui::app::Message;
 use crate::gui::components::{conflicts, stats_panel, trash};
 use crate::gui::state::{SideTab, SyncSnapshot};
@@ -24,7 +25,7 @@ pub fn view<'a>(
         SideTab::Trash => trash::view(&snap.trash, dest_inputs, trash_error, trash_info),
     };
 
-    let panel = column![tab_bar, Space::new().height(14), content,]
+    let panel = column![tab_bar, Space::new().height(12), content]
         .spacing(0)
         .width(Length::Fill)
         .height(Length::Fill);
@@ -47,31 +48,16 @@ fn build_tab_bar<'a>(snap: &'a SyncSnapshot, active_tab: &'a SideTab) -> Element
 
     let bar = row![
         stats_tab,
-        Space::new().width(4),
+        Space::new().width(14),
         conflicts_tab,
-        Space::new().width(4),
+        Space::new().width(14),
         trash_tab,
         Space::new().width(Length::Fill),
     ]
     .align_y(Alignment::End)
     .spacing(0);
 
-    column![
-        bar,
-        // Full-width bottom border acting as the underline rail
-        container(Space::new().height(0))
-            .width(Length::Fill)
-            .height(Length::Fixed(1.0))
-            .style(|_| {
-                use iced::widget::container;
-                container::Style {
-                    background: Some(Background::Color(theme::BORDER)),
-                    ..Default::default()
-                }
-            }),
-    ]
-    .spacing(0)
-    .into()
+    column![bar, rule(theme::BORDER)].spacing(0).into()
 }
 
 fn tab_button<'a>(
@@ -85,102 +71,68 @@ fn tab_button<'a>(
     let label_color = if is_active {
         theme::TEXT_PRIMARY
     } else {
-        theme::TEXT_SECONDARY
+        theme::TEXT_MUTED
     };
 
-    let label_widget =
-        text(label)
-            .size(13)
-            .style(move |_: &iced::Theme| iced::widget::text::Style {
-                color: Some(label_color),
-            });
+    let label_widget = text(label)
+        .size(12.5)
+        .font(medium_font())
+        .color(label_color);
 
     let badge: Element<Message> = if badge_count > 0 {
-        let badge_color = if is_active {
-            theme::AMBER
+        let (badge_fg, badge_bg, badge_line) = if is_active {
+            (theme::AMBER, theme::ACCENT_WASH, theme::ACCENT_LINE)
         } else {
-            Color {
-                r: 0.80,
-                g: 0.55,
-                b: 0.04,
-                a: 0.85,
-            }
-        };
-        let bg_color = if is_active {
-            Color {
-                r: 1.0,
-                g: 0.67,
-                b: 0.055,
-                a: 0.18,
-            }
-        } else {
-            Color {
-                r: 1.0,
-                g: 0.67,
-                b: 0.055,
-                a: 0.10,
-            }
+            (theme::TEXT_MUTED, theme::NEUTRAL_WASH, theme::BORDER)
         };
         container(
             text(badge_count.to_string())
                 .size(10)
-                .style(move |_: &iced::Theme| iced::widget::text::Style {
-                    color: Some(badge_color),
-                }),
+                .font(mono_medium_font())
+                .color(badge_fg),
         )
         .padding(iced::Padding::from([1, 5]))
-        .style(move |_| {
-            use iced::widget::container;
-            container::Style {
-                background: Some(Background::Color(bg_color)),
-                border: Border {
-                    color: Color {
-                        r: 1.0,
-                        g: 0.67,
-                        b: 0.055,
-                        a: 0.30,
-                    },
-                    width: 1.0,
-                    radius: 10.0.into(),
-                },
-                ..Default::default()
-            }
+        .style(move |_| container::Style {
+            background: Some(Background::Color(badge_bg)),
+            border: Border {
+                color: badge_line,
+                width: 1.0,
+                radius: theme::RADIUS.into(),
+            },
+            ..Default::default()
         })
         .into()
     } else {
         Space::new().width(0).into()
     };
 
-    let inner = row![label_widget, Space::new().width(5), badge]
+    let inner = row![label_widget, Space::new().width(6), badge]
         .align_y(Alignment::Center)
         .spacing(0);
 
     let underline: Element<Message> = if is_active {
-        container(Space::new().height(0))
+        container(Space::new())
             .width(Length::Fill)
             .height(Length::Fixed(2.0))
-            .style(|_| {
-                use iced::widget::container;
-                container::Style {
-                    background: Some(Background::Color(theme::AMBER)),
-                    border: Border {
-                        radius: 2.0.into(),
-                        ..Default::default()
-                    },
+            .style(|_| container::Style {
+                background: Some(Background::Color(theme::AMBER)),
+                border: Border {
+                    radius: 2.0.into(),
                     ..Default::default()
-                }
+                },
+                ..Default::default()
             })
             .into()
     } else {
-        container(Space::new().height(0))
+        container(Space::new())
             .width(Length::Fill)
             .height(Length::Fixed(2.0))
-            .style(|_| iced::widget::container::Style::default())
+            .style(|_| container::Style::default())
             .into()
     };
 
     let btn_content = column![
-        container(inner).padding(iced::Padding::from([6, 10])),
+        container(inner).padding(iced::Padding::from([7, 8])),
         underline,
     ]
     .spacing(0)
@@ -191,19 +143,15 @@ fn tab_button<'a>(
         .style(move |_, status| {
             use iced::widget::button;
             let bg = match (is_active, status) {
-                (false, button::Status::Hovered | button::Status::Pressed) => Color {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.04,
-                },
+                (false, button::Status::Hovered) => theme::OVERLAY_HOVER,
+                (false, button::Status::Pressed) => theme::OVERLAY_PRESSED,
                 _ => Color::TRANSPARENT,
             };
             button::Style {
                 background: Some(Background::Color(bg)),
                 text_color: theme::TEXT_PRIMARY,
                 border: Border {
-                    radius: 4.0.into(),
+                    radius: theme::RADIUS.into(),
                     ..Default::default()
                 },
                 ..Default::default()

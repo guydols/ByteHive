@@ -60,3 +60,55 @@ fn save_to_dir_reports_io_errors_for_blocked_root() {
         "unexpected error kind: {err:?}"
     );
 }
+
+#[test]
+fn load_raw_from_dir_returns_none_for_missing_file() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("missing-root");
+    assert!(GuiConfig::load_raw_from_dir(&dir).is_none());
+}
+
+#[test]
+fn save_raw_to_dir_preserves_exact_contents() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("raw-root");
+    let raw = "# user comment\n[[shares]]\nname = \"Docs\"   \nserver_addr = \"h:1\"\n\nlocal = \"/sync\"\n\n# trailing comment\n";
+
+    GuiConfig::save_raw_to_dir(&dir, raw).unwrap();
+
+    assert_eq!(
+        std::fs::read(GuiConfig::config_path_in(&dir)).unwrap(),
+        raw.as_bytes()
+    );
+    assert_eq!(GuiConfig::load_raw_from_dir(&dir).as_deref(), Some(raw));
+}
+
+#[test]
+fn save_raw_to_dir_reports_io_errors_for_blocked_root() {
+    let tmp = TempDir::new().unwrap();
+    let blocked = tmp.path().join("not-a-dir");
+    std::fs::write(&blocked, b"file").unwrap();
+    let err = GuiConfig::save_raw_to_dir(&blocked, "[[shares]]\n").unwrap_err();
+    assert!(
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotADirectory
+        ),
+        "unexpected error kind: {err:?}"
+    );
+}
+
+#[test]
+fn load_raw_from_dir_returns_raw_text_for_corrupt_toml() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("corrupt-root");
+    std::fs::create_dir_all(&dir).unwrap();
+    let corrupt = "[[shares]\nbroken = ";
+    std::fs::write(GuiConfig::config_path_in(&dir), corrupt).unwrap();
+
+    assert!(GuiConfig::load_from_dir(&dir).is_none());
+    assert_eq!(
+        GuiConfig::load_raw_from_dir(&dir).as_deref(),
+        Some(corrupt)
+    );
+}

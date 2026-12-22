@@ -1,8 +1,9 @@
 use iced::{
     widget::{button, column, container, row, scrollable, text, Space},
-    Alignment, Background, Border, Color, Element, Length,
+    Alignment, Background, Border, Element, Font, Length,
 };
 
+use super::{rule, semibold_font};
 use crate::gui::app::Message;
 use crate::gui::state::EventLog;
 use crate::gui::theme;
@@ -16,25 +17,35 @@ pub fn view(log: &EventLog, expanded: bool) -> Element<'_, Message> {
     let toggle_bar = toggle_bar(log, expanded);
 
     if !expanded {
-        return toggle_bar;
+        return container(toggle_bar)
+            .width(Length::Fill)
+            .style(theme::log_panel)
+            .into();
     }
 
     let entries: Vec<Element<Message>> = log
         .entries()
         .iter()
         .rev()
-        .map(|line| text(line.clone()).size(12).style(theme::secondary).into())
+        .map(|line| {
+            text(line.clone())
+                .size(11.5)
+                .font(Font::MONOSPACE)
+                .color(theme::TEXT_SECONDARY)
+                .into()
+        })
         .collect();
 
     let log_list = scrollable(
         column(entries)
-            .spacing(4)
-            .padding(iced::Padding::from([4, 8])),
+            .spacing(3)
+            .padding(iced::Padding::from([6, 12])),
     )
     .width(Length::Fill)
-    .height(Length::Fixed(EXPANDED_HEIGHT));
+    .height(Length::Fixed(EXPANDED_HEIGHT))
+    .style(theme::scrollable);
 
-    let panel = column![toggle_bar, log_list].spacing(0);
+    let panel = column![toggle_bar, rule(theme::LINE_SOFT), log_list].spacing(0);
 
     container(panel)
         .width(Length::Fill)
@@ -49,28 +60,53 @@ mod tests;
 /// The clickable header bar that collapses/expands the panel.
 fn toggle_bar(log: &EventLog, expanded: bool) -> Element<'_, Message> {
     let arrow = if expanded { "\u{25BE}" } else { "\u{25B8}" };
+    let arrow_color = if expanded {
+        theme::AMBER
+    } else {
+        theme::TEXT_MUTED
+    };
     let entry_count = log.entries().len();
 
-    let label = text(format!("{arrow}  Logs  ({} entries)", entry_count))
-        .size(12)
-        .style(theme::muted);
+    let label = text("LOGS")
+        .size(10.5)
+        .font(semibold_font())
+        .color(theme::TEXT_PRIMARY);
+
+    let count = text(format!("({entry_count} entries)"))
+        .size(10)
+        .font(Font::MONOSPACE)
+        .color(theme::TEXT_MUTED);
 
     let preview: Element<Message> = if !expanded {
         if let Some(last) = log.entries().last() {
-            text(last.clone()).size(11).style(theme::muted).into()
+            container(
+                text(last.clone())
+                    .size(11)
+                    .font(Font::MONOSPACE)
+                    .color(theme::TEXT_MUTED)
+                    .wrapping(text::Wrapping::None),
+            )
+            .width(Length::Fill)
+            .height(Length::Fixed(COLLAPSED_HEIGHT))
+            .center_y(Length::Fixed(COLLAPSED_HEIGHT))
+            .clip(true)
+            .into()
         } else {
-            Space::new().width(0).into()
+            Space::new().width(Length::Fill).into()
         }
     } else {
-        Space::new().width(0).into()
+        Space::new().width(Length::Fill).into()
     };
 
     let inner = row![
         Space::new().width(12),
+        text(arrow).size(10).color(arrow_color),
+        Space::new().width(6),
         label,
-        Space::new().width(20),
+        Space::new().width(6),
+        count,
+        Space::new().width(12),
         preview,
-        Space::new().width(Length::Fill),
     ]
     .align_y(Alignment::Center)
     .spacing(0);
@@ -81,27 +117,17 @@ fn toggle_bar(log: &EventLog, expanded: bool) -> Element<'_, Message> {
         .height(Length::Fixed(COLLAPSED_HEIGHT))
         .style(|_, status| {
             use iced::widget::button;
-            let bg = match status {
-                button::Status::Hovered | button::Status::Pressed => Color {
-                    r: 0.15,
-                    g: 0.15,
-                    b: 0.18,
-                    a: 1.0,
-                },
-                _ => Color {
-                    r: 0.08,
-                    g: 0.08,
-                    b: 0.10,
-                    a: 1.0,
-                },
+            let (bg, text_color) = match status {
+                button::Status::Hovered => (theme::HOVER, theme::TEXT_PRIMARY),
+                button::Status::Pressed => (theme::PANEL_3, theme::TEXT_PRIMARY),
+                _ => (theme::CONSOLE_BAR, theme::TEXT_SECONDARY),
             };
             button::Style {
                 background: Some(Background::Color(bg)),
-                text_color: theme::TEXT_MUTED,
+                text_color,
                 border: Border {
-                    color: theme::BORDER,
-                    width: 1.0,
                     radius: 0.0.into(),
+                    ..Default::default()
                 },
                 ..Default::default()
             }
