@@ -130,7 +130,7 @@ Every test is isolated and repeatable:
   and user-facing error messages. Snapshots live under `tests/snapshots/`.
   Review diffs deliberately and redact volatile fields (paths, timestamps, IDs).
 - **Mutation testing (`cargo-mutants`):** run
-  `scripts/run_mutants_diff.sh [base-ref]` for changed/core code. Missed
+  `../scripts/run_mutants_diff.sh [base-ref]` for changed/core code. Missed
   mutants are review prompts for test gaps, not a 100% gate. Requires
   `cargo install cargo-mutants`; the default base ref is `origin/main`.
 

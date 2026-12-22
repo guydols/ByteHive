@@ -1,6 +1,3 @@
 debug
 target/*
 **/*.rs.bk
-TODO.md
-bench_output/
-dev-sandbox/

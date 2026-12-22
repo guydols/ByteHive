@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "bytehive-filesync";
 
+const VALID_LOG_LEVELS: &[&str] = &["error", "warn", "info", "debug", "trace"];
+
 /// One configured client share in the GUI (`[[shares]]`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GuiShareConfig {
@@ -69,6 +71,79 @@ impl GuiConfig {
 
     pub fn save(&self) -> io::Result<()> {
         self.save_to_dir(&Self::config_dir())
+    }
+
+    /// Pretty-serialize this configuration as TOML.
+    pub fn to_toml_string(&self) -> Result<String, toml::ser::Error> {
+        toml::to_string_pretty(self)
+    }
+
+    /// Parse a `GuiConfig` from TOML text.
+    pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(raw)
+    }
+
+    /// Read the exact raw config file contents from `dir`, if present.
+    pub fn load_raw_from_dir(dir: &Path) -> Option<String> {
+        fs::read_to_string(Self::config_path_in(dir)).ok()
+    }
+
+    /// Read the exact raw config file contents from the default config dir.
+    pub fn load_raw() -> Option<String> {
+        Self::load_raw_from_dir(&Self::config_dir())
+    }
+
+    /// Write exactly `raw` to the config file in `dir`, creating `dir` if needed.
+    pub fn save_raw_to_dir(dir: &Path, raw: &str) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
+        fs::write(Self::config_path_in(dir), raw)
+    }
+
+    /// Write exactly `raw` to the default config file.
+    pub fn save_raw(raw: &str) -> io::Result<()> {
+        Self::save_raw_to_dir(&Self::config_dir(), raw)
+    }
+
+    /// Validate this configuration for the desktop settings UI.
+    pub fn validate_for_settings(&self) -> Result<(), String> {
+        if self.shares.is_empty() {
+            return Err("At least one share must be configured.".to_string());
+        }
+
+        let mut seen_names = std::collections::HashSet::new();
+        for (idx, share) in self.shares.iter().enumerate() {
+            let position = idx + 1;
+            let name = share.name.trim();
+            if name.is_empty() {
+                return Err(format!("Share {position} is missing a name."));
+            }
+            if share.server_addr.trim().is_empty() {
+                return Err(format!(
+                    "Share {position} (\"{name}\") is missing a server address."
+                ));
+            }
+            if share.local.as_os_str().is_empty()
+                || share.local.to_string_lossy().trim().is_empty()
+            {
+                return Err(format!(
+                    "Share {position} (\"{name}\") is missing a local folder."
+                ));
+            }
+            if !seen_names.insert(name) {
+                return Err(format!("Duplicate share name \"{name}\"."));
+            }
+        }
+
+        if let Some(level) = &self.log_level {
+            if !VALID_LOG_LEVELS.contains(&level.as_str()) {
+                return Err(format!(
+                    "Invalid log level \"{level}\". Expected one of: {}.",
+                    VALID_LOG_LEVELS.join(", ")
+                ));
+            }
+        }
+
+        Ok(())
     }
 
     pub fn is_complete(&self) -> bool {

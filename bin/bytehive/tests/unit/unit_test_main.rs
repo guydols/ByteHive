@@ -183,8 +183,10 @@ fn registration_helpers_skip_absent_sections() {
 fn register_notes_logs_failure_for_invalid_folder() {
     let (_d, cfg_path) = tmp_file("config.toml", None);
     let mut cfg = FrameworkConfig::default();
-    cfg.apps
-        .insert("notes".into(), table(&[("folder", "/absolute")]));
+    cfg.apps.insert(
+        "notes".into(),
+        table(&[("folder", "/absolute"), ("share_id", "s1")]),
+    );
     let cfg = Arc::new(cfg);
     let registry = test_registry(&cfg, cfg_path);
     register_notes(&registry, &cfg);

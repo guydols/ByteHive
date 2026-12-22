@@ -14,9 +14,14 @@ pub const FLAT_KIT_CSS: &str = include_str!("../assets/shared.css");
 
 pub const SETUP_HTML: &str = include_str!("../assets/setup.html");
 
-pub const PORTAL_HTML: &str = include_str!("../assets/portal.html");
+pub const PORTAL_HTML: &str = include_str!("../assets/app.html");
 
-pub const ADMIN_DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
+pub const ADMIN_DASHBOARD_HTML: &str = include_str!("../assets/app.html");
+
+pub const APP_CORE_JS: &str = include_str!("../assets/app-core.js");
+pub const APP_OPS_JS: &str = include_str!("../assets/app-ops.js");
+pub const APP_FILES_JS: &str = include_str!("../assets/app-files.js");
+pub const APP_NOTES_JS: &str = include_str!("../assets/app-notes.js");
 
 pub const FILEBROWSER_HTML: &str = include_str!("../assets/filebrowser.html");
 

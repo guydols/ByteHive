@@ -95,3 +95,30 @@ fn view_with_last_connected_does_not_panic() {
     snap.last_connected = Some(Instant::now());
     let _ = super::view(&snap);
 }
+
+#[test]
+fn cumulative_readout_ignores_current_batch_transfer_done() {
+    let mut snap = SyncSnapshot::default();
+    snap.bytes_sent = 2_097_152;
+    snap.bytes_received = 1_048_576;
+    snap.transfer_done = 512;
+    snap.transfer_total = 4096;
+
+    let (sent, received) = super::cumulative_readout(&snap);
+    assert_eq!(sent, "2.0 MB");
+    assert_eq!(received, "1.0 MB");
+}
+
+#[test]
+fn view_with_transfer_progress_keeps_cumulative_counters() {
+    let mut snap = SyncSnapshot::default();
+    snap.status = crate::gui::state::ConnectionStatus::Syncing;
+    snap.file_count = 500;
+    snap.dir_count = 20;
+    snap.total_bytes = 1_073_741_824;
+    snap.bytes_sent = 1_048_576;
+    snap.bytes_received = 524_288;
+    snap.transfer_done = 256;
+    snap.transfer_total = 4096;
+    let _ = super::view(&snap);
+}

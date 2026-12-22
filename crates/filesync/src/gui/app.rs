@@ -1,30 +1,40 @@
-use crate::gui::config::GuiConfig;
+use crate::exclusions::{ExclusionConfig, Exclusions};
+use crate::gui::config::{GuiConfig, GuiShareConfig};
 use crate::gui::manager::SyncManager;
-use crate::gui::state::{new_shared_state, FileNode, SharedState, SideTab, SyncSnapshot};
+use crate::gui::state::{
+    new_shared_state, FileNode, ShareStatusItem, SharedState, SideTab, SyncSnapshot,
+};
 use crate::gui::tray::{TrayEvent, TrayHandle};
 use crate::gui::{components, theme};
 
 use iced::{
-    widget::{button, column, container, row, text, text_editor, text_input, Space},
-    window, Alignment, Background, Element, Font, Length, Size, Subscription, Task, Theme,
+    widget::{
+        button, checkbox, column, container, row, scrollable, text, text_editor, text_input, Space,
+    },
+    window, Alignment, Background, Border, Color, Element, Font, Length, Size, Subscription, Task,
+    Theme,
 };
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub fn run(tray: TrayHandle) -> iced::Result {
     let tray_arc = Arc::new(Mutex::new(tray));
-    iced::application(
+    iced::daemon(
         move || FileSyncGui::init(tray_arc.clone()),
         FileSyncGui::update,
         FileSyncGui::view,
     )
-    .title(|_: &FileSyncGui| String::from("ByteHive FileSync"))
-    .theme(|_: &FileSyncGui| theme::bytehive_theme())
-    .subscription(|s: &FileSyncGui| s.subscription())
-    .window(window::Settings {
+    .title(FileSyncGui::title)
+    .theme(|_: &FileSyncGui, _: window::Id| theme::bytehive_theme())
+    .subscription(FileSyncGui::subscription)
+    .run()
+}
+
+fn main_window_settings() -> window::Settings {
+    window::Settings {
         size: Size::new(1080.0, 760.0),
         min_size: Some(Size::new(800.0, 600.0)),
         resizable: true,
@@ -32,8 +42,19 @@ pub fn run(tray: TrayHandle) -> iced::Result {
         exit_on_close_request: false,
         icon: load_window_icon(),
         ..Default::default()
-    })
-    .run()
+    }
+}
+
+fn settings_window_settings() -> window::Settings {
+    window::Settings {
+        size: Size::new(920.0, 780.0),
+        min_size: Some(Size::new(760.0, 620.0)),
+        resizable: true,
+        decorations: true,
+        exit_on_close_request: false,
+        icon: load_window_icon(),
+        ..Default::default()
+    }
 }
 
 fn load_window_icon() -> Option<window::Icon> {
@@ -46,26 +67,37 @@ fn load_window_icon() -> Option<window::Icon> {
 fn create_dashboard(cfg: GuiConfig) -> DashboardState {
     let shared = new_shared_state();
     let manager = Arc::new(SyncManager::new(shared.clone()));
-    let snapshot = shared.read().clone();
     manager.start(cfg.clone());
-    let file_tree = cfg
-        .primary_local()
-        .map(|p| scan_file_tree(p))
+    let selected_share = cfg
+        .shares
+        .first()
+        .map(|s| s.name.clone())
         .unwrap_or_default();
-    DashboardState {
+    let state = manager
+        .state_for(&selected_share)
+        .unwrap_or_else(|| shared.clone());
+    let snapshot = state.read().clone();
+    let mut dashboard = DashboardState {
         config: cfg,
         manager,
-        state: shared,
+        state,
         snapshot,
+        selected_share,
         log_expanded: false,
-        file_tree,
+        file_tree: Vec::new(),
         active_tab: SideTab::Stats,
         had_conflicts: false,
         last_tree_refresh: Instant::now(),
         trash_dests: HashMap::new(),
         trash_error: None,
         trash_info: None,
-    }
+    };
+    dashboard.manager.refresh_share_statuses();
+    refresh_selected_snapshot(&mut dashboard);
+    dashboard.file_tree = selected_share_local(&dashboard)
+        .map(|p| scan_file_tree_with_config(&p, &dashboard.config))
+        .unwrap_or_default();
+    dashboard
 }
 
 fn save_gui_config(cfg: &GuiConfig) -> std::io::Result<()> {
@@ -74,6 +106,58 @@ fn save_gui_config(cfg: &GuiConfig) -> std::io::Result<()> {
 
 fn open_path_in_file_manager(path: &std::path::Path) {
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+/// Default live-apply implementation for the settings Save action.
+fn apply_config_to_dashboard(d: &mut DashboardState, cfg: GuiConfig) {
+    apply_config_to_dashboard_with_root(d, cfg, GuiConfig::config_dir());
+}
+
+/// Live-apply using an explicit config root (tests inject a temporary root).
+fn apply_config_to_dashboard_with_root(
+    d: &mut DashboardState,
+    cfg: GuiConfig,
+    config_root: PathBuf,
+) {
+    d.manager.stop_and_join();
+    let old_states = d.manager.share_states();
+    let first_share = cfg
+        .shares
+        .first()
+        .map(|s| s.name.clone())
+        .unwrap_or_default();
+    let primary_state = old_states
+        .get(&first_share)
+        .cloned()
+        .unwrap_or_else(new_shared_state);
+    let manager = Arc::new(SyncManager::new(primary_state.clone()));
+    manager.start_with_config_root_and_states(cfg.clone(), config_root, old_states);
+
+    let selected =
+        if !d.selected_share.is_empty() && cfg.shares.iter().any(|s| s.name == d.selected_share) {
+            d.selected_share.clone()
+        } else {
+            first_share
+        };
+
+    d.config = cfg;
+    d.manager = manager;
+    d.selected_share = selected;
+    d.state = d
+        .manager
+        .state_for(&d.selected_share)
+        .unwrap_or_else(|| primary_state.clone());
+    d.manager.refresh_share_statuses();
+    refresh_trash_for_selected(d);
+    refresh_selected_snapshot(d);
+    d.file_tree = selected_share_local(d)
+        .map(|p| scan_file_tree_with_config(&p, &d.config))
+        .unwrap_or_default();
+    d.last_tree_refresh = Instant::now();
+    d.trash_dests.clear();
+    d.trash_error = None;
+    d.trash_info = None;
+    d.had_conflicts = !d.snapshot.conflicts.is_empty();
 }
 
 struct SetupState {
@@ -117,11 +201,25 @@ enum SetupStep {
     Review,
 }
 
+struct SettingsState {
+    /// Structured form backing. Updated from raw TOML whenever it parses.
+    config: GuiConfig,
+    raw_editor: text_editor::Content,
+    /// Parse or validation error shown inline under the raw editor.
+    raw_error: Option<String>,
+    /// Save/discard feedback shown near the footer buttons.
+    status: Option<String>,
+    status_is_error: bool,
+    /// Last known-good config used as discard fallback when no raw file exists.
+    baseline: GuiConfig,
+}
+
 struct DashboardState {
     config: GuiConfig,
     manager: Arc<SyncManager>,
     state: SharedState,
     snapshot: SyncSnapshot,
+    selected_share: String,
     log_expanded: bool,
     file_tree: Vec<FileNode>,
     active_tab: SideTab,
@@ -140,13 +238,18 @@ enum Screen {
 struct FileSyncGui {
     screen: Screen,
     tray: Arc<Mutex<TrayHandle>>,
-    window_id: Option<window::Id>,
+    main_window: Option<window::Id>,
+    settings_window: Option<window::Id>,
+    settings_state: Option<SettingsState>,
     /// Production defaults to true (exit immediately); tests can disable the
     /// hard exit and inspect `exit_requested` instead.
     exit_immediately: bool,
     exit_requested: bool,
     open_path: fn(&std::path::Path),
     save_config: fn(&GuiConfig) -> std::io::Result<()>,
+    load_raw_config: fn() -> Option<String>,
+    save_raw_config: fn(&str) -> std::io::Result<()>,
+    apply_config: fn(&mut DashboardState, GuiConfig),
     build_dashboard: fn(GuiConfig) -> DashboardState,
 }
 
@@ -171,8 +274,10 @@ pub enum Message {
     TogglePause,
     ToggleLogPanel,
     OpenSyncFolder,
+    SelectShare(String),
     AdoptShare(String),
     RetryShare(String),
+    OpenSettings,
 
     // File tree
     ToggleNodeExpanded(usize),
@@ -197,11 +302,422 @@ pub enum Message {
     EmptyTrash,
     PurgeExpiredTrash,
 
-    // Window management
-    CaptureWindowId(window::Id),
-    HideWindow(window::Id),
+    // Settings window
+    SettingsShareName(usize, String),
+    SettingsShareServer(usize, String),
+    SettingsShareLocal(usize, String),
+    SettingsShareId(usize, String),
+    SettingsShareAdopt(usize, bool),
+    SettingsAddShare,
+    SettingsRemoveShare(usize),
+    SettingsPickShareFolder(usize),
+    SettingsShareFolderPicked { index: usize, path: Option<PathBuf> },
+    SettingsPatternInput(usize, String),
+    SettingsAddPattern,
+    SettingsRemovePattern(usize),
+    SettingsRegexInput(usize, String),
+    SettingsAddRegex,
+    SettingsRemoveRegex(usize),
+    SettingsLogLevel(String),
+    SettingsRawAction(text_editor::Action),
+    SettingsSave,
+    SettingsDiscard,
+    CloseSettings,
+
+    // Window management / lifecycle
+    WindowCloseRequested(window::Id),
+    WindowClosed(window::Id),
     ShowWindow,
     Quit,
+}
+
+fn settings_state_from(config: GuiConfig, loaded_raw: Option<String>) -> SettingsState {
+    let (form, raw, raw_error) = match loaded_raw {
+        Some(raw) => match GuiConfig::from_toml_str(&raw) {
+            Ok(cfg) => {
+                let err = cfg.validate_for_settings().err();
+                (cfg, raw, err)
+            }
+            Err(e) => (config.clone(), raw, Some(format!("Invalid TOML: {e}"))),
+        },
+        None => {
+            let raw = config.to_toml_string().unwrap_or_default();
+            (config.clone(), raw, None)
+        }
+    };
+    SettingsState {
+        config: form,
+        raw_editor: text_editor::Content::with_text(&raw),
+        raw_error,
+        status: None,
+        status_is_error: false,
+        baseline: config,
+    }
+}
+
+/// Form edit -> regenerate pretty raw TOML in the editor.
+fn settings_form_changed(s: &mut SettingsState) {
+    match s.config.to_toml_string() {
+        Ok(raw) => {
+            s.raw_editor = text_editor::Content::with_text(&raw);
+            s.raw_error = None;
+            s.status = None;
+            s.status_is_error = false;
+        }
+        Err(e) => {
+            s.status = Some(format!("Could not serialize config: {e}"));
+            s.status_is_error = true;
+        }
+    }
+}
+
+/// Raw editor edit -> parse into structured form and surface errors inline.
+fn settings_raw_changed(s: &mut SettingsState) {
+    let raw = s.raw_editor.text();
+    s.status = None;
+    s.status_is_error = false;
+    match GuiConfig::from_toml_str(&raw) {
+        Ok(cfg) => {
+            s.raw_error = cfg.validate_for_settings().err();
+            s.config = cfg;
+        }
+        Err(e) => {
+            s.raw_error = Some(format!("Invalid TOML: {e}"));
+        }
+    }
+}
+
+fn edit_share_config(
+    settings: &mut Option<SettingsState>,
+    index: usize,
+    edit: impl FnOnce(&mut GuiShareConfig),
+) {
+    if let Some(s) = settings.as_mut() {
+        if let Some(share) = s.config.shares.get_mut(index) {
+            edit(share);
+            settings_form_changed(s);
+        }
+    }
+}
+
+const EXCLUSION_PROBE: &str = "__bh_excluded_probe__";
+
+fn compiled_exclusions(cfg: &GuiConfig) -> Exclusions {
+    Exclusions::compile(&ExclusionConfig {
+        exclude_patterns: cfg.exclude_patterns.clone(),
+        exclude_regex: cfg.exclude_regex.clone(),
+    })
+}
+
+/// Share-relative forward-slash path for a tree node, or `None` for the share
+/// root / paths outside the selected share.
+fn relative_forward_path(root: &Path, node_path: &str) -> Option<String> {
+    let rel = Path::new(node_path).strip_prefix(root).ok()?;
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn self_excluded(rel: &str, is_dir: bool, exclusions: &Exclusions) -> bool {
+    let rel_path = Path::new(rel);
+    if exclusions.is_excluded(rel_path) {
+        return true;
+    }
+    is_dir && exclusions.is_excluded(&rel_path.join(EXCLUSION_PROBE))
+}
+
+/// Effective exclusion for a share-relative path, including ancestor
+/// directory exclusions (exact dir match or patterns covering its contents).
+fn path_effectively_excluded(rel: &str, is_dir: bool, exclusions: &Exclusions) -> bool {
+    let components: Vec<_> = Path::new(rel).components().collect();
+    let mut prefix = PathBuf::new();
+    for (index, component) in components.iter().enumerate() {
+        prefix.push(component.as_os_str());
+        if index + 1 == components.len() {
+            break;
+        }
+        if exclusions.is_excluded(&prefix) || exclusions.is_excluded(&prefix.join(EXCLUSION_PROBE))
+        {
+            return true;
+        }
+    }
+    self_excluded(rel, is_dir, exclusions)
+}
+
+/// Recompute inclusion flags from the configured exclusions. Descendants of
+/// an excluded directory are unchecked as well.
+fn apply_exclusion_state(
+    nodes: &mut [FileNode],
+    root: &Path,
+    exclusions: &Exclusions,
+    ancestor_excluded: bool,
+) {
+    for node in nodes {
+        let excluded = match relative_forward_path(root, &node.path) {
+            Some(rel) => ancestor_excluded || self_excluded(&rel, node.is_dir, exclusions),
+            None => ancestor_excluded,
+        };
+        node.included = !excluded;
+        apply_exclusion_state(&mut node.children, root, exclusions, excluded);
+    }
+}
+
+fn scan_file_tree_with_config(root: &Path, cfg: &GuiConfig) -> Vec<FileNode> {
+    let mut tree = scan_file_tree(root);
+    let exclusions = compiled_exclusions(cfg);
+    apply_exclusion_state(&mut tree, root, &exclusions, false);
+    tree
+}
+
+fn collect_expanded_state(nodes: &[FileNode], map: &mut HashMap<String, bool>) {
+    for node in nodes {
+        map.insert(node.path.clone(), node.expanded);
+        collect_expanded_state(&node.children, map);
+    }
+}
+
+fn apply_expanded_state(nodes: &mut [FileNode], map: &HashMap<String, bool>) {
+    for node in nodes {
+        if let Some(&expanded) = map.get(&node.path) {
+            node.expanded = expanded;
+        }
+        apply_expanded_state(&mut node.children, map);
+    }
+}
+
+/// Re-scans the filesystem, preserves expand/collapse state, and derives
+/// inclusion flags fresh from the current config exclusions.
+fn refresh_file_tree_with_config(
+    old_tree: &[FileNode],
+    root: &Path,
+    cfg: &GuiConfig,
+) -> Vec<FileNode> {
+    let mut expanded = HashMap::new();
+    collect_expanded_state(old_tree, &mut expanded);
+    let mut new_tree = scan_file_tree(root);
+    apply_expanded_state(&mut new_tree, &mut expanded);
+    let exclusions = compiled_exclusions(cfg);
+    apply_exclusion_state(&mut new_tree, root, &exclusions, false);
+    new_tree
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InclusionToggle {
+    Changed,
+    Unchanged,
+}
+
+fn find_node_path_and_kind(nodes: &[FileNode], id: usize) -> Option<(String, bool)> {
+    for node in nodes {
+        if node.id == id {
+            return Some((node.path.clone(), node.is_dir));
+        }
+        if let Some(found) = find_node_path_and_kind(&node.children, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn refresh_tree_after_toggle(d: &mut DashboardState, root: &Path) {
+    let exclusions = compiled_exclusions(&d.config);
+    apply_exclusion_state(&mut d.file_tree, root, &exclusions, false);
+    d.last_tree_refresh = Instant::now();
+}
+
+fn log_selected_event(d: &mut DashboardState, message: impl Into<String>) {
+    d.state.write().log_event(message);
+    refresh_selected_snapshot(d);
+}
+
+fn toggle_node_inclusion(
+    d: &mut DashboardState,
+    id: usize,
+    save_config: fn(&GuiConfig) -> std::io::Result<()>,
+) -> InclusionToggle {
+    let Some(root) = selected_share_local(d) else {
+        return InclusionToggle::Unchanged;
+    };
+    let Some((node_path, is_dir)) = find_node_path_and_kind(&d.file_tree, id) else {
+        return InclusionToggle::Unchanged;
+    };
+    let Some(rel) = relative_forward_path(&root, &node_path) else {
+        return InclusionToggle::Unchanged;
+    };
+
+    let current_exclusions = compiled_exclusions(&d.config);
+    let currently_excluded = path_effectively_excluded(&rel, is_dir, &current_exclusions);
+    let canonical = if is_dir {
+        format!("{rel}/**")
+    } else {
+        rel.clone()
+    };
+
+    if !currently_excluded {
+        let mut new_cfg = d.config.clone();
+        if !new_cfg.exclude_patterns.iter().any(|p| p == &canonical) {
+            new_cfg.exclude_patterns.push(canonical);
+        }
+        match save_config(&new_cfg) {
+            Ok(()) => {
+                d.config = new_cfg;
+                d.manager
+                    .update_exclusions(&d.config.exclude_patterns, &d.config.exclude_regex);
+                refresh_tree_after_toggle(d, &root);
+                log_selected_event(d, format!("Excluded from sync: {rel}"));
+                InclusionToggle::Changed
+            }
+            Err(e) => {
+                refresh_tree_after_toggle(d, &root);
+                log_selected_event(d, format!("Could not save exclusions: {e}"));
+                InclusionToggle::Unchanged
+            }
+        }
+    } else {
+        let mut new_cfg = d.config.clone();
+        let before = new_cfg.exclude_patterns.len();
+        new_cfg.exclude_patterns.retain(|p| p != &canonical);
+        let removed = new_cfg.exclude_patterns.len() != before;
+        if !removed {
+            refresh_tree_after_toggle(d, &root);
+            log_selected_event(d, format!("Still excluded by an existing rule: {rel}"));
+            return InclusionToggle::Unchanged;
+        }
+        match save_config(&new_cfg) {
+            Ok(()) => {
+                d.config = new_cfg;
+                d.manager
+                    .update_exclusions(&d.config.exclude_patterns, &d.config.exclude_regex);
+                let still_excluded =
+                    path_effectively_excluded(&rel, is_dir, &compiled_exclusions(&d.config));
+                refresh_tree_after_toggle(d, &root);
+                let message = if still_excluded {
+                    format!("Still excluded by an existing rule: {rel}")
+                } else {
+                    format!("Included in sync: {rel}")
+                };
+                log_selected_event(d, message);
+                InclusionToggle::Changed
+            }
+            Err(e) => {
+                refresh_tree_after_toggle(d, &root);
+                log_selected_event(d, format!("Could not save exclusions: {e}"));
+                InclusionToggle::Unchanged
+            }
+        }
+    }
+}
+
+fn sync_open_settings_state(settings: &mut SettingsState, cfg: &GuiConfig) {
+    settings.config = cfg.clone();
+    settings.baseline = cfg.clone();
+    match cfg.to_toml_string() {
+        Ok(raw) => {
+            settings.raw_editor = text_editor::Content::with_text(&raw);
+            settings.raw_error = None;
+            settings.status = None;
+            settings.status_is_error = false;
+        }
+        Err(e) => {
+            let msg = format!("Could not serialize config: {e}");
+            settings.raw_error = Some(msg.clone());
+            settings.status = Some(msg);
+            settings.status_is_error = true;
+        }
+    }
+}
+
+fn selected_share_local(d: &DashboardState) -> Option<PathBuf> {
+    d.config
+        .shares
+        .iter()
+        .find(|s| s.name == d.selected_share)
+        .or_else(|| d.config.shares.first())
+        .map(|s| s.local.clone())
+}
+
+fn selected_share_status(d: &DashboardState) -> Option<&ShareStatusItem> {
+    d.snapshot
+        .shares
+        .iter()
+        .find(|s| s.name == d.selected_share)
+}
+
+fn selected_state(d: &DashboardState) -> SharedState {
+    d.manager
+        .state_for(&d.selected_share)
+        .or_else(|| {
+            let is_primary = d.selected_share.is_empty()
+                || d.config
+                    .shares
+                    .first()
+                    .map(|s| s.name == d.selected_share)
+                    .unwrap_or(false);
+            if is_primary {
+                Some(d.manager.state.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| d.state.clone())
+}
+
+fn refresh_selected_snapshot(d: &mut DashboardState) {
+    let state = selected_state(d);
+    d.state = state;
+    d.snapshot = d.state.read().clone();
+}
+
+fn refresh_trash_for_selected(d: &mut DashboardState) {
+    if d.selected_share.is_empty() {
+        d.manager.refresh_trash();
+    } else {
+        d.manager.refresh_trash_for(&d.selected_share);
+    }
+}
+
+fn select_share(d: &mut DashboardState, name: &str) -> bool {
+    let known = d.config.shares.iter().any(|s| s.name == name)
+        || d.snapshot.shares.iter().any(|s| s.name == name);
+    if !known || name.is_empty() {
+        return false;
+    }
+    d.selected_share = name.to_string();
+    refresh_trash_for_selected(d);
+    d.manager.refresh_share_statuses();
+    refresh_selected_snapshot(d);
+    d.file_tree = selected_share_local(d)
+        .map(|local| scan_file_tree_with_config(&local, &d.config))
+        .unwrap_or_default();
+    d.last_tree_refresh = Instant::now();
+    d.trash_dests.clear();
+    d.trash_error = None;
+    d.trash_info = None;
+    d.had_conflicts = !d.snapshot.conflicts.is_empty();
+    true
+}
+
+fn share_tabs_for(d: &DashboardState) -> Vec<components::share_tabs::ShareTab> {
+    let mut tabs: Vec<components::share_tabs::ShareTab> = Vec::new();
+    for share in &d.config.shares {
+        if let Some(item) = d.snapshot.shares.iter().find(|s| s.name == share.name) {
+            tabs.push(components::share_tabs::ShareTab::from_status(item));
+        } else {
+            tabs.push(components::share_tabs::ShareTab::pending(&share.name));
+        }
+    }
+    for item in &d.snapshot.shares {
+        if !tabs.iter().any(|t| t.name == item.name) {
+            tabs.push(components::share_tabs::ShareTab::from_status(item));
+        }
+    }
+    tabs
 }
 
 impl FileSyncGui {
@@ -210,18 +726,24 @@ impl FileSyncGui {
             Some(cfg) if cfg.is_complete() => Screen::Dashboard(create_dashboard(cfg)),
             _ => Screen::Setup(SetupState::default()),
         };
+        let (main_id, open_task) = window::open(main_window_settings());
         (
             FileSyncGui {
                 screen,
                 tray,
-                window_id: None,
+                main_window: Some(main_id),
+                settings_window: None,
+                settings_state: None,
                 exit_immediately: true,
                 exit_requested: false,
                 open_path: open_path_in_file_manager,
                 save_config: save_gui_config,
+                load_raw_config: GuiConfig::load_raw,
+                save_raw_config: GuiConfig::save_raw,
+                apply_config: apply_config_to_dashboard,
                 build_dashboard: create_dashboard,
             },
-            Task::none(),
+            open_task.discard(),
         )
     }
 
@@ -293,8 +815,7 @@ impl FileSyncGui {
                 if let Screen::Setup(s) = &mut self.screen {
                     match result {
                         Ok(list) => {
-                            s.available_shares =
-                                list.into_iter().map(|x| x.name).collect();
+                            s.available_shares = list.into_iter().map(|x| x.name).collect();
                             s.share_list_error = if s.available_shares.is_empty() {
                                 Some("No shares visible for this client yet.".into())
                             } else {
@@ -335,8 +856,6 @@ impl FileSyncGui {
                                 s.error = Some("Please enter a share name.".into());
                             } else {
                                 s.error = None;
-                                // Regenerate the TOML template from the latest inputs
-                                // every time the user advances to Configure.
                                 let toml = config_toml_template(
                                     s.folder_input.trim(),
                                     s.server_input.trim(),
@@ -402,6 +921,184 @@ impl FileSyncGui {
                 Task::none()
             }
 
+            // Window lifecycle
+            Message::WindowCloseRequested(id) => {
+                if self.settings_window == Some(id) {
+                    return self.close_settings();
+                }
+                if self.main_window == Some(id) {
+                    return window::set_mode(id, window::Mode::Hidden);
+                }
+                Task::none()
+            }
+
+            Message::WindowClosed(id) => {
+                if self.settings_window == Some(id) {
+                    self.settings_window = None;
+                    self.settings_state = None;
+                } else if self.main_window == Some(id) {
+                    self.main_window = None;
+                }
+                Task::none()
+            }
+
+            Message::OpenSettings => self.open_settings(),
+            Message::CloseSettings => self.close_settings(),
+
+            // Settings form messages
+            Message::SettingsShareName(index, value) => {
+                edit_share_config(&mut self.settings_state, index, |share| {
+                    share.name = value;
+                });
+                Task::none()
+            }
+            Message::SettingsShareServer(index, value) => {
+                edit_share_config(&mut self.settings_state, index, |share| {
+                    share.server_addr = value;
+                });
+                Task::none()
+            }
+            Message::SettingsShareLocal(index, value) => {
+                edit_share_config(&mut self.settings_state, index, |share| {
+                    share.local = PathBuf::from(value);
+                });
+                Task::none()
+            }
+            Message::SettingsShareId(index, value) => {
+                edit_share_config(&mut self.settings_state, index, |share| {
+                    share.share_id = value;
+                });
+                Task::none()
+            }
+            Message::SettingsShareAdopt(index, value) => {
+                edit_share_config(&mut self.settings_state, index, |share| {
+                    share.adopt = value;
+                });
+                Task::none()
+            }
+            Message::SettingsAddShare => {
+                if let Some(s) = &mut self.settings_state {
+                    s.config.shares.push(GuiShareConfig {
+                        name: String::new(),
+                        server_addr: String::new(),
+                        local: PathBuf::new(),
+                        share_id: String::new(),
+                        adopt: false,
+                    });
+                    settings_form_changed(s);
+                }
+                Task::none()
+            }
+            Message::SettingsRemoveShare(index) => {
+                if let Some(s) = &mut self.settings_state {
+                    if index < s.config.shares.len() {
+                        s.config.shares.remove(index);
+                        settings_form_changed(s);
+                    }
+                }
+                Task::none()
+            }
+            Message::SettingsPickShareFolder(index) => {
+                let valid = self
+                    .settings_state
+                    .as_ref()
+                    .map(|s| index < s.config.shares.len())
+                    .unwrap_or(false);
+                if !valid {
+                    return Task::none();
+                }
+                Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Select Share Folder")
+                            .pick_folder()
+                            .await
+                            .map(|h| h.path().to_path_buf())
+                    },
+                    move |path| Message::SettingsShareFolderPicked { index, path },
+                )
+            }
+            Message::SettingsShareFolderPicked { index, path } => {
+                if let Some(path) = path {
+                    edit_share_config(&mut self.settings_state, index, |share| {
+                        share.local = path;
+                    });
+                }
+                Task::none()
+            }
+            Message::SettingsPatternInput(index, value) => {
+                if let Some(s) = &mut self.settings_state {
+                    if let Some(pattern) = s.config.exclude_patterns.get_mut(index) {
+                        *pattern = value;
+                        settings_form_changed(s);
+                    }
+                }
+                Task::none()
+            }
+            Message::SettingsAddPattern => {
+                if let Some(s) = &mut self.settings_state {
+                    s.config.exclude_patterns.push(String::new());
+                    settings_form_changed(s);
+                }
+                Task::none()
+            }
+            Message::SettingsRemovePattern(index) => {
+                if let Some(s) = &mut self.settings_state {
+                    if index < s.config.exclude_patterns.len() {
+                        s.config.exclude_patterns.remove(index);
+                        settings_form_changed(s);
+                    }
+                }
+                Task::none()
+            }
+            Message::SettingsRegexInput(index, value) => {
+                if let Some(s) = &mut self.settings_state {
+                    if let Some(pattern) = s.config.exclude_regex.get_mut(index) {
+                        *pattern = value;
+                        settings_form_changed(s);
+                    }
+                }
+                Task::none()
+            }
+            Message::SettingsAddRegex => {
+                if let Some(s) = &mut self.settings_state {
+                    s.config.exclude_regex.push(String::new());
+                    settings_form_changed(s);
+                }
+                Task::none()
+            }
+            Message::SettingsRemoveRegex(index) => {
+                if let Some(s) = &mut self.settings_state {
+                    if index < s.config.exclude_regex.len() {
+                        s.config.exclude_regex.remove(index);
+                        settings_form_changed(s);
+                    }
+                }
+                Task::none()
+            }
+            Message::SettingsLogLevel(level) => {
+                if let Some(s) = &mut self.settings_state {
+                    s.config.log_level = Some(level);
+                    settings_form_changed(s);
+                }
+                Task::none()
+            }
+            Message::SettingsRawAction(action) => {
+                if let Some(s) = &mut self.settings_state {
+                    s.raw_editor.perform(action);
+                    settings_raw_changed(s);
+                }
+                Task::none()
+            }
+            Message::SettingsSave => {
+                self.save_settings();
+                Task::none()
+            }
+            Message::SettingsDiscard => {
+                self.discard_settings();
+                Task::none()
+            }
+
             // Dashboard messages
             Message::Tick => {
                 let mut tray_event = None;
@@ -419,22 +1116,30 @@ impl FileSyncGui {
                 }
 
                 if let Screen::Dashboard(d) = &mut self.screen {
-                    d.manager.refresh_trash();
                     d.manager.refresh_share_statuses();
-                    d.state
+                    let selected_state = d.state.clone();
+                    selected_state
                         .write()
                         .end_sync_activity_if_quiet(std::time::Duration::from_millis(1500));
-                    d.snapshot = d.state.read().clone();
+                    for state in d.manager.share_states().values() {
+                        if !Arc::ptr_eq(state, &selected_state) {
+                            state
+                                .write()
+                                .end_sync_activity_if_quiet(std::time::Duration::from_millis(1500));
+                        }
+                    }
+                    refresh_trash_for_selected(d);
+                    refresh_selected_snapshot(d);
                     prune_trash_dests(d);
                     let now_has_conflicts = !d.snapshot.conflicts.is_empty();
                     if now_has_conflicts && !d.had_conflicts {
                         d.active_tab = SideTab::Conflicts;
                     }
                     d.had_conflicts = now_has_conflicts;
-                    // Periodically refresh the file tree from disk.
                     if d.last_tree_refresh.elapsed() >= std::time::Duration::from_secs(5) {
-                        if let Some(local) = d.config.primary_local() {
-                            d.file_tree = refresh_file_tree(&d.file_tree, local);
+                        if let Some(local) = selected_share_local(d) {
+                            d.file_tree =
+                                refresh_file_tree_with_config(&d.file_tree, &local, &d.config);
                         }
                         d.last_tree_refresh = Instant::now();
                     }
@@ -449,6 +1154,8 @@ impl FileSyncGui {
                     } else {
                         d.manager.pause();
                     }
+                    d.manager.refresh_share_statuses();
+                    refresh_selected_snapshot(d);
                 }
                 Task::none()
             }
@@ -462,9 +1169,16 @@ impl FileSyncGui {
 
             Message::OpenSyncFolder => {
                 if let Screen::Dashboard(d) = &self.screen {
-                    if let Some(local) = d.config.primary_local() {
-                        (self.open_path)(local);
+                    if let Some(local) = selected_share_local(d) {
+                        (self.open_path)(&local);
                     }
+                }
+                Task::none()
+            }
+
+            Message::SelectShare(name) => {
+                if let Screen::Dashboard(d) = &mut self.screen {
+                    select_share(d, &name);
                 }
                 Task::none()
             }
@@ -472,7 +1186,8 @@ impl FileSyncGui {
             Message::AdoptShare(name) => {
                 if let Screen::Dashboard(d) = &mut self.screen {
                     d.manager.adopt_share(&name);
-                    d.snapshot = d.state.read().clone();
+                    d.manager.refresh_share_statuses();
+                    refresh_selected_snapshot(d);
                 }
                 Task::none()
             }
@@ -480,7 +1195,8 @@ impl FileSyncGui {
             Message::RetryShare(name) => {
                 if let Screen::Dashboard(d) = &mut self.screen {
                     d.manager.retry_share(&name);
-                    d.snapshot = d.state.read().clone();
+                    d.manager.refresh_share_statuses();
+                    refresh_selected_snapshot(d);
                 }
                 Task::none()
             }
@@ -489,7 +1205,13 @@ impl FileSyncGui {
             Message::OpenConflictFolder(id) => {
                 if let Screen::Dashboard(d) = &self.screen {
                     if let Some(conflict) = d.snapshot.conflicts.iter().find(|c| c.id == id) {
-                        (self.open_path)(std::path::Path::new(&conflict.folder_path));
+                        let path = if conflict.folder_path.is_empty() {
+                            selected_share_local(d)
+                                .unwrap_or_else(|| PathBuf::from(&conflict.folder_path))
+                        } else {
+                            PathBuf::from(&conflict.folder_path)
+                        };
+                        (self.open_path)(&path);
                     }
                 }
                 Task::none()
@@ -502,7 +1224,7 @@ impl FileSyncGui {
                         s.conflicts.retain(|c| c.id != id);
                         s.log_event(format!("Conflict #{id} dismissed by user"));
                     }
-                    d.snapshot = d.state.read().clone();
+                    refresh_selected_snapshot(d);
                 }
                 Task::none()
             }
@@ -514,7 +1236,7 @@ impl FileSyncGui {
                         s.conflicts.retain(|c| c.id != id);
                         s.log_event(format!("Conflict #{id} resolved: kept local version"));
                     }
-                    d.snapshot = d.state.read().clone();
+                    refresh_selected_snapshot(d);
                 }
                 Task::none()
             }
@@ -526,7 +1248,7 @@ impl FileSyncGui {
                         s.conflicts.retain(|c| c.id != id);
                         s.log_event(format!("Conflict #{id} resolved: kept remote version"));
                     }
-                    d.snapshot = d.state.read().clone();
+                    refresh_selected_snapshot(d);
                 }
                 Task::none()
             }
@@ -534,9 +1256,9 @@ impl FileSyncGui {
             // Trash messages
             Message::RefreshTrash => {
                 if let Screen::Dashboard(d) = &mut self.screen {
-                    d.manager.refresh_trash();
+                    refresh_trash_for_selected(d);
                     d.manager.refresh_share_statuses();
-                    d.snapshot = d.state.read().clone();
+                    refresh_selected_snapshot(d);
                     prune_trash_dests(d);
                     d.trash_info = Some("Trash list refreshed.".to_string());
                 }
@@ -586,7 +1308,10 @@ impl FileSyncGui {
                                 .map(|h| h.path().to_path_buf())
                         }
                     },
-                    move |picked| Message::RestoreDestPicked { id: id.clone(), dest: picked },
+                    move |picked| Message::RestoreDestPicked {
+                        id: id.clone(),
+                        dest: picked,
+                    },
                 )
             }
 
@@ -596,20 +1321,18 @@ impl FileSyncGui {
                         Some(p) => p,
                         None => return Task::none(),
                     };
-                    let Some(local) = d.config.primary_local().cloned() else {
+                    let Some(local) = selected_share_local(d) else {
                         return Task::none();
                     };
                     match absolute_to_sync_relative(&picked, &local) {
                         Some(rel) => {
-                            // Remember the choice in the editable field too.
                             d.trash_dests
                                 .insert(id.clone(), rel.to_string_lossy().into_owned());
                             do_restore(d, &id, Some(rel));
                         }
                         None => {
-                            d.trash_error = Some(
-                                "Please pick a place inside the sync folder.".to_string(),
-                            );
+                            d.trash_error =
+                                Some("Please pick a place inside the sync folder.".to_string());
                             d.trash_info = None;
                         }
                     }
@@ -619,9 +1342,10 @@ impl FileSyncGui {
 
             Message::PurgeTrash(id) => {
                 if let Screen::Dashboard(d) = &mut self.screen {
-                    match d.manager.purge_trash_entry(&id) {
+                    let share = d.selected_share.clone();
+                    match d.manager.purge_trash_entry_for(&share, &id) {
                         Ok(()) => {
-                            d.snapshot = d.state.read().clone();
+                            refresh_selected_snapshot(d);
                             prune_trash_dests(d);
                             d.trash_error = None;
                             d.trash_info = Some(
@@ -640,8 +1364,9 @@ impl FileSyncGui {
 
             Message::EmptyTrash => {
                 if let Screen::Dashboard(d) = &mut self.screen {
-                    let count = d.manager.empty_trash();
-                    d.snapshot = d.state.read().clone();
+                    let share = d.selected_share.clone();
+                    let count = d.manager.empty_trash_for(&share);
+                    refresh_selected_snapshot(d);
                     prune_trash_dests(d);
                     d.trash_error = None;
                     if count == 0 {
@@ -657,13 +1382,13 @@ impl FileSyncGui {
 
             Message::PurgeExpiredTrash => {
                 if let Screen::Dashboard(d) = &mut self.screen {
-                    let count = d.manager.purge_expired_trash();
-                    d.snapshot = d.state.read().clone();
+                    let share = d.selected_share.clone();
+                    let count = d.manager.purge_expired_trash_for(&share);
+                    refresh_selected_snapshot(d);
                     prune_trash_dests(d);
                     d.trash_error = None;
                     if count == 0 {
-                        d.trash_info =
-                            Some("No expired items to remove.".to_string());
+                        d.trash_info = Some("No expired items to remove.".to_string());
                     } else {
                         d.trash_info = Some(format!(
                             "Removed {count} expired item(s). Related sync history was cleared."
@@ -673,7 +1398,6 @@ impl FileSyncGui {
                 Task::none()
             }
 
-            // Window management
             // File tree messages
             Message::ToggleNodeExpanded(id) => {
                 if let Screen::Dashboard(d) = &mut self.screen {
@@ -683,8 +1407,20 @@ impl FileSyncGui {
             }
 
             Message::ToggleNodeIncluded(id) => {
-                if let Screen::Dashboard(d) = &mut self.screen {
-                    toggle_included(&mut d.file_tree, id);
+                let save_config = self.save_config;
+                let outcome = match &mut self.screen {
+                    Screen::Dashboard(d) => toggle_node_inclusion(d, id, save_config),
+                    _ => InclusionToggle::Unchanged,
+                };
+                if matches!(outcome, InclusionToggle::Changed) {
+                    let Self {
+                        screen,
+                        settings_state,
+                        ..
+                    } = self;
+                    if let (Screen::Dashboard(d), Some(s)) = (&*screen, settings_state.as_mut()) {
+                        sync_open_settings_state(s, &d.config);
+                    }
                 }
                 Task::none()
             }
@@ -695,18 +1431,6 @@ impl FileSyncGui {
                     d.active_tab = tab;
                 }
                 Task::none()
-            }
-
-            Message::CaptureWindowId(id) => {
-                if self.window_id.is_none() {
-                    self.window_id = Some(id);
-                }
-                Task::none()
-            }
-
-            Message::HideWindow(id) => {
-                self.window_id = Some(id);
-                window::set_mode(id, window::Mode::Hidden)
             }
 
             Message::ShowWindow => self.do_show_window(),
@@ -725,35 +1449,195 @@ impl FileSyncGui {
         }
     }
 
-    fn do_show_window(&self) -> Task<Message> {
-        if let Some(id) = self.window_id {
+    fn do_show_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.main_window {
             Task::batch(vec![
                 window::set_mode(id, window::Mode::Windowed),
                 window::gain_focus(id),
             ])
         } else {
+            let (id, open_task) = window::open(main_window_settings());
+            self.main_window = Some(id);
+            open_task.discard()
+        }
+    }
+
+    fn open_settings(&mut self) -> Task<Message> {
+        if let Some(id) = self.settings_window {
+            return Task::batch(vec![
+                window::set_mode(id, window::Mode::Windowed),
+                window::gain_focus(id),
+            ]);
+        }
+        let current = match &self.screen {
+            Screen::Dashboard(d) => d.config.clone(),
+            Screen::Setup(_) => return Task::none(),
+        };
+        let loaded_raw = (self.load_raw_config)();
+        let state = settings_state_from(current, loaded_raw);
+        let (id, open_task) = window::open(settings_window_settings());
+        self.settings_window = Some(id);
+        self.settings_state = Some(state);
+        open_task.discard()
+    }
+
+    fn close_settings(&mut self) -> Task<Message> {
+        self.settings_state = None;
+        if let Some(id) = self.settings_window.take() {
+            window::close(id)
+        } else {
             Task::none()
         }
+    }
+
+    fn save_settings(&mut self) {
+        let save_raw = self.save_raw_config;
+        let apply = self.apply_config;
+        let parsed;
+        {
+            let Some(s) = self.settings_state.as_mut() else {
+                return;
+            };
+            let raw = s.raw_editor.text();
+            let cfg = match GuiConfig::from_toml_str(&raw) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    let msg = format!("Invalid TOML: {e}");
+                    s.raw_error = Some(msg.clone());
+                    s.status = Some(format!("Could not save: {msg}"));
+                    s.status_is_error = true;
+                    return;
+                }
+            };
+            if let Err(e) = cfg.validate_for_settings() {
+                s.raw_error = Some(e.clone());
+                s.status = Some(format!("Could not save: {e}"));
+                s.status_is_error = true;
+                return;
+            }
+            s.raw_error = None;
+            if let Err(e) = save_raw(&raw) {
+                s.status = Some(format!("Could not write config: {e}"));
+                s.status_is_error = true;
+                return;
+            }
+            s.config = cfg.clone();
+            s.baseline = cfg.clone();
+            s.raw_error = None;
+            s.status = None;
+            s.status_is_error = false;
+            parsed = cfg;
+        }
+
+        let old_level = match &self.screen {
+            Screen::Dashboard(d) => Some(d.config.log_level.clone()),
+            _ => None,
+        };
+        let mut log_level_changed = false;
+        if let Screen::Dashboard(d) = &mut self.screen {
+            log_level_changed = old_level.as_ref() != Some(&parsed.log_level);
+            apply(d, parsed);
+        }
+        if let Some(s) = self.settings_state.as_mut() {
+            s.status = Some(if log_level_changed {
+                "Saved. Log level applies after restart.".to_string()
+            } else {
+                "Saved.".to_string()
+            });
+            s.status_is_error = false;
+        }
+    }
+
+    fn discard_settings(&mut self) {
+        let load_raw = self.load_raw_config;
+        let dashboard_cfg = match &self.screen {
+            Screen::Dashboard(d) => Some(d.config.clone()),
+            _ => None,
+        };
+        let Some(s) = self.settings_state.as_mut() else {
+            return;
+        };
+        let fallback = dashboard_cfg.unwrap_or_else(|| s.baseline.clone());
+        let (cfg, raw) = match load_raw() {
+            Some(raw) => match GuiConfig::from_toml_str(&raw) {
+                Ok(cfg) => (cfg, raw),
+                Err(_) => {
+                    let raw = fallback.to_toml_string().unwrap_or_default();
+                    (fallback.clone(), raw)
+                }
+            },
+            None => {
+                let raw = fallback.to_toml_string().unwrap_or_default();
+                (fallback.clone(), raw)
+            }
+        };
+        s.config = cfg;
+        s.baseline = fallback;
+        s.raw_editor = text_editor::Content::with_text(&raw);
+        s.raw_error = None;
+        s.status = None;
+        s.status_is_error = false;
     }
 
     fn subscription(&self) -> Subscription<Message> {
         let tick = iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Tick);
 
         let window_events = iced::event::listen_with(|event, _status, id| match event {
-            iced::Event::Window(window::Event::CloseRequested) => Some(Message::HideWindow(id)),
-            iced::Event::Window(_) => Some(Message::CaptureWindowId(id)),
+            iced::Event::Window(window::Event::CloseRequested) => {
+                Some(Message::WindowCloseRequested(id))
+            }
+            iced::Event::Window(window::Event::Closed) => Some(Message::WindowClosed(id)),
             _ => None,
         });
 
         Subscription::batch(vec![tick, window_events])
     }
 
-    fn view(&self) -> Element<'_, Message> {
-        match &self.screen {
-            Screen::Setup(s) => view_setup(s),
-            Screen::Dashboard(d) => view_dashboard(d),
+    fn title(&self, window: window::Id) -> String {
+        if self.settings_window == Some(window) {
+            String::from("ByteHive FileSync — Settings")
+        } else {
+            String::from("ByteHive FileSync")
         }
     }
+
+    fn view(&self, window: window::Id) -> Element<'_, Message> {
+        if self.settings_window == Some(window) {
+            return match &self.settings_state {
+                Some(s) => view_settings(s),
+                None => placeholder_view("Settings unavailable."),
+            };
+        }
+        if self.main_window == Some(window) || self.main_window.is_none() {
+            match &self.screen {
+                Screen::Setup(s) => view_setup(s),
+                Screen::Dashboard(d) => view_dashboard(d),
+            }
+        } else {
+            placeholder_view("")
+        }
+    }
+}
+
+fn placeholder_view(message: &'static str) -> Element<'static, Message> {
+    container(text(message.to_string()).size(13).style(theme::secondary))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(theme::BG_PRIMARY)),
+            ..Default::default()
+        })
+        .into()
+}
+
+fn kicker_label(label: &'static str) -> Element<'static, Message> {
+    text(label)
+        .size(9.5)
+        .font(components::semibold_font())
+        .color(theme::TEXT_MUTED)
+        .into()
 }
 
 fn view_setup(s: &SetupState) -> Element<'_, Message> {
@@ -766,15 +1650,15 @@ fn view_setup(s: &SetupState) -> Element<'_, Message> {
 
     let header = column![
         text("ByteHive FileSync")
-            .size(28)
-            .style(|_: &Theme| iced::widget::text::Style {
-                color: Some(theme::TEXT_PRIMARY),
-            }),
+            .size(22)
+            .font(components::semibold_font())
+            .color(theme::TEXT_PRIMARY),
         vspace(4),
-        text(format!("Setup  \u{2014}  Step {step_num} of 4"))
-            .size(14)
-            .style(theme::secondary),
-        vspace(16),
+        text(format!("Setup — Step {step_num} of 4"))
+            .size(11.5)
+            .font(components::mono_medium_font())
+            .color(theme::TEXT_MUTED),
+        vspace(12),
         step_dots(step_num),
     ]
     .spacing(0);
@@ -786,7 +1670,7 @@ fn view_setup(s: &SetupState) -> Element<'_, Message> {
         SetupStep::Review => view_setup_review(s),
     };
 
-    let content = column![header, vspace(24), body].spacing(0).padding(40);
+    let content = column![header, vspace(20), body].spacing(0).padding(32);
 
     container(content)
         .width(Length::Fill)
@@ -804,15 +1688,15 @@ fn step_dots(active: u8) -> Element<'static, Message> {
             let colour = if i <= active {
                 theme::AMBER
             } else {
-                theme::TEXT_MUTED
+                theme::LINE_STRONG
             };
             container(Space::new().width(0).height(0))
-                .width(Length::Fixed(10.0))
-                .height(Length::Fixed(10.0))
+                .width(Length::Fixed(8.0))
+                .height(Length::Fixed(8.0))
                 .style(move |_: &Theme| container::Style {
                     background: Some(colour.into()),
                     border: iced::Border {
-                        radius: 5.0.into(),
+                        radius: 4.0.into(),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -820,36 +1704,51 @@ fn step_dots(active: u8) -> Element<'static, Message> {
                 .into()
         })
         .collect();
-    row(dots).spacing(8).into()
+    row(dots).spacing(6).into()
+}
+
+fn setup_field_input<'a>(
+    placeholder: &'static str,
+    value: &'a str,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    text_input(placeholder, value)
+        .on_input(on_input)
+        .padding(iced::Padding::from([7, 9]))
+        .size(12.5)
+        .font(Font::MONOSPACE)
+        .style(theme::text_input)
+        .width(Length::Fill)
+        .into()
 }
 
 fn view_setup_folder(s: &SetupState) -> Element<'_, Message> {
     let input_row = row![
-        text_input("/home/user/syncfolder", &s.folder_input)
-            .on_input(Message::FolderInput)
-            .padding(10)
-            .size(14)
-            .width(Length::Fill),
+        setup_field_input(
+            "/home/user/syncfolder",
+            &s.folder_input,
+            Message::FolderInput,
+        ),
         hspace(8),
-        button("Browse")
+        button(text("Browse").size(12).font(components::medium_font()),)
             .on_press(Message::PickFolder)
-            .padding([10, 18])
+            .padding(iced::Padding::from([6, 12]))
             .style(theme::btn_ghost),
     ]
-    .align_y(Alignment::Center);
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
 
     let mut inner = column![
         text("Sync Folder")
-            .size(18)
-            .style(|_: &Theme| iced::widget::text::Style {
-                color: Some(theme::TEXT_PRIMARY),
-            }),
-        vspace(8),
+            .size(17)
+            .font(components::semibold_font())
+            .color(theme::TEXT_PRIMARY),
+        vspace(6),
         text("Choose the local folder to synchronise with the server.")
-            .size(13)
-            .style(theme::secondary),
-        vspace(20),
-        text("Folder path").size(13).style(theme::secondary),
+            .size(12.5)
+            .color(theme::TEXT_SECONDARY),
+        vspace(18),
+        kicker_label("FOLDER PATH"),
         vspace(6),
         input_row,
     ]
@@ -858,14 +1757,18 @@ fn view_setup_folder(s: &SetupState) -> Element<'_, Message> {
     if let Some(e) = &s.error {
         inner = inner
             .push(vspace(10))
-            .push(text(e.as_str()).size(13).style(theme::red_text));
+            .push(text(e.as_str()).size(12).style(theme::red_text));
     }
-    inner = inner.push(vspace(24)).push(row![
+    inner = inner.push(vspace(22)).push(row![
         hspace_fill(),
-        button("Next \u{2192}")
-            .on_press(Message::SetupNext)
-            .padding([10, 24])
-            .style(theme::btn_primary),
+        button(
+            text("Next \u{2192}")
+                .size(12)
+                .font(components::semibold_font()),
+        )
+        .on_press(Message::SetupNext)
+        .padding(iced::Padding::from([7, 18]))
+        .style(theme::btn_primary),
     ]);
     setup_card(inner.into())
 }
@@ -873,39 +1776,40 @@ fn view_setup_folder(s: &SetupState) -> Element<'_, Message> {
 fn view_setup_server(s: &SetupState) -> Element<'_, Message> {
     let inner = column![
         text("Server Connection")
-            .size(18)
-            .style(|_: &Theme| iced::widget::text::Style {
-                color: Some(theme::TEXT_PRIMARY),
-            }),
-        vspace(8),
+            .size(17)
+            .font(components::semibold_font())
+            .color(theme::TEXT_PRIMARY),
+        vspace(6),
         text("Enter the server address and the share name to sync.")
-            .size(13)
-            .style(theme::secondary),
-        vspace(20),
-        text("Server address  (host:port)")
-            .size(13)
-            .style(theme::secondary),
+            .size(12.5)
+            .color(theme::TEXT_SECONDARY),
+        vspace(18),
+        kicker_label("SERVER ADDRESS (HOST:PORT)"),
         vspace(6),
         text_input("192.168.1.10:7878", &s.server_input)
             .on_input(Message::ServerInput)
             .on_submit(Message::SetupNext)
-            .padding(10)
-            .size(14),
-        vspace(14),
-        text("Share name").size(13).style(theme::secondary),
+            .padding(iced::Padding::from([7, 9]))
+            .size(12.5)
+            .font(Font::MONOSPACE)
+            .style(theme::text_input),
+        vspace(12),
+        kicker_label("SHARE NAME"),
         vspace(6),
         text_input("default", &s.name_input)
             .on_input(Message::ShareNameInput)
             .on_submit(Message::SetupNext)
-            .padding(10)
-            .size(14),
+            .padding(iced::Padding::from([7, 9]))
+            .size(12.5)
+            .font(Font::MONOSPACE)
+            .style(theme::text_input),
         vspace(10),
         row![
-            button("List shares")
+            button(text("List shares").size(12).font(components::medium_font()),)
                 .on_press(Message::FetchServerShares)
-                .padding([8, 14])
+                .padding(iced::Padding::from([5, 11]))
                 .style(theme::btn_ghost),
-            hspace(8),
+            hspace(10),
             text(
                 s.available_shares
                     .iter()
@@ -913,8 +1817,8 @@ fn view_setup_server(s: &SetupState) -> Element<'_, Message> {
                     .collect::<Vec<_>>()
                     .join(", ")
             )
-            .size(12)
-            .style(theme::secondary),
+            .size(11.5)
+            .color(theme::TEXT_SECONDARY),
         ]
         .align_y(Alignment::Center),
     ]
@@ -922,33 +1826,45 @@ fn view_setup_server(s: &SetupState) -> Element<'_, Message> {
     let mut inner = inner;
     for name in s.available_shares.clone() {
         inner = inner.push(vspace(4)).push(
-            button(text(format!("Use {name}")))
-                .on_press(Message::ShareNameInput(name))
-                .padding([4, 10])
-                .style(theme::btn_ghost),
+            button(
+                text(format!("Use {name}"))
+                    .size(11.5)
+                    .font(components::medium_font()),
+            )
+            .on_press(Message::ShareNameInput(name))
+            .padding(iced::Padding::from([4, 9]))
+            .style(theme::btn_ghost),
         );
     }
     if let Some(err) = &s.share_list_error {
         inner = inner
             .push(vspace(8))
-            .push(text(err.as_str()).size(12).style(theme::red_text));
+            .push(text(err.as_str()).size(11.5).style(theme::red_text));
     }
 
     if let Some(e) = &s.error {
         inner = inner
             .push(vspace(10))
-            .push(text(e.as_str()).size(13).style(theme::red_text));
+            .push(text(e.as_str()).size(12).style(theme::red_text));
     }
-    inner = inner.push(vspace(24)).push(row![
-        button("\u{2190} Back")
-            .on_press(Message::SetupBack)
-            .padding([10, 18])
-            .style(theme::btn_ghost),
+    inner = inner.push(vspace(22)).push(row![
+        button(
+            text("\u{2190} Back")
+                .size(12)
+                .font(components::medium_font()),
+        )
+        .on_press(Message::SetupBack)
+        .padding(iced::Padding::from([7, 14]))
+        .style(theme::btn_ghost),
         hspace_fill(),
-        button("Next \u{2192}")
-            .on_press(Message::SetupNext)
-            .padding([10, 24])
-            .style(theme::btn_primary),
+        button(
+            text("Next \u{2192}")
+                .size(12)
+                .font(components::semibold_font()),
+        )
+        .on_press(Message::SetupNext)
+        .padding(iced::Padding::from([7, 18]))
+        .style(theme::btn_primary),
     ]);
     setup_card(inner.into())
 }
@@ -957,25 +1873,25 @@ fn view_setup_configure(s: &SetupState) -> Element<'_, Message> {
     let editor = text_editor(&s.config_editor)
         .on_action(Message::ConfigEditorAction)
         .font(Font::MONOSPACE)
-        .size(13)
-        .padding(12)
-        .height(Length::Fill);
+        .size(12)
+        .padding(10)
+        .height(Length::Fill)
+        .style(theme::text_editor);
 
     let mut content = column![
         text("Configure Settings")
-            .size(18)
-            .style(|_: &Theme| iced::widget::text::Style {
-                color: Some(theme::TEXT_PRIMARY),
-            }),
+            .size(17)
+            .font(components::semibold_font())
+            .color(theme::TEXT_PRIMARY),
         vspace(6),
         text(
             "Edit the full configuration that will be saved to disk. \
              The TOML is pre-filled from your earlier inputs — \
              adjust exclusions, log level, or any other field before continuing."
         )
-        .size(13)
-        .style(theme::secondary),
-        vspace(16),
+        .size(12.5)
+        .color(theme::TEXT_SECONDARY),
+        vspace(14),
         editor,
     ]
     .spacing(0)
@@ -984,18 +1900,26 @@ fn view_setup_configure(s: &SetupState) -> Element<'_, Message> {
     if let Some(e) = &s.error {
         content = content
             .push(vspace(8))
-            .push(text(e.as_str()).size(13).style(theme::red_text));
+            .push(text(e.as_str()).size(12).style(theme::red_text));
     }
-    content = content.push(vspace(16)).push(row![
-        button("\u{2190} Back")
-            .on_press(Message::SetupBack)
-            .padding([10, 18])
-            .style(theme::btn_ghost),
+    content = content.push(vspace(14)).push(row![
+        button(
+            text("\u{2190} Back")
+                .size(12)
+                .font(components::medium_font()),
+        )
+        .on_press(Message::SetupBack)
+        .padding(iced::Padding::from([7, 14]))
+        .style(theme::btn_ghost),
         hspace_fill(),
-        button("Next \u{2192}")
-            .on_press(Message::SetupNext)
-            .padding([10, 24])
-            .style(theme::btn_primary),
+        button(
+            text("Next \u{2192}")
+                .size(12)
+                .font(components::semibold_font()),
+        )
+        .on_press(Message::SetupNext)
+        .padding(iced::Padding::from([7, 18]))
+        .style(theme::btn_primary),
     ]);
 
     container(content)
@@ -1031,30 +1955,29 @@ fn view_setup_review(s: &SetupState) -> Element<'_, Message> {
 
     let mut inner = column![
         text("Review & Connect")
-            .size(18)
-            .style(|_: &Theme| iced::widget::text::Style {
-                color: Some(theme::TEXT_PRIMARY),
-            }),
-        vspace(8),
+            .size(17)
+            .font(components::semibold_font())
+            .color(theme::TEXT_PRIMARY),
+        vspace(6),
         text("Confirm your settings before connecting.")
-            .size(13)
-            .style(theme::secondary),
-        vspace(20),
+            .size(12.5)
+            .color(theme::TEXT_SECONDARY),
+        vspace(18),
         review_row(
-            "Shares",
+            "SHARES",
             cfg.shares
                 .iter()
                 .map(|s| format!("{} → {} ({})", s.name, s.server_addr, s.local.display()))
                 .collect::<Vec<_>>()
                 .join("; "),
         ),
-        vspace(10),
-        review_row("Glob exclusions", excl_glob),
-        vspace(10),
-        review_row("Regex exclusions", excl_regex),
-        vspace(10),
-        review_row("Log level", log_level),
-        vspace(16),
+        vspace(8),
+        review_row("GLOB EXCLUSIONS", excl_glob),
+        vspace(8),
+        review_row("REGEX EXCLUSIONS", excl_regex),
+        vspace(8),
+        review_row("LOG LEVEL", log_level),
+        vspace(14),
         thin_rule(),
     ]
     .spacing(0);
@@ -1062,17 +1985,21 @@ fn view_setup_review(s: &SetupState) -> Element<'_, Message> {
     if let Some(e) = &s.error {
         inner = inner
             .push(vspace(10))
-            .push(text(e.as_str()).size(13).style(theme::red_text));
+            .push(text(e.as_str()).size(12).style(theme::red_text));
     }
-    inner = inner.push(vspace(24)).push(row![
-        button("\u{2190} Back")
-            .on_press(Message::SetupBack)
-            .padding([10, 18])
-            .style(theme::btn_ghost),
+    inner = inner.push(vspace(22)).push(row![
+        button(
+            text("\u{2190} Back")
+                .size(12)
+                .font(components::medium_font()),
+        )
+        .on_press(Message::SetupBack)
+        .padding(iced::Padding::from([7, 14]))
+        .style(theme::btn_ghost),
         hspace_fill(),
-        button("Connect")
+        button(text("Connect").size(12).font(components::semibold_font()),)
             .on_press(Message::SetupConnect)
-            .padding([10, 28])
+            .padding(iced::Padding::from([7, 22]))
             .style(theme::btn_primary),
     ]);
     setup_card(inner.into())
@@ -1082,23 +2009,17 @@ fn view_dashboard(d: &DashboardState) -> Element<'_, Message> {
     let snap = &d.snapshot;
     let is_paused = d.manager.is_paused();
 
-    let header = components::header::view(&snap.status);
-    let status_panel = components::status_panel::view(snap, is_paused);
-    let share_bar = share_status_bar(&snap.shares);
+    let header = components::header::view(selected_share_status(d), is_paused);
+    let tabs = share_tabs_for(d);
+    let share_bar = components::share_tabs::view(&tabs, &d.selected_share);
     let main_area = main_content(d);
     let log_panel = components::log_panel::view(&snap.log, d.log_expanded);
 
-    let root = column![
-        header,
-        divider(),
-        status_panel,
-        divider(),
-        share_bar,
-        divider(),
-        main_area,
-        log_panel,
-    ]
-    .spacing(0);
+    let mut root = column![header, divider(), share_bar, divider()];
+    if let Some(progress) = dashboard_progress_strip(d) {
+        root = root.push(progress).push(divider());
+    }
+    root = root.push(main_area).push(log_panel);
 
     container(root)
         .width(Length::Fill)
@@ -1113,52 +2034,457 @@ fn view_dashboard(d: &DashboardState) -> Element<'_, Message> {
         .into()
 }
 
-fn share_status_bar(items: &[crate::gui::state::ShareStatusItem]) -> Element<'_, Message> {
-    let mut row_items: Vec<Element<'_, Message>> = Vec::new();
-    for item in items {
-        let mut col = column![
-            text(format!("{} — {}", item.name, item.status_label))
-                .size(13)
-                .style(theme::secondary),
-        ]
-        .spacing(2);
-        if item.local_only > 0 {
-            col = col.push(
-                text(format!("{} local-only file(s)", item.local_only))
-                    .size(11)
-                    .style(theme::muted),
-            );
-        }
-        let mut buttons: Vec<Element<'_, Message>> = Vec::new();
-        if item.can_adopt {
-            buttons.push(
-                button("Adopt")
-                    .on_press(Message::AdoptShare(item.name.clone()))
-                    .padding([4, 10])
-                    .style(theme::btn_primary)
-                    .into(),
-            );
-        }
-        if item.can_retry {
-            buttons.push(
-                button("Retry")
-                    .on_press(Message::RetryShare(item.name.clone()))
-                    .padding([4, 10])
-                    .style(theme::btn_ghost)
-                    .into(),
-            );
-        }
-        if !buttons.is_empty() {
-            col = col.push(row(buttons).spacing(6));
-        }
-        row_items.push(container(col).padding([6, 12]).into());
+/// Slim progress-only strip for active transfers; `None` when idle so no
+/// empty band or extra divider is inserted under the share tabs.
+fn dashboard_progress_strip(d: &DashboardState) -> Option<Element<'static, Message>> {
+    components::status_panel::view(&d.snapshot)
+}
+
+// ─── Settings window view ───────────────────────────────────────────────────
+
+fn settings_section_head(
+    title: &'static str,
+    meta: Option<&'static str>,
+) -> Element<'static, Message> {
+    let mut builder = row![
+        text(title)
+            .size(10)
+            .font(components::semibold_font())
+            .color(theme::TEXT_PRIMARY)
+            .wrapping(text::Wrapping::None),
+        Space::new().width(10),
+        components::rule(theme::LINE_SOFT),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(0)
+    .width(Length::Fill);
+    if let Some(meta) = meta {
+        builder = builder.push(Space::new().width(10)).push(
+            text(meta)
+                .size(10.5)
+                .color(theme::TEXT_MUTED)
+                .wrapping(text::Wrapping::None),
+        );
     }
-    if row_items.is_empty() {
-        return Space::new().height(Length::Fixed(0.0)).into();
-    }
-    container(row(row_items).spacing(12))
+    builder.into()
+}
+
+fn settings_input<'a>(
+    placeholder: &'static str,
+    value: &str,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    text_input(placeholder, value)
+        .on_input(on_input)
+        .padding(iced::Padding::from([6, 8]))
+        .size(12)
+        .font(Font::MONOSPACE)
+        .style(theme::text_input)
         .width(Length::Fill)
-        .padding([6, 16])
+        .into()
+}
+
+fn setting_row(
+    label: &'static str,
+    control: Element<'static, Message>,
+) -> Element<'static, Message> {
+    row![
+        text(label)
+            .size(9.5)
+            .font(components::semibold_font())
+            .color(theme::TEXT_MUTED)
+            .width(Length::Fixed(150.0)),
+        control,
+    ]
+    .align_y(Alignment::Center)
+    .spacing(0)
+    .width(Length::Fill)
+    .into()
+}
+
+fn settings_small_button(
+    label: &'static str,
+    message: Message,
+    style: fn(&Theme, iced::widget::button::Status) -> iced::widget::button::Style,
+) -> Element<'static, Message> {
+    button(text(label).size(11.5).font(components::medium_font()))
+        .on_press(message)
+        .style(style)
+        .padding(iced::Padding::from([4, 9]))
+        .into()
+}
+
+fn settings_level_button(level: &'static str, active: bool) -> Element<'static, Message> {
+    button(text(level).size(11.5).font(if active {
+        components::semibold_font()
+    } else {
+        components::medium_font()
+    }))
+    .on_press(Message::SettingsLogLevel(level.to_string()))
+    .style(move |_, status| {
+        let bg = if active {
+            theme::ACCENT_WASH
+        } else {
+            match status {
+                iced::widget::button::Status::Hovered => theme::OVERLAY_HOVER,
+                iced::widget::button::Status::Pressed => theme::OVERLAY_PRESSED,
+                _ => Color::TRANSPARENT,
+            }
+        };
+        iced::widget::button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if active {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            },
+            border: Border {
+                color: if active {
+                    theme::ACCENT_LINE
+                } else {
+                    theme::BORDER
+                },
+                width: 1.0,
+                radius: theme::RADIUS.into(),
+            },
+            ..Default::default()
+        }
+    })
+    .padding(iced::Padding::from([5, 10]))
+    .into()
+}
+
+fn settings_shares_section(s: &SettingsState) -> Element<'static, Message> {
+    let mut items: Vec<Element<'static, Message>> = Vec::new();
+    items.push(settings_section_head(
+        "SHARES",
+        Some("Applied live on save"),
+    ));
+
+    for (index, share) in s.config.shares.iter().enumerate() {
+        let local_display = share.local.to_string_lossy().into_owned();
+        let header = row![
+            text(format!("SHARE {:02}", index + 1))
+                .size(9)
+                .font(components::mono_medium_font())
+                .color(theme::TEXT_MUTED),
+            Space::new().width(Length::Fill),
+            settings_small_button(
+                "Remove",
+                Message::SettingsRemoveShare(index),
+                theme::btn_danger,
+            ),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        let local_row: Element<'static, Message> = row![
+            settings_input("/home/user/sync", &local_display, move |v| {
+                Message::SettingsShareLocal(index, v)
+            }),
+            Space::new().width(6),
+            settings_small_button(
+                "Browse",
+                Message::SettingsPickShareFolder(index),
+                theme::btn_ghost,
+            ),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into();
+
+        let adopt_control: Element<'static, Message> = row![
+            checkbox(share.adopt)
+                .on_toggle(move |v| Message::SettingsShareAdopt(index, v))
+                .size(14)
+                .style(theme::checkbox),
+            Space::new().width(8),
+            text("Adopt local folder into share")
+                .size(11.5)
+                .color(theme::TEXT_SECONDARY),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(0)
+        .into();
+
+        let card = column![
+            header,
+            Space::new().height(8),
+            setting_row(
+                "NAME",
+                settings_input("Docs", &share.name, move |v| {
+                    Message::SettingsShareName(index, v)
+                }),
+            ),
+            Space::new().height(5),
+            setting_row(
+                "SERVER ADDRESS",
+                settings_input("host:7878", &share.server_addr, move |v| {
+                    Message::SettingsShareServer(index, v)
+                }),
+            ),
+            Space::new().height(5),
+            setting_row("LOCAL FOLDER", local_row),
+            Space::new().height(5),
+            setting_row(
+                "SHARE ID",
+                settings_input("optional", &share.share_id, move |v| {
+                    Message::SettingsShareId(index, v)
+                }),
+            ),
+            Space::new().height(5),
+            setting_row("ADOPT", adopt_control),
+        ]
+        .spacing(0)
+        .width(Length::Fill);
+
+        items.push(
+            container(card)
+                .width(Length::Fill)
+                .padding(10)
+                .style(theme::inset_panel)
+                .into(),
+        );
+        items.push(Space::new().height(8).into());
+    }
+
+    items.push(settings_small_button(
+        "Add share",
+        Message::SettingsAddShare,
+        theme::btn_ghost,
+    ));
+
+    column(items).spacing(0).width(Length::Fill).into()
+}
+
+fn settings_patterns_section(s: &SettingsState) -> Element<'static, Message> {
+    let mut items: Vec<Element<'static, Message>> = Vec::new();
+    items.push(settings_section_head(
+        "GLOB EXCLUSIONS",
+        Some("Skip paths matching these patterns"),
+    ));
+    for (index, pattern) in s.config.exclude_patterns.iter().enumerate() {
+        let row_el = row![
+            settings_input("e.g. node_modules or build/**", pattern, move |v| {
+                Message::SettingsPatternInput(index, v)
+            }),
+            Space::new().width(6),
+            settings_small_button(
+                "Remove",
+                Message::SettingsRemovePattern(index),
+                theme::btn_ghost,
+            ),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(0)
+        .width(Length::Fill);
+        items.push(row_el.into());
+    }
+    items.push(settings_small_button(
+        "Add pattern",
+        Message::SettingsAddPattern,
+        theme::btn_ghost,
+    ));
+    column(items).spacing(8).width(Length::Fill).into()
+}
+
+fn settings_regex_section(s: &SettingsState) -> Element<'static, Message> {
+    let mut items: Vec<Element<'static, Message>> = Vec::new();
+    items.push(settings_section_head(
+        "REGEX EXCLUSIONS",
+        Some("Skip paths matching these regular expressions"),
+    ));
+    for (index, pattern) in s.config.exclude_regex.iter().enumerate() {
+        let row_el = row![
+            settings_input(r"e.g. \.bak$", pattern, move |v| {
+                Message::SettingsRegexInput(index, v)
+            }),
+            Space::new().width(6),
+            settings_small_button(
+                "Remove",
+                Message::SettingsRemoveRegex(index),
+                theme::btn_ghost,
+            ),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(0)
+        .width(Length::Fill);
+        items.push(row_el.into());
+    }
+    items.push(settings_small_button(
+        "Add regex",
+        Message::SettingsAddRegex,
+        theme::btn_ghost,
+    ));
+    column(items).spacing(8).width(Length::Fill).into()
+}
+
+fn settings_log_section(s: &SettingsState) -> Element<'static, Message> {
+    let effective = s.config.log_level.as_deref().unwrap_or("info");
+    let levels: Vec<Element<'static, Message>> = ["error", "warn", "info", "debug", "trace"]
+        .iter()
+        .map(|level| settings_level_button(level, effective == *level))
+        .collect();
+    column![
+        settings_section_head("LOG LEVEL", Some("Applies after restart")),
+        row(levels).spacing(6).align_y(Alignment::Center),
+        text("Default is info. Use debug or trace only while troubleshooting.")
+            .size(11)
+            .color(theme::TEXT_MUTED),
+    ]
+    .spacing(8)
+    .width(Length::Fill)
+    .into()
+}
+
+fn settings_form(s: &SettingsState) -> Element<'static, Message> {
+    column![
+        settings_shares_section(s),
+        settings_patterns_section(s),
+        settings_regex_section(s),
+        settings_log_section(s),
+    ]
+    .spacing(18)
+    .width(Length::Fill)
+    .into()
+}
+
+fn settings_header() -> Element<'static, Message> {
+    column![
+        row![
+            text("Settings")
+                .size(20)
+                .font(components::semibold_font())
+                .color(theme::TEXT_PRIMARY),
+            Space::new().width(10),
+            text("BYTEHIVE FILESYNC")
+                .size(9.5)
+                .font(components::mono_medium_font())
+                .color(theme::AMBER),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(0),
+        Space::new().height(6),
+        row![
+            kicker_label("CONFIG FILE"),
+            Space::new().width(8),
+            text(GuiConfig::config_path().display().to_string())
+                .size(11)
+                .font(Font::MONOSPACE)
+                .color(theme::TEXT_SECONDARY),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(0),
+        Space::new().height(8),
+        text(
+            "Changes are validated before saving. Shares and exclusions apply live; log level applies after restart."
+        )
+        .size(11.5)
+        .color(theme::TEXT_MUTED),
+        Space::new().height(10),
+        components::rule(theme::BORDER),
+    ]
+    .spacing(0)
+    .into()
+}
+
+fn settings_raw_panel(s: &SettingsState) -> Element<'_, Message> {
+    let editor = text_editor(&s.raw_editor)
+        .on_action(Message::SettingsRawAction)
+        .font(Font::MONOSPACE)
+        .size(11.5)
+        .padding(10)
+        .height(Length::Fixed(204.0))
+        .style(theme::text_editor);
+
+    let mut raw_col = column![
+        settings_section_head(
+            "RAW CONFIG",
+            Some("Saved exactly as edited — comments are preserved")
+        ),
+        Space::new().height(8),
+        editor,
+    ]
+    .spacing(0)
+    .width(Length::Fill);
+
+    if let Some(err) = &s.raw_error {
+        raw_col = raw_col
+            .push(Space::new().height(5))
+            .push(text(err.clone()).size(11.5).style(theme::red_text));
+    }
+
+    container(raw_col)
+        .width(Length::Fill)
+        .padding(10)
+        .style(theme::panel)
+        .into()
+}
+
+fn settings_footer(s: &SettingsState) -> Element<'static, Message> {
+    let status: Element<'static, Message> = match &s.status {
+        Some(msg) => text(msg.clone())
+            .size(11.5)
+            .style(if s.status_is_error {
+                theme::red_text
+            } else {
+                theme::green_text
+            })
+            .width(Length::Fill)
+            .into(),
+        None => Space::new().width(Length::Fill).into(),
+    };
+
+    row![
+        status,
+        Space::new().width(12),
+        settings_small_button("Close", Message::CloseSettings, theme::btn_ghost),
+        Space::new().width(6),
+        settings_small_button("Discard", Message::SettingsDiscard, theme::btn_ghost),
+        Space::new().width(6),
+        button(text("Save").size(11.5).font(components::semibold_font()),)
+            .on_press(Message::SettingsSave)
+            .style(theme::btn_primary)
+            .padding(iced::Padding::from([4, 12])),
+    ]
+    .align_y(Alignment::Center)
+    .spacing(0)
+    .into()
+}
+
+fn view_settings(s: &SettingsState) -> Element<'_, Message> {
+    // Inset the scrollable form content from the overlaid scrollbar on the
+    // right (and add a little breathing room at the bottom) so section meta
+    // text is never clipped by the scrollbar or window edge.
+    let form_content = container(settings_form(s))
+        .width(Length::Fill)
+        .padding(iced::Padding::ZERO.right(14).bottom(4));
+    let form = scrollable(form_content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::scrollable);
+
+    let content = column![
+        settings_header(),
+        Space::new().height(12),
+        form,
+        Space::new().height(10),
+        settings_raw_panel(s),
+        Space::new().height(10),
+        settings_footer(s),
+    ]
+    .spacing(0)
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(16)
+        .style(|_| container::Style {
+            background: Some(Background::Color(theme::BG_PRIMARY)),
+            ..Default::default()
+        })
         .into()
 }
 
@@ -1224,29 +2550,27 @@ fn dest_input_override(d: &DashboardState, id: &str) -> Option<PathBuf> {
 /// it shows a plain message asking the user to pick a different place.
 fn do_restore(d: &mut DashboardState, id: &str, dest_override: Option<PathBuf>) {
     let manager = d.manager.clone();
+    let share = d.selected_share.clone();
     do_restore_with(d, id, dest_override, |id, dest| {
-        manager.restore_trash_entry(id, dest)
+        if share.is_empty() {
+            manager.restore_trash_entry(id, dest)
+        } else {
+            manager.restore_trash_entry_for(&share, id, dest)
+        }
     });
 }
 
-fn do_restore_with<F>(
-    d: &mut DashboardState,
-    id: &str,
-    dest_override: Option<PathBuf>,
-    restore: F,
-) where
+fn do_restore_with<F>(d: &mut DashboardState, id: &str, dest_override: Option<PathBuf>, restore: F)
+where
     F: FnOnce(&str, Option<&std::path::Path>) -> Result<PathBuf, String>,
 {
     let dest_ref = dest_override.as_deref();
     match restore(id, dest_ref) {
         Ok(final_dest) => {
-            d.snapshot = d.state.read().clone();
+            refresh_selected_snapshot(d);
             prune_trash_dests(d);
             d.trash_error = None;
-            d.trash_info = Some(format!(
-                "Restored to {}.",
-                final_dest.to_string_lossy()
-            ));
+            d.trash_info = Some(format!("Restored to {}.", final_dest.to_string_lossy()));
         }
         Err(e) => {
             let lower = e.to_lowercase();
@@ -1255,8 +2579,8 @@ fn do_restore_with<F>(
                     "That place already has a file or folder ({e}). Nothing was overwritten — pick a different place."
                 ));
             } else if lower.contains("not found") || lower.contains("no trash entry") {
-                d.manager.refresh_trash();
-                d.snapshot = d.state.read().clone();
+                refresh_trash_for_selected(d);
+                refresh_selected_snapshot(d);
                 prune_trash_dests(d);
                 d.trash_error = Some(format!("That item is no longer in the trash ({e})."));
             } else {
@@ -1269,7 +2593,10 @@ fn do_restore_with<F>(
 
 /// Turn an absolute dialog pick into a sync-root-relative restore target.
 /// Returns `None` when the pick is outside the sync folder.
-fn absolute_to_sync_relative(picked: &std::path::Path, sync_root: &std::path::Path) -> Option<PathBuf> {
+fn absolute_to_sync_relative(
+    picked: &std::path::Path,
+    sync_root: &std::path::Path,
+) -> Option<PathBuf> {
     match picked.strip_prefix(sync_root) {
         Ok(rel) if !rel.as_os_str().is_empty() => Some(rel.to_path_buf()),
         _ => {
@@ -1295,26 +2622,6 @@ fn toggle_expanded(nodes: &mut Vec<FileNode>, id: usize) {
             return;
         }
         toggle_expanded(&mut node.children, id);
-    }
-}
-
-fn toggle_included(nodes: &mut Vec<FileNode>, id: usize) {
-    for node in nodes.iter_mut() {
-        if node.id == id {
-            node.included = !node.included;
-            if node.is_dir {
-                set_all_included(&mut node.children, node.included);
-            }
-            return;
-        }
-        toggle_included(&mut node.children, id);
-    }
-}
-
-fn set_all_included(nodes: &mut Vec<FileNode>, included: bool) {
-    for node in nodes.iter_mut() {
-        node.included = included;
-        set_all_included(&mut node.children, included);
     }
 }
 
@@ -1381,34 +2688,6 @@ fn scan_dir_recursive(dir: &std::path::Path, next_id: &mut usize) -> Vec<FileNod
     nodes
 }
 
-/// Collects per-node user state (expanded, included) keyed by path.
-fn collect_tree_state(nodes: &[FileNode], map: &mut HashMap<String, (bool, bool)>) {
-    for node in nodes {
-        map.insert(node.path.clone(), (node.expanded, node.included));
-        collect_tree_state(&node.children, map);
-    }
-}
-
-/// Applies previously collected user state onto a freshly scanned tree.
-fn apply_tree_state(nodes: &mut [FileNode], map: &HashMap<String, (bool, bool)>) {
-    for node in nodes {
-        if let Some(&(expanded, included)) = map.get(&node.path) {
-            node.expanded = expanded;
-            node.included = included;
-        }
-        apply_tree_state(&mut node.children, map);
-    }
-}
-
-/// Re-scans the filesystem and merges user state from the old tree.
-fn refresh_file_tree(old_tree: &[FileNode], root: &std::path::Path) -> Vec<FileNode> {
-    let mut state_map = HashMap::new();
-    collect_tree_state(old_tree, &mut state_map);
-    let mut new_tree = scan_file_tree(root);
-    apply_tree_state(&mut new_tree, &state_map);
-    new_tree
-}
-
 /// Escapes a bare string value for embedding inside a TOML double-quoted string.
 fn toml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -1469,7 +2748,7 @@ exclude_regex = []
 fn setup_card(content: Element<Message>) -> Element<Message> {
     container(content)
         .width(Length::Fill)
-        .padding(20)
+        .padding(22)
         .style(theme::panel)
         .into()
 }
@@ -1477,28 +2756,22 @@ fn setup_card(content: Element<Message>) -> Element<Message> {
 fn review_row(key: &'static str, value: String) -> Element<'static, Message> {
     row![
         text(key)
-            .size(13)
-            .width(Length::Fixed(110.0))
-            .style(theme::muted),
+            .size(9.5)
+            .font(components::semibold_font())
+            .color(theme::TEXT_MUTED)
+            .width(Length::Fixed(150.0)),
         text(value)
-            .size(13)
-            .style(|_: &Theme| iced::widget::text::Style {
-                color: Some(theme::TEXT_PRIMARY),
-            }),
+            .size(12)
+            .font(Font::MONOSPACE)
+            .color(theme::TEXT_PRIMARY),
     ]
     .align_y(Alignment::Center)
+    .width(Length::Fill)
     .into()
 }
 
 fn thin_rule<'a>() -> Element<'a, Message> {
-    container(Space::new().width(Length::Fill).height(0))
-        .width(Length::Fill)
-        .height(Length::Fixed(1.0))
-        .style(|_: &Theme| container::Style {
-            background: Some(Background::Color(theme::BORDER)),
-            ..Default::default()
-        })
-        .into()
+    components::rule(theme::LINE_SOFT)
 }
 
 fn divider<'a>() -> Element<'a, Message> {

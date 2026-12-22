@@ -3,7 +3,7 @@ use bytehive_core::error::CoreError;
 use bytehive_core::http::{mime_for_path, ApiServerHandle, HttpRequest, HttpResponse};
 use bytehive_core::users::{UserEntry, UserStore};
 use bytehive_core::{
-    ApiServer, AppRegistry, Auth, FrameworkConfig, MessageBus, ShareStore,
+    ApiServer, AppRegistry, Auth, FrameworkConfig, MessageBus, ShareDef, ShareStore,
 };
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -51,8 +51,23 @@ fn start_harness(
     config_dir: &Path,
     configure: impl FnOnce(&Arc<AppRegistry>),
 ) -> Harness {
+    start_harness_with_config(
+        users,
+        web_root,
+        config_dir,
+        Arc::new(FrameworkConfig::default()),
+        configure,
+    )
+}
+
+fn start_harness_with_config(
+    users: Arc<UserStore>,
+    web_root: &str,
+    config_dir: &Path,
+    config: Arc<FrameworkConfig>,
+    configure: impl FnOnce(&Arc<AppRegistry>),
+) -> Harness {
     let bus = MessageBus::new();
-    let config = Arc::new(FrameworkConfig::default());
     let shares = ShareStore::from_config(&config, None);
     let registry = AppRegistry::new(
         bus.clone(),
@@ -879,6 +894,152 @@ async fn export_config_with_invalid_raw_snapshot_and_expiring_key() {
     assert!(out.contains("expires_ms = 9999999999999"), "{out}");
     assert!(out.contains("\"expiring\""), "{out}");
     assert!(!out.contains("[spaces]"), "{out}");
+}
+
+#[tokio::test]
+async fn list_shares_endpoint_returns_configured_shares_for_admin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let users = admin_users();
+    let config = Arc::new(FrameworkConfig {
+        shares: vec![
+            ShareDef {
+                id: "s1".into(),
+                name: "Docs".into(),
+                path: "/srv/data/docs".into(),
+                owner: "admin".into(),
+            },
+            ShareDef {
+                id: "s2".into(),
+                name: "Photos".into(),
+                path: "/srv/data/photos".into(),
+                owner: "alice".into(),
+            },
+        ],
+        ..FrameworkConfig::default()
+    });
+    let h = start_harness_with_config(users, "", tmp.path(), config, |_| {});
+    let c = h.client();
+
+    // Unauthenticated requests are rejected by the admin middleware.
+    let r = c.get(h.url("/api/core/shares")).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+
+    let (cookie, _) = login(&c, &h, "admin", "adminpass123").await;
+    let r = c
+        .get(h.url("/api/core/shares"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body = body_json(r).await;
+    let shares = body["shares"].as_array().expect("shares array");
+    assert_eq!(shares.len(), 2);
+    assert_eq!(shares[0]["id"], "s1");
+    assert_eq!(shares[0]["name"], "Docs");
+    assert_eq!(shares[0]["path"], "/srv/data/docs");
+    assert_eq!(shares[0]["owner"], "admin");
+    assert_eq!(shares[1]["name"], "Photos");
+}
+
+#[tokio::test]
+async fn list_share_folders_endpoint_lists_nested_dirs_safely_for_admin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let share_root = tmp.path().join("share");
+    std::fs::create_dir_all(share_root.join("Notes/Archive")).unwrap();
+    std::fs::create_dir_all(share_root.join(".bh_filesync")).unwrap();
+    std::fs::write(share_root.join("Notes/readme.md"), b"hi").unwrap();
+    // Symlink pointing at an outside directory must never be followed.
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(outside.path().join("Secret")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), share_root.join("Linked")).unwrap();
+    // Non-UTF-8 directory name is skipped.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_vec(b"bad\xff".to_vec());
+        std::fs::create_dir_all(share_root.join(bad)).unwrap();
+    }
+
+    let users = admin_users();
+    let config = Arc::new(FrameworkConfig {
+        shares: vec![ShareDef {
+            id: "s1".into(),
+            name: "Docs".into(),
+            path: share_root.to_string_lossy().into_owned(),
+            owner: "admin".into(),
+        }],
+        ..FrameworkConfig::default()
+    });
+    let h = start_harness_with_config(users, "", tmp.path(), config, |_| {});
+    let c = h.client();
+
+    // Unauthenticated -> 401.
+    let r = c
+        .get(h.url("/api/core/shares/s1/folders"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+
+    let (admin_cookie, _) = login(&c, &h, "admin", "adminpass123").await;
+
+    // Admin -> 200 with sorted nested folders only (no root/file/symlink/bh).
+    let r = c
+        .get(h.url("/api/core/shares/s1/folders"))
+        .header("Cookie", &admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body = body_json(r).await;
+    assert_eq!(body["share_id"], "s1");
+    assert_eq!(body["name"], "Docs");
+    assert_eq!(
+        body["folders"],
+        json!([
+            {"name": "Notes", "path": "Notes"},
+            {"name": "Archive", "path": "Notes/Archive"}
+        ])
+    );
+
+    // Resolve fallback by share name works too.
+    let r = c
+        .get(h.url("/api/core/shares/Docs/folders"))
+        .header("Cookie", &admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(body_json(r).await["share_id"], "s1");
+
+    // Unknown share -> 404 JSON error.
+    let r = c
+        .get(h.url("/api/core/shares/missing/folders"))
+        .header("Cookie", &admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    assert_eq!(body_json(r).await, json!({"error": "share not found"}));
+
+    // Regular (non-admin) user -> 403.
+    let r = c
+        .post(h.url("/api/core/users"))
+        .header("Cookie", &admin_cookie)
+        .json(&json!({"username": "bob", "password": "bobpass123"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let (bob_cookie, _) = login(&c, &h, "bob", "bobpass123").await;
+    let r = c
+        .get(h.url("/api/core/shares/s1/folders"))
+        .header("Cookie", &bob_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
 }
 
 #[tokio::test]

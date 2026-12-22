@@ -10,7 +10,7 @@
 //! * section splicing replaces only the targeted top-level sections and
 //!   preserves comments and every other section verbatim.
 
-use crate::config::{FrameworkConfig, GrantDef, ShareDef, SpacesConfig};
+use crate::config::{FrameworkConfig, FrameworkSection, GrantDef, ShareDef, SpacesConfig};
 use crate::error::CoreError;
 use parking_lot::{Mutex, MutexGuard};
 use std::fs::{self, File, OpenOptions};
@@ -123,6 +123,33 @@ impl ConfigStore {
             let out = crate::config_store::splice_sections(base, section_names, &fresh);
             Ok((out, ()))
         })
+    }
+
+    /// Persist a single app's config value under `[apps.<name>]` (and any
+    /// nested tables / arrays-of-tables such as `[[apps.<name>.shares]]`).
+    ///
+    /// Every existing section whose header path is `apps.<name>` or starts
+    /// with `apps.<name>.` is replaced; comments, other apps and unrelated
+    /// sections are preserved verbatim. The resulting full config is
+    /// validated as [`FrameworkConfig`] before the atomic write.
+    pub fn save_app_config(&self, name: &str, value: &toml::Value) -> Result<(), CoreError> {
+        let fresh = serialize_app_config(name, value)?;
+        let fresh = fresh.as_str();
+        self.with_locked_mut(|base| {
+            let out = splice_app_sections(base, name, fresh);
+            Ok((out, ()))
+        })
+    }
+
+    /// Validate and persist the `[framework]` section only, splicing it over
+    /// the existing section while preserving comments and every other section
+    /// verbatim. The full resulting config is validated before the atomic
+    /// write (existing [`ConfigStore`] guarantees).
+    pub fn save_framework_section(&self, section: &FrameworkSection) -> Result<(), CoreError> {
+        let section = section.normalized();
+        section.validate()?;
+        let fresh = serialize_framework_section(&section)?;
+        self.splice_sections(&["framework"], &fresh)
     }
 
     /// Splice `[[shares]]`, `[[grants]]` and `[spaces]` into the config file,
@@ -271,6 +298,16 @@ fn write_atomic_file(
     result
 }
 
+/// Serialize a fresh `[framework]` section.
+pub fn serialize_framework_section(section: &FrameworkSection) -> Result<String, CoreError> {
+    #[derive(serde::Serialize)]
+    struct FrameworkFile<'a> {
+        framework: &'a FrameworkSection,
+    }
+    toml::to_string_pretty(&FrameworkFile { framework: section })
+        .map_err(|e| CoreError::Config(format!("cannot serialize framework config: {e}")))
+}
+
 /// Serialize `[spaces]`, `[[shares]]`, `[[grants]]` blocks. Returns an empty
 /// string when all three are empty.
 pub fn serialize_shares_grants(
@@ -344,6 +381,211 @@ pub fn splice_shares_grants(
 ) -> String {
     let fresh = serialize_shares_grants(shares, grants, spaces);
     splice_sections(original, &["shares", "grants", "spaces"], &fresh)
+}
+
+/// Serialize one app's config value as `[apps.<name>]` (with nested
+/// `[apps.<name>....]` tables / `[[apps.<name>....]]` arrays-of-tables
+/// emitted by the TOML serializer when present).
+pub fn serialize_app_config(name: &str, value: &toml::Value) -> Result<String, CoreError> {
+    let mut app_table = toml::map::Map::new();
+    app_table.insert(name.to_string(), value.clone());
+    let mut root = toml::map::Map::new();
+    root.insert("apps".to_string(), toml::Value::Table(app_table));
+    toml::to_string_pretty(&toml::Value::Table(root))
+        .map_err(|e| CoreError::Config(format!("cannot serialize app '{name}' config: {e}")))
+}
+
+/// Replace all sections belonging to app `name` (`[apps.<name>]` and any
+/// nested `[apps.<name>....]` / `[[apps.<name>....]]` headers) in `original`
+/// with `fresh`, preserving comments and every other section verbatim.
+///
+/// `fresh` is inserted at the position of the first replaced section; if no
+/// matching section exists it is appended at the end. Pure text helper (no
+/// disk IO); callers that persist should use [`ConfigStore::save_app_config`].
+pub fn splice_app_sections(original: &str, name: &str, fresh: &str) -> String {
+    splice_matching_sections(
+        original,
+        |path| path.len() >= 2 && path[0] == "apps" && path[1] == name,
+        fresh,
+    )
+}
+
+fn splice_matching_sections(
+    original: &str,
+    mut is_target: impl FnMut(&[String]) -> bool,
+    fresh: &str,
+) -> String {
+    let mut before: Vec<&str> = Vec::new();
+    let mut after: Vec<&str> = Vec::new();
+    let mut found_first = false;
+    let mut in_section = false;
+    let mut pending: Vec<&str> = Vec::new();
+
+    for line in original.lines() {
+        let trimmed = line.trim();
+
+        if let Some(path) = parse_header_path(trimmed) {
+            if is_target(&path) {
+                pending.clear();
+                in_section = true;
+                found_first = true;
+                continue;
+            } else {
+                in_section = false;
+                let target = if found_first { &mut after } else { &mut before };
+                target.extend(pending.drain(..));
+                target.push(line);
+                continue;
+            }
+        }
+
+        if in_section {
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                pending.push(line);
+            } else {
+                pending.clear();
+            }
+        } else {
+            let target = if found_first { &mut after } else { &mut before };
+            target.extend(pending.drain(..));
+            target.push(line);
+        }
+    }
+
+    let before_str = before.join("\n");
+    let after_str = after.join("\n");
+
+    let mut out = before_str.trim_end().to_string();
+
+    if !fresh.trim().is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(fresh.trim_end());
+        out.push('\n');
+    }
+
+    let after_trimmed = after_str.trim_start();
+    if !after_trimmed.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(after_trimmed);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    } else if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+
+    out
+}
+
+/// Parse a TOML table / array-of-tables header line into its dotted key path
+/// components (handling bare keys as well as basic/literal quoted keys).
+/// Returns `None` for non-header lines or malformed headers.
+fn parse_header_path(trimmed: &str) -> Option<Vec<String>> {
+    let (inner, end) = if let Some(rest) = trimmed.strip_prefix("[[") {
+        let close = rest.find("]]")?;
+        (&rest[..close], 2 + close + 2)
+    } else if let Some(rest) = trimmed.strip_prefix('[') {
+        let close = rest.find(']')?;
+        (&rest[..close], 1 + close + 1)
+    } else {
+        return None;
+    };
+    let remainder = trimmed.get(end..)?.trim();
+    if !remainder.is_empty() && !remainder.starts_with('#') {
+        return None;
+    }
+    parse_dotted_key(inner)
+}
+
+fn parse_dotted_key(input: &str) -> Option<Vec<String>> {
+    let mut chars = input.chars().peekable();
+    let mut parts = Vec::new();
+    loop {
+        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+            chars.next();
+        }
+        let part = match chars.peek().copied()? {
+            '"' => {
+                chars.next();
+                let mut out = String::new();
+                let mut closed = false;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => match chars.next()? {
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            'b' => out.push('\u{0008}'),
+                            't' => out.push('\t'),
+                            'n' => out.push('\n'),
+                            'f' => out.push('\u{000C}'),
+                            'r' => out.push('\r'),
+                            other => out.push(other),
+                        },
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        c => out.push(c),
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                out
+            }
+            '\'' => {
+                chars.next();
+                let mut out = String::new();
+                let mut closed = false;
+                while let Some(c) = chars.next() {
+                    if c == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    out.push(c);
+                }
+                if !closed {
+                    return None;
+                }
+                out
+            }
+            _ => {
+                let mut out = String::new();
+                while let Some(&c) = chars.peek() {
+                    if c == '.' || c.is_whitespace() {
+                        break;
+                    }
+                    if !(c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                        return None;
+                    }
+                    out.push(c);
+                    chars.next();
+                }
+                if out.is_empty() {
+                    return None;
+                }
+                out
+            }
+        };
+        parts.push(part);
+        while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+            chars.next();
+        }
+        match chars.next() {
+            Some('.') => continue,
+            None => break,
+            Some(_) => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts)
+    }
 }
 
 /// Replace the named top-level TOML sections (either `[name]` tables or

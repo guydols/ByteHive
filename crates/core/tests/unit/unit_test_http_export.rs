@@ -1,6 +1,5 @@
 use super::*;
 use crate::config::FrameworkConfig;
-use std::path::PathBuf;
 
 fn state_with(users: Arc<UserStore>) -> (ApiState, tempfile::TempDir) {
     let tmp = tempfile::tempdir().expect("Failed to create tempdir");
@@ -11,7 +10,7 @@ fn state_with(users: Arc<UserStore>) -> (ApiState, tempfile::TempDir) {
         bus.clone(),
         cfg,
         Arc::clone(&users),
-        PathBuf::from("config.toml"),
+        tmp.path().join("config.toml"),
         Arc::clone(&shares),
     );
     let state = ApiState {

@@ -165,6 +165,123 @@ fn primary_local_returns_first_share_local() {
 }
 
 #[test]
+fn to_toml_string_and_from_toml_str_round_trip() {
+    let original = GuiConfig {
+        shares: vec![
+            GuiShareConfig {
+                name: "Docs".into(),
+                server_addr: "192.168.1.100:9000".into(),
+                local: PathBuf::from("/data/sync"),
+                share_id: "share-123".into(),
+                adopt: true,
+            },
+            sample_share("Photos", "host:2", "/photos"),
+        ],
+        exclude_patterns: vec!["*.tmp".into()],
+        exclude_regex: vec![r".*\.bak$".into()],
+        log_level: Some("debug".into()),
+    };
+
+    let text = original.to_toml_string().unwrap();
+    let loaded = GuiConfig::from_toml_str(&text).unwrap();
+    assert_eq!(loaded, original);
+}
+
+#[test]
+fn to_toml_string_is_pretty_serialized() {
+    let cfg = GuiConfig {
+        shares: vec![sample_share("Docs", "myserver:1234", "/s")],
+        ..Default::default()
+    };
+    let text = cfg.to_toml_string().unwrap();
+    assert!(text.contains("[[shares]]"), "toml: {text}");
+    assert_eq!(GuiConfig::from_toml_str(&text).unwrap(), cfg);
+}
+
+#[test]
+fn from_toml_str_reports_parse_errors() {
+    assert!(GuiConfig::from_toml_str("[[shares]\nbroken = ").is_err());
+    assert!(GuiConfig::from_toml_str("shares = \"not-an-array\"").is_err());
+}
+
+#[test]
+fn validate_for_settings_accepts_valid_multi_share_config() {
+    for level in [None, Some("error"), Some("warn"), Some("info"), Some("debug"), Some("trace")] {
+        let cfg = GuiConfig {
+            shares: vec![
+                sample_share("Docs", "localhost:9000", "/sync/docs"),
+                sample_share("Photos", "host:9001", "/sync/photos"),
+            ],
+            log_level: level.map(Into::into),
+            ..Default::default()
+        };
+        assert!(cfg.validate_for_settings().is_ok(), "level={level:?}");
+    }
+}
+
+#[test]
+fn validate_for_settings_rejects_empty_share_list() {
+    let err = GuiConfig::default().validate_for_settings().unwrap_err();
+    assert!(!err.is_empty());
+    assert!(err.to_lowercase().contains("share"), "unexpected: {err}");
+}
+
+#[test]
+fn validate_for_settings_rejects_blank_fields() {
+    let blank_name = GuiConfig {
+        shares: vec![sample_share("  ", "localhost:9000", "/sync")],
+        ..Default::default()
+    };
+    assert!(blank_name.validate_for_settings().is_err());
+
+    let blank_server = GuiConfig {
+        shares: vec![sample_share("Docs", "   ", "/sync")],
+        ..Default::default()
+    };
+    assert!(blank_server.validate_for_settings().is_err());
+
+    let blank_local = GuiConfig {
+        shares: vec![sample_share("Docs", "localhost:9000", "   ")],
+        ..Default::default()
+    };
+    assert!(blank_local.validate_for_settings().is_err());
+}
+
+#[test]
+fn validate_for_settings_rejects_duplicate_share_names() {
+    let cfg = GuiConfig {
+        shares: vec![
+            sample_share("Docs", "host:1", "/a"),
+            sample_share("Docs", "host:2", "/b"),
+        ],
+        ..Default::default()
+    };
+    let err = cfg.validate_for_settings().unwrap_err();
+    assert!(err.contains("Duplicate"), "unexpected: {err}");
+
+    let trimmed_duplicate = GuiConfig {
+        shares: vec![
+            sample_share("Docs", "host:1", "/a"),
+            sample_share("  Docs  ", "host:2", "/b"),
+        ],
+        ..Default::default()
+    };
+    assert!(trimmed_duplicate.validate_for_settings().is_err());
+}
+
+#[test]
+fn validate_for_settings_rejects_invalid_log_level() {
+    for bad in ["verbose", "INFO", "Debug", "warning", ""] {
+        let cfg = GuiConfig {
+            shares: vec![sample_share("Docs", "localhost:9000", "/sync")],
+            log_level: Some(bad.into()),
+            ..Default::default()
+        };
+        assert!(cfg.validate_for_settings().is_err(), "level={bad:?}");
+    }
+}
+
+#[test]
 fn gui_share_converts_to_app_share_config() {
     let g = GuiShareConfig {
         name: "Docs".into(),

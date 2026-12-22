@@ -1,4 +1,4 @@
-use super::fmt_bytes;
+use super::{fmt_bytes, progress_detail, progress_fraction, progress_percent};
 use crate::gui::state::{ConnectionStatus, SyncSnapshot};
 
 #[test]
@@ -42,78 +42,142 @@ fn fmt_bytes_2gib() {
 }
 
 #[test]
-fn view_disconnected_not_paused_does_not_panic() {
-    let _ = super::view(&SyncSnapshot::default(), false);
-}
-
-#[test]
-fn view_paused_does_not_panic() {
+fn view_idle_returns_none() {
     let mut snap = SyncSnapshot::default();
-    snap.status = ConnectionStatus::Paused;
-    let _ = super::view(&snap, true);
+    snap.status = ConnectionStatus::Idle;
+    assert!(super::view(&snap).is_none());
 }
 
 #[test]
-fn view_initial_sync_no_total_does_not_panic() {
+fn view_returns_none_for_non_transfer_states() {
+    for status in [
+        ConnectionStatus::Disconnected,
+        ConnectionStatus::Connecting,
+        ConnectionStatus::Idle,
+        ConnectionStatus::Paused,
+        ConnectionStatus::AwaitingApproval,
+        ConnectionStatus::Error("connection refused".into()),
+        ConnectionStatus::Error(String::new()),
+    ] {
+        let mut snap = SyncSnapshot::default();
+        snap.status = status;
+        assert!(
+            super::view(&snap).is_none(),
+            "status {:?} must not render a progress strip",
+            snap.status
+        );
+    }
+}
+
+#[test]
+fn view_initial_sync_renders_progress_strip() {
     let mut snap = SyncSnapshot::default();
     snap.status = ConnectionStatus::InitialSync;
     snap.transfer_total = 0;
-    let _ = super::view(&snap, false);
+    assert!(super::view(&snap).is_some());
 }
 
 #[test]
-fn view_syncing_no_total_does_not_panic() {
+fn view_syncing_no_total_renders_progress_strip() {
     let mut snap = SyncSnapshot::default();
     snap.status = ConnectionStatus::Syncing;
     snap.transfer_total = 0;
     snap.files_received = 3;
     snap.bytes_received = 4096;
-    let _ = super::view(&snap, false);
+    assert!(super::view(&snap).is_some());
 }
 
 #[test]
-fn view_initial_sync_with_total_does_not_panic() {
+fn view_initial_sync_with_total_renders_progress_strip() {
     let mut snap = SyncSnapshot::default();
     snap.status = ConnectionStatus::InitialSync;
     snap.transfer_total = 10_000;
+    snap.transfer_done = 3_000;
     snap.bytes_sent = 3_000;
     snap.bytes_received = 500;
-    let _ = super::view(&snap, false);
+    assert!(super::view(&snap).is_some());
 }
 
 #[test]
-fn view_initial_sync_fully_transferred_does_not_panic() {
+fn view_initial_sync_fully_transferred_renders_progress_strip() {
     let mut snap = SyncSnapshot::default();
     snap.status = ConnectionStatus::InitialSync;
     snap.transfer_total = 1_000;
-    snap.bytes_sent = 1_000;
-    let _ = super::view(&snap, false);
+    snap.transfer_done = 1_000;
+    assert!(super::view(&snap).is_some());
 }
 
 #[test]
-fn view_idle_does_not_panic() {
+fn view_syncing_renders_progress_strip() {
     let mut snap = SyncSnapshot::default();
-    snap.status = ConnectionStatus::Idle;
-    let _ = super::view(&snap, false);
+    snap.status = ConnectionStatus::Syncing;
+    snap.transfer_total = 1_000;
+    snap.transfer_done = 420;
+    assert!(super::view(&snap).is_some());
 }
 
 #[test]
-fn view_connecting_does_not_panic() {
-    let mut snap = SyncSnapshot::default();
-    snap.status = ConnectionStatus::Connecting;
-    let _ = super::view(&snap, false);
+fn progress_percent_is_none_without_a_total() {
+    assert_eq!(progress_percent(0, 0), None);
+    assert_eq!(progress_percent(512, 0), None);
 }
 
 #[test]
-fn view_error_does_not_panic() {
-    let mut snap = SyncSnapshot::default();
-    snap.status = ConnectionStatus::Error("connection refused".into());
-    let _ = super::view(&snap, false);
+fn progress_percent_uses_done_over_total() {
+    assert_eq!(progress_percent(0, 1_000), Some(0));
+    assert_eq!(progress_percent(250, 1_000), Some(25));
+    assert_eq!(progress_percent(1_000, 1_000), Some(100));
 }
 
 #[test]
-fn view_awaiting_approval_does_not_panic() {
+fn progress_percent_is_clamped_to_100() {
+    assert_eq!(progress_percent(1_500, 1_000), Some(100));
+}
+
+#[test]
+fn progress_detail_uses_transfer_done_not_cumulative_counters() {
     let mut snap = SyncSnapshot::default();
-    snap.status = ConnectionStatus::AwaitingApproval;
-    let _ = super::view(&snap, false);
+    snap.status = ConnectionStatus::Syncing;
+    snap.files_sent = 5;
+    snap.files_received = 2;
+    snap.bytes_sent = 10_000_000;
+    snap.bytes_received = 10_000_000;
+    snap.transfer_total = 1_024;
+    snap.transfer_done = 256;
+
+    let detail = progress_detail(&snap);
+    assert_eq!(detail, "7 file(s) \u{b7} 256 B (25%)");
+    assert!(!detail.contains("MiB"), "must not use cumulative bytes");
+}
+
+#[test]
+fn progress_detail_without_total_shows_transfer_done_bytes() {
+    let mut snap = SyncSnapshot::default();
+    snap.status = ConnectionStatus::Syncing;
+    snap.files_received = 3;
+    snap.bytes_sent = 5_000_000;
+    snap.bytes_received = 5_000_000;
+    snap.transfer_total = 0;
+    snap.transfer_done = 512;
+
+    assert_eq!(progress_detail(&snap), "3 file(s) \u{b7} 512 B transferred");
+}
+
+#[test]
+fn progress_fraction_uses_transfer_done() {
+    let mut snap = SyncSnapshot::default();
+    snap.transfer_total = 1_000;
+    snap.transfer_done = 250;
+    snap.bytes_sent = 999_999;
+    snap.bytes_received = 999_999;
+    let fraction = progress_fraction(&snap);
+    assert!((fraction - 0.25).abs() < 1e-6, "got {fraction}");
+}
+
+#[test]
+fn progress_fraction_falls_back_when_total_is_unknown() {
+    let mut snap = SyncSnapshot::default();
+    snap.transfer_total = 0;
+    snap.transfer_done = 128;
+    assert_eq!(progress_fraction(&snap), 0.5);
 }

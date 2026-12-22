@@ -3,198 +3,746 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Notes — ByteHive</title>
+<link rel="icon" type="image/svg+xml" href="/bytehive-icon.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="/bytehive_icon_32x32.png">
+<title>Notes — Bytehive</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
 <style>
   :root {
-    --bg: #11141a;
-    --panel: #171b23;
-    --panel-2: #1d222c;
-    --border: #2a3140;
-    --text: #e6e9ef;
-    --muted: #8b94a7;
-    --accent: #6ea8fe;
-    --accent-soft: rgba(110, 168, 254, 0.14);
-    --danger: #ff6b6b;
-    --warn: #ffcc66;
-    --ok: #6bd38a;
-    --radius: 8px;
-    --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --slate-1: #111113;
+    --slate-2: #18191b;
+    --slate-3: #212225;
+    --slate-4: #272a2d;
+    --slate-5: #2e3135;
+    --slate-6: #363a3f;
+    --slate-7: #43484e;
+    --slate-8: #5a6169;
+    --slate-9: #696e77;
+    --slate-10: #777b84;
+    --slate-11: #b0b4ba;
+    --slate-12: #edeef0;
+    --bh-hi: #ffac1c;
+    --bh-lo: #ff8a1c;
+    --bh-soft: #ffc266;
+    --bh-on-tint: #ffecd9;
+    --bh-wash: #2a1d12;
+    --bh-ring: #a65f24;
+    --tomato-3: #391714;
+    --tomato-9: #e54d2e;
+    --tomato-11: #ff977d;
+    --amber-3: #302008;
+    --amber-9: #ffc53d;
+    --amber-11: #ffca16;
+    --amber-12: #ffe7b3;
+    --grad-sun: linear-gradient(135deg, var(--bh-hi), var(--bh-lo));
+    --grad-sun-strong: linear-gradient(135deg, #ffc14d, var(--bh-hi), var(--bh-lo));
+    --bg: var(--slate-1);
+    --sf: var(--slate-2);
+    --sf2: var(--slate-3);
+    --sf3: var(--slate-4);
+    --bd: var(--slate-6);
+    --bd2: var(--slate-7);
+    --text: var(--slate-12);
+    --lo: var(--slate-11);
+    --muted: var(--slate-9);
+    --a: var(--bh-hi);
+    --a2: var(--bh-lo);
+    --a-glow: rgba(255, 172, 28, 0.2);
+    --danger: var(--tomato-9);
+    --danger-lo: var(--tomato-11);
+    --warn: var(--amber-11);
+    --sans: "Geist", system-ui, sans-serif;
+    --mono: "Geist Mono", ui-monospace, monospace;
+    --r: 0;
+    --r2: 0;
+    --tr: 90ms ease;
+    --sidebar-w: 220px;
   }
-  @media (prefers-color-scheme: light) {
-    :root {
-      --bg: #f4f6fa;
-      --panel: #ffffff;
-      --panel-2: #f0f3f8;
-      --border: #d8dee9;
-      --text: #1c2330;
-      --muted: #667085;
-      --accent: #2563eb;
-      --accent-soft: rgba(37, 99, 235, 0.1);
-      --danger: #d92d20;
-      --warn: #b54708;
-      --ok: #067647;
-    }
-  }
-  * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; }
-  body {
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  b, strong { font-weight: 500; }
+  html { font-size: 17px; }
+  html, body {
+    height: 100%;
     background: var(--bg);
     color: var(--text);
-    font-family: var(--font);
-    font-size: 14px;
-    display: flex;
-    flex-direction: column;
+    font-family: var(--sans);
     overflow: hidden;
   }
-  header.topbar {
+  body {
+    font-size: 0.8125rem;
+    display: flex;
+    flex-direction: column;
+  }
+  ::selection { background: rgba(255, 172, 28, 0.28); color: var(--text); }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: var(--slate-2); }
+  ::-webkit-scrollbar-thumb { background: var(--slate-7); border: 2px solid var(--slate-2); }
+  ::-webkit-scrollbar-thumb:hover { background: var(--slate-8); }
+  @keyframes fadeUp {
+    from { opacity: 0; transform: translateY(5px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes fadeIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+  }
+  .material-icons {
+    font-size: 1.125rem;
+    width: 1.125rem;
+    height: 1.125rem;
+    line-height: 1;
+    vertical-align: middle;
+    user-select: none;
+  }
+  button { font: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; }
+  input, select, textarea { font-family: var(--sans); }
+
+  /* ── Top bar ── */
+  .topbar {
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 10px 16px;
-    background: var(--panel);
-    border-bottom: 1px solid var(--border);
+    gap: 0.75rem;
+    padding: 0 1.25rem;
+    min-height: 46px;
+    background: var(--sf);
+    border-bottom: 1px solid var(--bd);
     flex: 0 0 auto;
   }
-  .brand { font-weight: 700; letter-spacing: 0.2px; white-space: nowrap; }
-  .brand span { color: var(--accent); }
-  .search-wrap { flex: 1; max-width: 460px; }
+  .menu-btn {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    border: 1px solid var(--bd);
+    border-radius: var(--r);
+    color: var(--lo);
+    font-size: 1.1rem;
+    line-height: 1;
+    flex-shrink: 0;
+    transition: color var(--tr), border-color var(--tr), background var(--tr);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .menu-btn:hover { color: var(--text); border-color: var(--bd2); background: var(--sf3); }
+  .menu-btn:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--bh-ring); }
+  .brand { display: flex; align-items: center; gap: 0.55rem; min-width: 0; flex-shrink: 0; }
+  .brand-logo { height: 1.25rem; width: auto; display: block; flex-shrink: 0; }
+  .brand-sep { color: var(--bd); font-size: 1rem; line-height: 1; opacity: 0.9; }
+  .brand-title { font-size: 0.8125rem; font-weight: 500; color: var(--text); white-space: nowrap; }
+  .search-wrap { position: relative; flex: 1 1 auto; max-width: 420px; min-width: 0; }
+  .search-ic {
+    position: absolute;
+    left: 0.6rem;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--muted);
+    font-size: 1rem;
+    width: 1rem;
+    height: 1rem;
+    pointer-events: none;
+  }
   .search-wrap input {
     width: 100%;
-    padding: 7px 10px;
-    border-radius: var(--radius);
-    border: 1px solid var(--border);
-    background: var(--panel-2);
+    min-height: 34px;
+    padding: 0.38rem 0.75rem 0.38rem 2rem;
+    border-radius: var(--r);
+    border: 1px solid var(--bd);
+    background: var(--sf2);
     color: var(--text);
+    font-family: var(--mono);
+    font-size: 0.74rem;
+    line-height: 1.25;
     outline: none;
+    -webkit-appearance: none;
+    transition: border-color var(--tr), background var(--tr), box-shadow var(--tr);
   }
-  .search-wrap input:focus { border-color: var(--accent); }
-  .top-actions { margin-left: auto; display: flex; gap: 8px; }
-  button {
-    font: inherit;
-    color: var(--text);
-    background: var(--panel-2);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 7px 12px;
-    cursor: pointer;
+  .search-wrap input::placeholder { color: var(--muted); }
+  .search-wrap input:focus {
+    outline: none;
+    border-color: var(--bh-ring);
+    background: var(--bh-wash);
+    box-shadow: inset 0 0 0 1px rgba(255, 172, 28, 0.28);
   }
-  button:hover { border-color: var(--accent); }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  button.danger { color: var(--danger); }
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
-  main { flex: 1; display: flex; min-height: 0; }
+  .top-actions { margin-left: auto; display: flex; align-items: center; gap: 0.5rem; flex-shrink: 0; }
+
+  /* ── Buttons ── */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.38rem;
+    min-height: 36px;
+    padding: 0.42rem 0.85rem;
+    border: 1px solid var(--bd);
+    border-radius: var(--r);
+    background: transparent;
+    color: var(--lo);
+    font-family: var(--sans);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    line-height: 1.2;
+    white-space: nowrap;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    transition: opacity var(--tr), background var(--tr), color var(--tr), border-color var(--tr), filter var(--tr);
+  }
+  .btn .material-icons { font-size: 1.05rem; width: 1.05rem; height: 1.05rem; }
+  .btn:hover:not(:disabled) { border-color: var(--bd2); color: var(--text); background: var(--sf2); }
+  .btn:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--bh-ring); }
+  .btn:disabled { opacity: 0.35; cursor: not-allowed; }
+  .btn-a2 {
+    background: var(--grad-sun);
+    color: var(--slate-1);
+    border-color: transparent;
+    font-weight: 500;
+  }
+  .btn-a2:hover:not(:disabled) {
+    background: var(--grad-sun-strong);
+    color: var(--slate-1);
+    border-color: transparent;
+    filter: brightness(1.03);
+  }
+  .btn-ghost { background: transparent; color: var(--lo); border-color: var(--bd); }
+  .btn-ghost:hover:not(:disabled) { color: var(--text); border-color: var(--bd2); background: var(--sf3); }
+  .btn-err { background: transparent; color: var(--danger); border-color: rgba(229, 77, 46, 0.45); }
+  .btn-err:hover:not(:disabled) {
+    background: rgba(229, 77, 46, 0.1);
+    border-color: var(--danger);
+    color: var(--danger);
+  }
+  .btn-err:disabled { opacity: 0.35; }
+  .btn-sm { min-height: 36px; padding: 0.28rem 0.65rem; font-size: 0.74rem; }
+  .icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    flex-shrink: 0;
+    border: 1px solid transparent;
+    border-radius: var(--r);
+    color: var(--muted);
+    background: transparent;
+    transition: color var(--tr), background var(--tr), border-color var(--tr);
+    -webkit-tap-highlight-color: transparent;
+  }
+  .icon-btn:hover { color: var(--text); background: var(--sf2); border-color: var(--bd); }
+  .icon-btn:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--bh-ring); }
+
+  /* ── Layout ── */
+  main { flex: 1; display: flex; min-height: 0; position: relative; }
+  .sidebar-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    z-index: 599;
+    animation: fadeIn 0.15s ease;
+  }
+  .sidebar-overlay.visible { display: block; }
   aside.sidebar {
-    width: 290px;
-    flex: 0 0 290px;
-    background: var(--panel);
-    border-right: 1px solid var(--border);
+    width: var(--sidebar-w);
+    flex: 0 0 var(--sidebar-w);
+    background: var(--sf);
+    border-right: 1px solid var(--bd);
     display: flex;
     flex-direction: column;
     min-height: 0;
+    transition: transform 0.25s ease;
   }
   .sidebar-head {
-    padding: 10px 12px;
-    font-size: 12px;
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    min-height: 42px;
+    padding: 0.45rem 0.55rem 0.45rem 0.7rem;
+    font-size: 0.68rem;
+    font-weight: 500;
     text-transform: uppercase;
-    letter-spacing: 0.06em;
+    letter-spacing: 0.08em;
     color: var(--muted);
-    border-bottom: 1px solid var(--border);
+    border-bottom: 1px solid var(--bd);
+    flex-shrink: 0;
+    font-family: var(--sans);
   }
-  #noteList { flex: 1; overflow: auto; padding: 6px; }
+  .sidebar-head .sidebar-head-ic {
+    font-size: 1rem;
+    width: 1rem;
+    height: 1rem;
+    color: var(--lo);
+    flex-shrink: 0;
+  }
+  #sidebarHead {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .sidebar-close { display: none; }
+  #noteList { flex: 1; overflow-y: auto; padding: 0.45rem 0.55rem; min-height: 0; }
   .note-item {
-    padding: 8px 10px;
-    border-radius: var(--radius);
+    display: flex;
+    align-items: flex-start;
+    gap: 0.5rem;
+    padding: 0.45rem 0.5rem 0.45rem 0.55rem;
+    border-left: 3px solid transparent;
+    border-radius: var(--r);
     cursor: pointer;
     margin-bottom: 2px;
-    border: 1px solid transparent;
+    color: var(--lo);
+    transition: background var(--tr), color var(--tr), border-color var(--tr), box-shadow var(--tr);
+    user-select: none;
+    outline: none;
+    -webkit-tap-highlight-color: transparent;
   }
-  .note-item:hover { background: var(--panel-2); }
-  .note-item.active { background: var(--accent-soft); border-color: var(--accent); }
-  .note-item.dir { cursor: default; color: var(--muted); font-size: 12px; padding: 5px 10px; }
-  .note-item .note-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .note-item .note-path { display: block; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .empty { color: var(--muted); padding: 14px 10px; font-size: 13px; }
+  .note-item:hover { background: var(--sf2); color: var(--text); }
+  .note-item:focus-visible { box-shadow: inset 0 0 0 2px var(--bh-ring); }
+  .note-item.active {
+    background: var(--sf3);
+    color: var(--bh-hi);
+    border-left-color: var(--bh-lo);
+    box-shadow: inset 0 0 24px rgba(255, 172, 28, 0.08);
+  }
+  .note-item .note-ic {
+    flex-shrink: 0;
+    font-size: 1.05rem;
+    width: 1.05rem;
+    height: 1.05rem;
+    margin-top: 0.12rem;
+    color: var(--muted);
+    transition: color var(--tr);
+  }
+  .note-item:hover .note-ic { color: var(--lo); }
+  .note-item.active .note-ic { color: var(--bh-hi); }
+  .note-item-body { display: flex; flex-direction: column; gap: 0.1rem; min-width: 0; flex: 1; }
+  .note-item .note-title {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    color: inherit;
+  }
+  .note-item .note-path {
+    display: block;
+    font-size: 0.64rem;
+    font-family: var(--mono);
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .note-item.dir {
+    cursor: default;
+    color: var(--muted);
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.55rem 0.5rem 0.2rem;
+    font-size: 0.64rem;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    border-left-color: transparent;
+    background: none;
+  }
+  .note-item.dir:hover { background: none; color: var(--muted); }
+  .note-item.dir .note-ic { margin-top: 0; font-size: 0.95rem; width: 0.95rem; height: 0.95rem; }
+  .note-item.dir .note-title { font-size: inherit; font-weight: 500; color: var(--muted); }
+  .empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.45rem;
+    text-align: center;
+    color: var(--muted);
+    padding: 2rem 0.85rem;
+    font-size: 0.78rem;
+    line-height: 1.5;
+  }
+  .empty .empty-ic {
+    font-size: 1.75rem;
+    width: 1.75rem;
+    height: 1.75rem;
+    color: var(--bh-hi);
+    opacity: 0.55;
+    filter: drop-shadow(0 0 10px rgba(255, 172, 28, 0.25));
+  }
+  .empty.loading .empty-ic { animation: pulse 1.4s ease-in-out infinite; }
+
+  /* ── Editor ── */
   section.editor-wrap {
     flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
     min-height: 0;
+    background: var(--bg);
   }
   .editor-head {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 9px 14px;
-    border-bottom: 1px solid var(--border);
-    background: var(--panel);
-    min-height: 46px;
+    gap: 0.55rem;
+    flex-wrap: wrap;
+    min-height: 52px;
+    padding: 0.5rem 1.15rem;
+    border-bottom: 1px solid var(--bd);
+    background: var(--sf);
+    flex-shrink: 0;
   }
-  #notePath { font-family: var(--mono); font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #status { margin-left: auto; font-size: 12px; color: var(--muted); white-space: nowrap; }
-  #status.ok { color: var(--ok); }
+  .name-field {
+    display: flex;
+    align-items: center;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: min(100%, 460px);
+    min-height: 34px;
+    padding: 0.24rem 0.45rem;
+    border: 1px solid transparent;
+    border-radius: var(--r);
+    background: transparent;
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    line-height: 1.4;
+    overflow: hidden;
+    cursor: text;
+    transition: border-color var(--tr), background var(--tr), box-shadow var(--tr);
+  }
+  .name-field:not(.is-disabled):hover { border-color: var(--bd); background: var(--sf2); }
+  .name-field:not(.is-disabled):focus-within {
+    border-color: var(--bh-ring);
+    background: var(--bh-wash);
+    box-shadow: inset 0 0 0 1px rgba(255, 172, 28, 0.28);
+  }
+  .name-dir {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--muted);
+  }
+  .name-dir:empty { display: none; }
+  .note-name-input {
+    flex: 0 1 auto;
+    min-width: 5ch;
+    max-width: 100%;
+    padding: 1px 2px;
+    border: 0;
+    border-radius: 0;
+    outline: none;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    text-overflow: ellipsis;
+    caret-color: var(--bh-hi);
+  }
+  .note-name-input:focus { background: transparent; border-color: transparent; box-shadow: none; color: var(--text); }
+  .note-name-input::placeholder { color: var(--muted); }
+  .name-ext { flex: 0 0 auto; color: var(--muted); }
+  .name-field.is-disabled { cursor: default; }
+  .name-field.is-disabled .note-name-input { color: var(--muted); -webkit-text-fill-color: var(--muted); }
+  .name-field.is-disabled .name-ext { opacity: 0.7; }
+  #roleBadge {
+    display: none;
+    font-size: 0.62rem;
+    font-family: var(--mono);
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    line-height: 1.3;
+    padding: 0.16rem 0.45rem;
+    border: 1px solid rgba(255, 172, 28, 0.38);
+    background: rgba(255, 172, 28, 0.12);
+    color: var(--bh-hi);
+    white-space: nowrap;
+  }
+  #status {
+    margin-left: auto;
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    max-width: 100%;
+  }
+  #status:not(:empty)::before {
+    content: "";
+    display: inline-block;
+    width: 5px;
+    height: 5px;
+    margin-right: 0.35rem;
+    background: currentColor;
+    vertical-align: middle;
+    opacity: 0.85;
+  }
+  #status.ok { color: var(--bh-hi); }
   #status.warn { color: var(--warn); }
-  #status.err { color: var(--danger); }
-  #roleBadge { font-size: 11px; border: 1px solid var(--border); border-radius: 999px; padding: 2px 8px; color: var(--muted); display: none; }
-  .banner { display: none; padding: 9px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
-  .banner.show { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .banner.conflict { background: rgba(255, 204, 102, 0.12); color: var(--warn); }
-  .banner.readonly { background: var(--accent-soft); color: var(--accent); }
+  #status.err { color: var(--tomato-11); }
+  #deleteBtn { flex-shrink: 0; }
+  .banner {
+    display: none;
+    align-items: center;
+    gap: 0.55rem;
+    flex-wrap: wrap;
+    padding: 0.45rem 1.15rem;
+    border-bottom: 1px solid var(--bd);
+    font-size: 0.74rem;
+    line-height: 1.5;
+    flex-shrink: 0;
+  }
+  .banner.show { display: flex; }
+  .banner .material-icons { font-size: 1rem; width: 1rem; height: 1rem; flex-shrink: 0; }
   .banner .spacer { flex: 1; }
+  .banner.readonly {
+    background: rgba(255, 172, 28, 0.07);
+    border-bottom-color: rgba(255, 172, 28, 0.26);
+    border-left: 2px solid var(--bh-hi);
+    color: var(--lo);
+  }
+  .banner.readonly .material-icons { color: var(--bh-hi); }
+  .banner.conflict {
+    background: rgba(255, 202, 22, 0.07);
+    border-bottom-color: rgba(255, 202, 22, 0.28);
+    border-left: 2px solid var(--warn);
+    color: var(--lo);
+  }
+  .banner.conflict .banner-ic { color: var(--warn); }
+  .banner.conflict .banner-msg { font-weight: 500; color: var(--amber-12); }
   textarea#editor {
     flex: 1;
     width: 100%;
     min-height: 0;
     resize: none;
     border: 0;
+    border-radius: 0;
     outline: none;
     background: var(--bg);
     color: var(--text);
-    padding: 22px 26px;
+    padding: 1.35rem 1.75rem 3rem;
     font-family: var(--mono);
-    font-size: 15px;
-    line-height: 1.6;
+    font-size: 0.92rem;
+    line-height: 1.7;
     tab-size: 2;
+    caret-color: var(--bh-hi);
+    transition: color var(--tr);
   }
-  textarea#editor[readonly] { color: var(--muted); }
-  .placeholder { color: var(--muted); padding: 30px; font-size: 14px; }
-  @media (max-width: 760px) {
-    aside.sidebar { width: 190px; flex-basis: 190px; }
-    textarea#editor { padding: 14px; }
+  textarea#editor::placeholder { color: var(--muted); font-family: var(--sans); font-size: 0.82rem; opacity: 0.9; }
+  textarea#editor:focus { outline: none; border: 0; background: var(--bg); box-shadow: none; }
+  textarea#editor[readonly] { color: var(--lo); }
+  textarea#editor:disabled { opacity: 0.72; cursor: default; }
+  .placeholder { color: var(--muted); padding: 1.75rem; font-size: 0.82rem; }
+
+  /* ── Modals ── */
+  .modal-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(10, 11, 13, 0.9);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 700;
+    padding: 1rem;
+    animation: fadeIn 0.15s ease;
+  }
+  .modal-overlay.open { display: flex; }
+  .modal {
+    position: relative;
+    width: 400px;
+    max-width: 100%;
+    background: var(--sf);
+    border: 1px solid var(--bd);
+    border-radius: var(--r2);
+    padding: 1.35rem 1.45rem 1.25rem;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 172, 28, 0.05);
+    animation: fadeUp 0.2s ease;
+  }
+  .modal-close { position: absolute; top: 0.5rem; right: 0.55rem; }
+  .modal-title {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.95rem;
+    font-weight: 500;
+    color: var(--text);
+    padding-right: 2rem;
+    margin-bottom: 0.95rem;
+  }
+  .modal-title .material-icons { font-size: 1.15rem; width: 1.15rem; height: 1.15rem; color: var(--bh-hi); flex-shrink: 0; }
+  .modal-title-danger .material-icons { color: var(--danger-lo); }
+  .modal-field { margin-bottom: 0.75rem; }
+  .modal-field label {
+    display: block;
+    font-size: 0.63rem;
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+    color: var(--muted);
+    margin-bottom: 0.3rem;
+    font-family: var(--mono);
+  }
+  .modal-field input {
+    width: 100%;
+    min-height: 40px;
+    padding: 0.55rem 0.7rem;
+    border-radius: var(--r);
+    background: var(--sf2);
+    border: 1px solid var(--bd);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 0.82rem;
+    -webkit-appearance: none;
+    transition: border-color var(--tr), background var(--tr), box-shadow var(--tr);
+  }
+  .modal-field input:focus {
+    outline: none;
+    border-color: var(--bh-ring);
+    background: var(--bh-wash);
+    box-shadow: inset 0 0 0 1px rgba(255, 172, 28, 0.28);
+  }
+  .modal-field input::placeholder { color: var(--muted); }
+  .modal-hint { font-size: 0.7rem; color: var(--muted); line-height: 1.55; margin-top: 0.1rem; }
+  .modal-desc { font-size: 0.8rem; color: var(--lo); line-height: 1.6; margin-bottom: 1rem; overflow-wrap: anywhere; }
+  .modal-path {
+    display: inline-block;
+    max-width: 100%;
+    padding: 0.12rem 0.32rem;
+    border: 1px solid var(--bd);
+    background: var(--sf2);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 0.74rem;
+    word-break: break-all;
+  }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 0.45rem; flex-wrap: wrap; margin-top: 1rem; }
+
+  /* ── Responsive ── */
+  @media (max-width: 768px) {
+    .menu-btn { display: inline-flex; }
+    .sidebar-close { display: inline-flex; }
+    aside.sidebar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      height: 100%;
+      z-index: 600;
+      width: min(280px, 84vw);
+      flex-basis: auto;
+      transform: translateX(-110%);
+      box-shadow: none;
+    }
+    aside.sidebar.mobile-open { transform: translateX(0); box-shadow: 6px 0 32px rgba(0, 0, 0, 0.55); }
+    .sidebar-head { padding-top: 0.55rem; padding-bottom: 0.55rem; min-height: 48px; }
+    .note-item { padding-top: 0.55rem; padding-bottom: 0.55rem; }
+    .editor-head { padding: 0.5rem 0.85rem; }
+    .banner { padding: 0.45rem 0.85rem; }
+    textarea#editor { padding: 1rem 1rem 2.5rem; font-size: 0.9rem; }
+  }
+  @media (max-width: 640px) {
+    .topbar { flex-wrap: wrap; padding: 0.45rem 0.75rem; gap: 0.5rem; row-gap: 0.45rem; }
+    .brand { flex: 1 1 auto; }
+    .search-wrap { order: 3; flex: 1 1 100%; max-width: none; }
+    .top-actions { margin-left: auto; }
+  }
+  @media (max-width: 360px) {
+    .brand-logo, .brand-sep { display: none; }
+    .topbar { padding-left: 0.6rem; padding-right: 0.6rem; }
+    .editor-head { padding: 0.45rem 0.65rem; gap: 0.45rem; }
+    .banner { padding: 0.45rem 0.65rem; }
+    #status { font-size: 0.64rem; }
+    .modal { padding: 1.15rem 1rem 1rem; }
   }
 </style>
 </head>
 <body>
+  <div id="sidebar-overlay" class="sidebar-overlay"></div>
   <header class="topbar">
-    <div class="brand">ByteHive <span>Notes</span></div>
-    <div class="search-wrap"><input id="search" type="search" placeholder="Search notes…" autocomplete="off"></div>
+    <button id="menu-btn" class="menu-btn" type="button" aria-label="Open notes list" aria-expanded="false" aria-controls="sidebar">☰</button>
+    <div class="brand">
+      <img class="brand-logo" src="/bytehive-logo-full.svg" alt="Bytehive" width="262" height="58">
+      <span class="brand-sep" aria-hidden="true">/</span>
+      <span class="brand-title">Notes</span>
+    </div>
+    <div class="search-wrap">
+      <span class="material-icons search-ic" aria-hidden="true">search</span>
+      <input id="search" type="search" placeholder="Search notes…" autocomplete="off" aria-label="Search notes">
+    </div>
     <div class="top-actions">
-      <button id="newBtn" class="primary" title="New note">+ New note</button>
+      <button id="newBtn" class="btn btn-a2 primary" type="button" title="New note"><span class="material-icons" aria-hidden="true">note_add</span>New note</button>
     </div>
   </header>
   <main>
-    <aside class="sidebar">
-      <div class="sidebar-head" id="sidebarHead">Notes</div>
-      <div id="noteList"><div class="empty">Loading…</div></div>
+    <aside class="sidebar" id="sidebar" aria-label="Notes list">
+      <div class="sidebar-head">
+        <span class="material-icons sidebar-head-ic" aria-hidden="true">folder_open</span>
+        <span id="sidebarHead">Notes</span>
+        <button id="sidebar-close" class="icon-btn sidebar-close" type="button" aria-label="Close notes list" title="Close"><span class="material-icons" aria-hidden="true">close</span></button>
+      </div>
+      <div id="noteList"><div class="empty loading"><span class="material-icons empty-ic" aria-hidden="true">hourglass_empty</span><span>Loading…</span></div></div>
     </aside>
     <section class="editor-wrap">
       <div class="editor-head">
-        <div id="notePath">No note selected</div>
+        <label class="name-field is-disabled" id="nameField" for="noteName">
+          <span class="name-dir" id="nameDir" style="display:none"></span>
+          <input id="noteName" class="note-name-input" type="text" aria-label="Note name" placeholder="No note selected" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" disabled>
+          <span class="name-ext" id="nameExt" style="display:none">.md</span>
+        </label>
         <span id="roleBadge"></span>
         <span id="status"></span>
-        <button id="deleteBtn" class="danger" title="Delete note" disabled>Delete</button>
+        <button id="deleteBtn" class="btn btn-err danger" type="button" title="Delete note" disabled><span class="material-icons" aria-hidden="true">delete_outline</span>Delete</button>
       </div>
-      <div id="readonlyBanner" class="banner readonly">You can view this note but do not have permission to edit it.</div>
-      <div id="conflictBanner" class="banner conflict">
-        <span>This note changed on the server.</span>
+      <div id="readonlyBanner" class="banner readonly" role="status">
+        <span class="material-icons" aria-hidden="true">lock</span>
+        <span>You can view this note but do not have permission to edit it.</span>
+      </div>
+      <div id="conflictBanner" class="banner conflict" role="alert">
+        <span class="material-icons banner-ic" aria-hidden="true">sync_problem</span>
+        <span class="banner-msg">This note changed on the server.</span>
         <span class="spacer"></span>
-        <button id="copyBtn">Save as copy</button>
-        <button id="reloadBtn">Reload remote</button>
+        <button id="copyBtn" class="btn btn-a2 btn-sm" type="button"><span class="material-icons" aria-hidden="true">save_as</span>Save as copy</button>
+        <button id="reloadBtn" class="btn btn-ghost btn-sm" type="button"><span class="material-icons" aria-hidden="true">refresh</span>Reload remote</button>
       </div>
-      <textarea id="editor" spellcheck="true" placeholder="Select or create a note…" disabled></textarea>
+      <textarea id="editor" spellcheck="true" placeholder="Select or create a note…" aria-label="Note content" disabled></textarea>
     </section>
   </main>
+
+  <!-- New note modal -->
+  <div class="modal-overlay" id="newNoteModal" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="newNoteTitle" aria-describedby="newNoteHint">
+      <button id="newNoteClose" class="icon-btn modal-close" type="button" aria-label="Close" title="Close"><span class="material-icons" aria-hidden="true">close</span></button>
+      <h3 id="newNoteTitle" class="modal-title"><span class="material-icons" aria-hidden="true">note_add</span>New note</h3>
+      <div class="modal-field">
+        <label for="newNoteName">Note name</label>
+        <input id="newNoteName" type="text" placeholder="new-note" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done">
+      </div>
+      <div class="modal-hint" id="newNoteHint">A .md extension is added automatically. The note is created in the current folder when one is open.</div>
+      <div class="modal-actions">
+        <button id="newNoteCancel" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="newNoteCreate" class="btn btn-a2" type="button"><span class="material-icons" aria-hidden="true">add</span>Create note</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Delete note modal -->
+  <div class="modal-overlay" id="deleteNoteModal" aria-hidden="true">
+    <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="deleteNoteTitle" aria-describedby="deleteNoteDesc">
+      <button id="deleteNoteClose" class="icon-btn modal-close" type="button" aria-label="Close" title="Close"><span class="material-icons" aria-hidden="true">close</span></button>
+      <h3 id="deleteNoteTitle" class="modal-title modal-title-danger"><span class="material-icons" aria-hidden="true">delete_outline</span>Delete note</h3>
+      <p class="modal-desc" id="deleteNoteDesc">Delete <span class="modal-path" id="deleteNotePath"></span>? This cannot be undone.</p>
+      <div class="modal-actions">
+        <button id="deleteNoteCancel" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="deleteNoteConfirm" class="btn btn-err" type="button"><span class="material-icons" aria-hidden="true">delete_outline</span>Delete</button>
+      </div>
+    </div>
+  </div>
 <script>
 (function () {
   'use strict';
@@ -206,7 +754,10 @@
     newBtn: document.getElementById('newBtn'),
     noteList: document.getElementById('noteList'),
     sidebarHead: document.getElementById('sidebarHead'),
-    notePath: document.getElementById('notePath'),
+    nameField: document.getElementById('nameField'),
+    nameDir: document.getElementById('nameDir'),
+    noteName: document.getElementById('noteName'),
+    nameExt: document.getElementById('nameExt'),
     roleBadge: document.getElementById('roleBadge'),
     status: document.getElementById('status'),
     deleteBtn: document.getElementById('deleteBtn'),
@@ -214,7 +765,21 @@
     conflictBanner: document.getElementById('conflictBanner'),
     copyBtn: document.getElementById('copyBtn'),
     reloadBtn: document.getElementById('reloadBtn'),
-    editor: document.getElementById('editor')
+    editor: document.getElementById('editor'),
+    sidebar: document.getElementById('sidebar'),
+    sidebarOverlay: document.getElementById('sidebar-overlay'),
+    menuBtn: document.getElementById('menu-btn'),
+    sidebarClose: document.getElementById('sidebar-close'),
+    newNoteModal: document.getElementById('newNoteModal'),
+    newNoteName: document.getElementById('newNoteName'),
+    newNoteCreate: document.getElementById('newNoteCreate'),
+    newNoteCancel: document.getElementById('newNoteCancel'),
+    newNoteClose: document.getElementById('newNoteClose'),
+    deleteNoteModal: document.getElementById('deleteNoteModal'),
+    deleteNotePath: document.getElementById('deleteNotePath'),
+    deleteNoteConfirm: document.getElementById('deleteNoteConfirm'),
+    deleteNoteCancel: document.getElementById('deleteNoteCancel'),
+    deleteNoteClose: document.getElementById('deleteNoteClose')
   };
 
   var state = {
@@ -229,8 +794,119 @@
     searchTimer: null,
     conflict: null,
     saving: false,
-    opening: false
+    savePromise: null,
+    opening: false,
+    renaming: false,
+    renamePromise: null
   };
+
+  var newNoteResolve = null;
+  var deleteNoteResolve = null;
+  var modalReturnFocus = null;
+
+  function toggleSidebar() {
+    var isOpen = els.sidebar.classList.toggle('mobile-open');
+    els.sidebarOverlay.classList.toggle('visible', isOpen);
+    els.menuBtn.setAttribute('aria-expanded', String(isOpen));
+    if (isOpen && els.sidebarClose) {
+      try { els.sidebarClose.focus(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function closeSidebar() {
+    var wasOpen = els.sidebar.classList.contains('mobile-open');
+    els.sidebar.classList.remove('mobile-open');
+    els.sidebarOverlay.classList.remove('visible');
+    els.menuBtn.setAttribute('aria-expanded', 'false');
+    if (wasOpen && els.menuBtn) {
+      try { els.menuBtn.focus(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function modalFocusable(modal) {
+    return Array.prototype.slice.call(modal.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
+    )).filter(function (el) {
+      return el.offsetWidth > 0 || el.offsetHeight > 0 || el === document.activeElement;
+    });
+  }
+
+  function trapModalTab(ev, modal) {
+    if (ev.key !== 'Tab' || !modal) return;
+    var items = modalFocusable(modal);
+    if (!items.length) {
+      ev.preventDefault();
+      return;
+    }
+    var first = items[0];
+    var last = items[items.length - 1];
+    if (ev.shiftKey && document.activeElement === first) {
+      ev.preventDefault();
+      last.focus();
+    } else if (!ev.shiftKey && document.activeElement === last) {
+      ev.preventDefault();
+      first.focus();
+    }
+  }
+
+  function restoreModalFocus() {
+    var el = modalReturnFocus;
+    modalReturnFocus = null;
+    if (el && typeof el.focus === 'function') {
+      try { el.focus(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function askNoteName() {
+    return new Promise(function (resolve) {
+      newNoteResolve = resolve;
+      modalReturnFocus = document.activeElement && document.activeElement !== document.body
+        ? document.activeElement
+        : els.newBtn;
+      els.newNoteName.value = 'new-note';
+      els.newNoteModal.classList.add('open');
+      els.newNoteModal.setAttribute('aria-hidden', 'false');
+      setTimeout(function () {
+        els.newNoteName.focus();
+        els.newNoteName.select();
+      }, 0);
+    });
+  }
+
+  function closeNewNoteModal(value) {
+    if (!newNoteResolve) return;
+    var resolve = newNoteResolve;
+    newNoteResolve = null;
+    els.newNoteModal.classList.remove('open');
+    els.newNoteModal.setAttribute('aria-hidden', 'true');
+    restoreModalFocus();
+    resolve(value);
+  }
+
+  function askDeleteNote(path) {
+    return new Promise(function (resolve) {
+      deleteNoteResolve = resolve;
+      modalReturnFocus = document.activeElement && document.activeElement !== document.body
+        ? document.activeElement
+        : els.deleteBtn;
+      els.deleteNotePath.textContent = '"' + path + '"';
+      els.deleteNoteModal.classList.add('open');
+      els.deleteNoteModal.setAttribute('aria-hidden', 'false');
+      setTimeout(function () {
+        els.deleteNoteConfirm.focus();
+      }, 0);
+    });
+  }
+
+  function closeDeleteNoteModal(value) {
+    if (!deleteNoteResolve) return;
+    var resolve = deleteNoteResolve;
+    deleteNoteResolve = null;
+    els.deleteNoteModal.classList.remove('open');
+    els.deleteNoteModal.setAttribute('aria-hidden', 'true');
+    restoreModalFocus();
+    resolve(value);
+  }
 
   function setStatus(text, cls) {
     els.status.textContent = text || '';
@@ -247,10 +923,66 @@
     showBanner(els.conflictBanner, false);
   }
 
+  function splitNotePath(path) {
+    var p = path || '';
+    var slash = p.lastIndexOf('/');
+    var dir = slash >= 0 ? p.slice(0, slash + 1) : '';
+    var base = slash >= 0 ? p.slice(slash + 1) : p;
+    var stem = /\.md$/i.test(base) ? base.slice(0, -3) : base;
+    return { dir: dir, base: base, stem: stem };
+  }
+
+  function normalizeNoteName(raw) {
+    var name = String(raw == null ? '' : raw).trim();
+    while (/\.md$/i.test(name)) name = name.slice(0, -3).trim();
+    return name;
+  }
+
+  function updateNameWidth() {
+    var text = els.noteName.value || els.noteName.placeholder || '';
+    var chars = Math.min(Math.max(text.length + 1, 7), 34);
+    els.noteName.style.width = chars + 'ch';
+  }
+
+  function syncNameField() {
+    var path = state.selectedPath;
+    if (!path) {
+      els.nameDir.textContent = '';
+      els.nameDir.style.display = 'none';
+      els.nameExt.style.display = 'none';
+      els.noteName.value = '';
+      els.noteName.placeholder = 'No note selected';
+      els.nameField.title = '';
+      updateNameWidth();
+      return;
+    }
+    var parts = splitNotePath(path);
+    els.nameDir.textContent = parts.dir;
+    els.nameDir.style.display = parts.dir ? '' : 'none';
+    els.nameExt.style.display = '';
+    els.noteName.placeholder = 'Note name';
+    els.noteName.value = parts.stem;
+    els.nameField.title = path;
+    updateNameWidth();
+  }
+
+  function updateNameInputEnabled() {
+    var disabled = !state.selectedPath || state.readOnly;
+    els.noteName.disabled = disabled;
+    els.nameField.classList.toggle('is-disabled', disabled);
+  }
+
+  async function waitForRename() {
+    while (state.renamePromise) {
+      try { await state.renamePromise; } catch (e) { /* ignore */ }
+    }
+  }
+
   function setReadOnly(ro) {
     state.readOnly = ro;
     els.editor.readOnly = ro;
     showBanner(els.readonlyBanner, ro && !!state.selectedPath);
+    updateNameInputEnabled();
     if (ro) {
       els.roleBadge.textContent = 'read-only';
       els.roleBadge.style.display = 'inline-block';
@@ -287,32 +1019,84 @@
     }
   }
 
+  function emptyIconFor(text) {
+    var t = String(text || '').toLowerCase();
+    if (t.indexOf('match') !== -1) return 'search_off';
+    if (t.indexOf('could not') !== -1 || t.indexOf('failed') !== -1) return 'error_outline';
+    if (t.indexOf('no accessible') !== -1) return 'lock';
+    return 'description';
+  }
+
+  function makeEmpty(text, loading) {
+    var empty = document.createElement('div');
+    empty.className = 'empty' + (loading ? ' loading' : '');
+    var ic = document.createElement('span');
+    ic.className = 'material-icons empty-ic';
+    ic.setAttribute('aria-hidden', 'true');
+    ic.textContent = loading ? 'hourglass_empty' : emptyIconFor(text);
+    var label = document.createElement('span');
+    label.textContent = text;
+    empty.appendChild(ic);
+    empty.appendChild(label);
+    return empty;
+  }
+
   function renderEntries(entries, emptyText) {
     els.noteList.textContent = '';
     if (!entries || entries.length === 0) {
-      var empty = document.createElement('div');
-      empty.className = 'empty';
-      empty.textContent = emptyText || 'No notes yet';
-      els.noteList.appendChild(empty);
+      els.noteList.appendChild(makeEmpty(emptyText || 'No notes yet'));
       return;
     }
     entries.forEach(function (entry) {
       var item = document.createElement('div');
       item.className = 'note-item' + (entry.is_dir ? ' dir' : '');
-      if (!entry.is_dir && entry.path === state.selectedPath) item.classList.add('active');
+      if (entry.is_dir) {
+        var dirIcon = document.createElement('span');
+        dirIcon.className = 'material-icons note-ic';
+        dirIcon.setAttribute('aria-hidden', 'true');
+        dirIcon.textContent = 'folder_open';
+        item.appendChild(dirIcon);
+        var dirTitle = document.createElement('span');
+        dirTitle.className = 'note-title';
+        dirTitle.textContent = (entry.title || entry.name || entry.path) + '/';
+        item.appendChild(dirTitle);
+        els.noteList.appendChild(item);
+        return;
+      }
+      if (entry.path === state.selectedPath) {
+        item.classList.add('active');
+        item.setAttribute('aria-current', 'true');
+      }
+      var icon = document.createElement('span');
+      icon.className = 'material-icons note-ic';
+      icon.setAttribute('aria-hidden', 'true');
+      icon.textContent = 'description';
+      item.appendChild(icon);
+      var body = document.createElement('span');
+      body.className = 'note-item-body';
       var title = document.createElement('span');
       title.className = 'note-title';
-      title.textContent = entry.is_dir ? (entry.title + '/') : (entry.title || entry.name || entry.path);
-      item.appendChild(title);
-      if (!entry.is_dir) {
-        var pathEl = document.createElement('span');
-        pathEl.className = 'note-path';
-        pathEl.textContent = entry.path;
-        item.appendChild(pathEl);
-        item.addEventListener('click', function () {
+      title.textContent = entry.title || entry.name || entry.path;
+      body.appendChild(title);
+      var pathEl = document.createElement('span');
+      pathEl.className = 'note-path';
+      pathEl.textContent = entry.path;
+      body.appendChild(pathEl);
+      item.appendChild(body);
+      item.setAttribute('role', 'button');
+      item.setAttribute('tabindex', '0');
+      item.title = entry.path || '';
+      item.addEventListener('click', function () {
+        openNote(entry.path, false);
+        closeSidebar();
+      });
+      item.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
           openNote(entry.path, false);
-        });
-      }
+          closeSidebar();
+        }
+      });
       els.noteList.appendChild(item);
     });
   }
@@ -353,12 +1137,12 @@
   }
 
   function updateHeader() {
+    syncNameField();
+    updateNameInputEnabled();
     if (state.selectedPath) {
-      els.notePath.textContent = state.selectedPath;
       els.editor.disabled = false;
       els.deleteBtn.disabled = state.readOnly;
     } else {
-      els.notePath.textContent = 'No note selected';
       els.editor.disabled = true;
       els.deleteBtn.disabled = true;
       els.roleBadge.style.display = 'none';
@@ -372,6 +1156,7 @@
 
   async function openNote(path, skipFlush) {
     if (!path) return;
+    await waitForRename();
     if (!skipFlush) {
       if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
       if (isDirty()) {
@@ -426,10 +1211,15 @@
     }, AUTOSAVE_MS);
   }
 
-  async function saveNote() {
+  async function saveNote(opts) {
+    var internal = !!(opts && opts.internal);
+    if (!internal) await waitForRename();
     if (state.readOnly || !state.selectedPath) return true;
     if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
-    if (state.saving) return true;
+    if (state.saving) {
+      if (state.savePromise) return await state.savePromise;
+      return true;
+    }
     var pathAtSave = state.selectedPath;
     var content = els.editor.value;
     if (content === state.savedContent) {
@@ -439,53 +1229,62 @@
     }
     state.saving = true;
     setStatus('Saving…', '');
-    var resp = await api('/api/notes/write', {
-      method: 'POST',
-      body: JSON.stringify({
-        path: pathAtSave,
-        content: content,
-        base_hash: state.baseHash || '',
-        action_ms: Date.now()
-      })
-    });
-    state.saving = false;
-    if (state.selectedPath !== pathAtSave) return true;
+    var run = (async function () {
+      var resp = await api('/api/notes/write', {
+        method: 'POST',
+        body: JSON.stringify({
+          path: pathAtSave,
+          content: content,
+          base_hash: state.baseHash || '',
+          action_ms: Date.now()
+        })
+      });
+      state.saving = false;
+      if (state.selectedPath !== pathAtSave) return true;
 
-    if (resp.status === 200 && resp.data && resp.data.ok) {
-      state.baseHash = resp.data.hash;
-      state.savedContent = content;
-      state.dirty = els.editor.value !== content;
-      if (state.dirty) {
-        scheduleAutosave();
-      } else {
-        setStatus('Saved', 'ok');
+      if (resp.status === 200 && resp.data && resp.data.ok) {
+        state.baseHash = resp.data.hash;
+        state.savedContent = content;
+        state.dirty = els.editor.value !== content;
+        if (state.dirty) {
+          scheduleAutosave();
+        } else {
+          setStatus('Saved', 'ok');
+        }
+        await refreshListOnly();
+        return true;
       }
-      await refreshListOnly();
-      return true;
-    }
-    if (resp.status === 409) {
-      state.conflict = {
-        currentContent: (resp.data && resp.data.current_content) || '',
-        currentHash: (resp.data && resp.data.current_hash) || ''
-      };
-      showBanner(els.conflictBanner, true);
-      setStatus('Conflict — changed on server', 'warn');
+      if (resp.status === 409) {
+        state.conflict = {
+          currentContent: (resp.data && resp.data.current_content) || '',
+          currentHash: (resp.data && resp.data.current_hash) || ''
+        };
+        showBanner(els.conflictBanner, true);
+        setStatus('Conflict — changed on server', 'warn');
+        return false;
+      }
+      if (resp.status === 403) {
+        setReadOnly(true);
+        setStatus('Read-only — write forbidden', 'err');
+        return false;
+      }
+      if (resp.status === 413) {
+        setStatus((resp.data && resp.data.error) || 'Note too large', 'err');
+        return false;
+      }
+      setStatus((resp.data && resp.data.error) || 'Save failed', 'err');
       return false;
+    })();
+    state.savePromise = run;
+    try {
+      return await run;
+    } finally {
+      if (state.savePromise === run) state.savePromise = null;
     }
-    if (resp.status === 403) {
-      setReadOnly(true);
-      setStatus('Read-only — write forbidden', 'err');
-      return false;
-    }
-    if (resp.status === 413) {
-      setStatus((resp.data && resp.data.error) || 'Note too large', 'err');
-      return false;
-    }
-    setStatus((resp.data && resp.data.error) || 'Save failed', 'err');
-    return false;
   }
 
   async function saveAsCopy() {
+    await waitForRename();
     if (!state.conflict || !state.selectedPath) return;
     var stamp = new Date().toISOString().replace(/[:.]/g, '-');
     var p = state.selectedPath;
@@ -538,17 +1337,29 @@
   }
 
   async function createNote() {
-    var raw = window.prompt('Note name (e.g. ideas.md or folder/ideas.md):', 'new-note.md');
+    var raw = await askNoteName();
     if (raw === null) return;
-    var name = raw.trim();
-    if (!name) return;
-    if (!name.endsWith('.md')) name += '.md';
-    var title = name.split('/').pop().replace(/\.md$/, '');
-    var content = '# ' + title + '\n\n';
+    var name = normalizeNoteName(raw);
+    if (!name) {
+      setStatus('Note name cannot be empty', 'err');
+      return;
+    }
+    if (name.indexOf('/') !== -1) {
+      setStatus('Note name cannot contain /', 'err');
+      return;
+    }
+    await waitForRename();
+    var dir = '';
+    if (state.selectedPath) {
+      var slash = state.selectedPath.lastIndexOf('/');
+      if (slash >= 0) dir = state.selectedPath.slice(0, slash + 1);
+    }
+    var path = dir + name + '.md';
+    var content = '# ' + name + '\n\n';
     var resp = await api('/api/notes/write', {
       method: 'POST',
       body: JSON.stringify({
-        path: name,
+        path: path,
         content: content,
         base_hash: '',
         action_ms: Date.now()
@@ -556,7 +1367,7 @@
     });
     if (resp.status === 200 && resp.data && resp.data.ok) {
       clearConflict();
-      state.selectedPath = resp.data.path;
+      state.selectedPath = resp.data.path || path;
       state.baseHash = resp.data.hash;
       state.savedContent = content;
       state.dirty = false;
@@ -567,7 +1378,7 @@
       await loadList();
     } else if (resp.status === 409) {
       setStatus('Note already exists — opening it', 'warn');
-      await openNote(name, true);
+      await openNote(path, true);
     } else if (resp.status === 403) {
       setStatus('Read-only — cannot create notes', 'err');
     } else {
@@ -576,10 +1387,12 @@
   }
 
   async function deleteNote() {
+    await waitForRename();
     if (!state.selectedPath || state.readOnly) return;
-    if (!window.confirm('Delete "' + state.selectedPath + '"?')) return;
+    var deletePath = state.selectedPath;
+    if (!(await askDeleteNote(deletePath))) return;
     if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
-    var path = state.selectedPath;
+    var path = deletePath;
     var resp = await api('/api/notes/delete?path=' + encodeURIComponent(path), { method: 'DELETE' });
     if (resp.status === 200 && resp.data && resp.data.ok) {
       state.selectedPath = null;
@@ -601,6 +1414,113 @@
       setStatus((resp.data && resp.data.error) || 'Delete failed', 'err');
     }
   }
+
+  function commitName() {
+    if (state.renaming) return state.renamePromise || Promise.resolve();
+    if (!state.selectedPath || state.readOnly) {
+      syncNameField();
+      return Promise.resolve();
+    }
+    var pathAtStart = state.selectedPath;
+    var currentStem = splitNotePath(pathAtStart).stem;
+    var typed = normalizeNoteName(els.noteName.value);
+    if (typed === currentStem) {
+      els.noteName.value = currentStem;
+      updateNameWidth();
+      return Promise.resolve();
+    }
+    els.noteName.value = typed;
+    updateNameWidth();
+    state.renaming = true;
+    var run = performRename(pathAtStart, typed).finally(function () {
+      state.renaming = false;
+      state.renamePromise = null;
+      updateNameInputEnabled();
+    });
+    state.renamePromise = run;
+    return run;
+  }
+
+  async function performRename(pathAtStart, newName) {
+    if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
+    if (isDirty() || state.saving) {
+      var saved = await saveNote({ internal: true });
+      if (!saved) {
+        if (state.selectedPath === pathAtStart) syncNameField();
+        return;
+      }
+    }
+    if (state.selectedPath !== pathAtStart) return;
+    setStatus('Renaming…', '');
+    var resp = await api('/api/notes/rename', {
+      method: 'POST',
+      body: JSON.stringify({
+        path: pathAtStart,
+        name: newName,
+        action_ms: Date.now()
+      })
+    });
+    if (resp.status === 200 && resp.data && resp.data.ok) {
+      var newPath = resp.data.path;
+      if (!newPath) {
+        var slash = pathAtStart.lastIndexOf('/');
+        var parentDir = slash >= 0 ? pathAtStart.slice(0, slash + 1) : '';
+        newPath = parentDir + (resp.data.name || (newName + '.md'));
+      }
+      if (state.selectedPath === pathAtStart) {
+        state.selectedPath = newPath;
+        updateHeader();
+        if (document.activeElement === els.noteName) els.noteName.blur();
+      }
+      setStatus('Renamed', 'ok');
+      await loadList();
+      return;
+    }
+    if (resp.status === 409) {
+      setStatus('A note with that name already exists', 'err');
+      if (state.selectedPath === pathAtStart) syncNameField();
+      return;
+    }
+    if (resp.status === 400) {
+      setStatus((resp.data && resp.data.error) || 'Invalid note name', 'err');
+      if (state.selectedPath === pathAtStart) syncNameField();
+      return;
+    }
+    if (resp.status === 403) {
+      setReadOnly(true);
+      setStatus('Read-only — rename forbidden', 'err');
+      if (state.selectedPath === pathAtStart) syncNameField();
+      return;
+    }
+    if (resp.status === 404) {
+      setStatus('Note not found', 'err');
+      if (state.selectedPath === pathAtStart) syncNameField();
+      await loadList();
+      return;
+    }
+    setStatus((resp.data && resp.data.error) || 'Rename failed', 'err');
+    if (state.selectedPath === pathAtStart) syncNameField();
+  }
+
+  els.noteName.addEventListener('input', function () {
+    updateNameWidth();
+  });
+
+  els.noteName.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      commitName();
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      if (state.renaming || !state.selectedPath) return;
+      syncNameField();
+      els.noteName.blur();
+    }
+  });
+
+  els.noteName.addEventListener('blur', function () {
+    commitName();
+  });
 
   els.editor.addEventListener('input', function () {
     if (state.readOnly) return;
@@ -627,6 +1547,53 @@
   els.deleteBtn.addEventListener('click', deleteNote);
   els.copyBtn.addEventListener('click', saveAsCopy);
   els.reloadBtn.addEventListener('click', reloadRemote);
+
+  els.menuBtn.addEventListener('click', toggleSidebar);
+  els.sidebarClose.addEventListener('click', closeSidebar);
+  els.sidebarOverlay.addEventListener('click', closeSidebar);
+  window.addEventListener('resize', function () {
+    if (window.innerWidth > 768) closeSidebar();
+  });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape' && els.sidebar.classList.contains('mobile-open')) closeSidebar();
+  });
+
+  els.newNoteCreate.addEventListener('click', function () {
+    closeNewNoteModal(els.newNoteName.value);
+  });
+  els.newNoteCancel.addEventListener('click', function () { closeNewNoteModal(null); });
+  els.newNoteClose.addEventListener('click', function () { closeNewNoteModal(null); });
+  els.newNoteModal.addEventListener('click', function (ev) {
+    if (ev.target === els.newNoteModal) closeNewNoteModal(null);
+  });
+  els.newNoteModal.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeNewNoteModal(null);
+      return;
+    }
+    if (ev.key === 'Enter' && ev.target === els.newNoteName) {
+      ev.preventDefault();
+      closeNewNoteModal(els.newNoteName.value);
+      return;
+    }
+    trapModalTab(ev, els.newNoteModal.querySelector('.modal'));
+  });
+
+  els.deleteNoteConfirm.addEventListener('click', function () { closeDeleteNoteModal(true); });
+  els.deleteNoteCancel.addEventListener('click', function () { closeDeleteNoteModal(false); });
+  els.deleteNoteClose.addEventListener('click', function () { closeDeleteNoteModal(false); });
+  els.deleteNoteModal.addEventListener('click', function (ev) {
+    if (ev.target === els.deleteNoteModal) closeDeleteNoteModal(false);
+  });
+  els.deleteNoteModal.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeDeleteNoteModal(false);
+      return;
+    }
+    trapModalTab(ev, els.deleteNoteModal.querySelector('.modal'));
+  });
 
   els.search.addEventListener('input', function () {
     if (state.searchTimer) clearTimeout(state.searchTimer);

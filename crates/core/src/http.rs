@@ -1,9 +1,12 @@
 use crate::auth::Auth;
 use crate::bus::{BusMessage, MessageBus};
+use crate::config::FrameworkSection;
 use crate::html::{
-    ADMIN_DASHBOARD_HTML, BYTEHIVE_ICON_32_PNG, BYTEHIVE_ICON_64_PNG, PORTAL_HTML, SETUP_HTML,
+    ADMIN_DASHBOARD_HTML, APP_CORE_JS, APP_FILES_JS, APP_NOTES_JS, APP_OPS_JS,
+    BYTEHIVE_ICON_32_PNG, BYTEHIVE_ICON_64_PNG, PORTAL_HTML, SETUP_HTML,
 };
 use crate::registry::AppRegistry;
+use crate::safefs::{EntryKind, RelPath, SafeRoot};
 use crate::settings::{SettingsError, SettingsStore, UserSettingsPatch};
 use crate::shares::ShareStore;
 use crate::users::{AuthContext, AuthMethod, Group, UserEntry, UserStore};
@@ -373,11 +376,17 @@ fn build_router(state: ApiState) -> Router {
         .route("/config/export", get(export_config_handler))
         .route("/status", get(core_status_handler))
         .route("/apps", get(list_apps_handler))
+        .route("/shares", get(list_shares_handler))
+        .route("/shares/:id/folders", get(list_share_folders_handler))
         .route("/apps/:name", get(app_info_handler))
         .route("/apps/:name/config", put(update_config_handler))
         .route("/apps/:name/start", post(start_app_handler))
         .route("/apps/:name/stop", post(stop_app_handler))
         .route("/apps/:name/restart", post(restart_app_handler))
+        .route(
+            "/framework/config",
+            get(framework_config_get_handler).put(framework_config_put_handler),
+        )
         .route("/events", get(events_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -386,6 +395,7 @@ fn build_router(state: ApiState) -> Router {
 
     let authenticated_auth = Router::new()
         .route("/me", get(me_handler))
+        .route("/me/apps", get(me_apps_handler))
         .route(
             "/me/settings",
             get(me_settings_get_handler).patch(me_settings_patch_handler),
@@ -429,6 +439,10 @@ fn build_router(state: ApiState) -> Router {
         .route("/bytehive-logo-full.svg", get(bytehive_logo_full_handler))
         .route("/bytehive_icon_32x32.png", get(bytehive_icon_32_handler))
         .route("/bytehive_icon_64x64.png", get(bytehive_icon_64_handler))
+        .route("/bytehive-app-core.js", get(app_core_js_handler))
+        .route("/bytehive-app-ops.js", get(app_ops_js_handler))
+        .route("/bytehive-app-files.js", get(app_files_js_handler))
+        .route("/bytehive-app-notes.js", get(app_notes_js_handler))
         .route("/web/*path", get(static_handler))
         .route("/s/:token", get(share_handler).post(share_handler))
         .nest("/api/auth", public_auth.merge(authenticated_auth))
@@ -707,6 +721,30 @@ async fn me_handler(State(s): State<ApiState>, headers: HeaderMap) -> Response {
     }
 }
 
+/// Browser-usable web apps for the authenticated user. Returns only apps that
+/// are shown in the navigation and have a UI prefix; no config/auth fields.
+async fn me_apps_handler(State(s): State<ApiState>) -> impl IntoResponse {
+    let apps: Vec<serde_json::Value> = s
+        .registry
+        .all_app_infos()
+        .into_iter()
+        .filter(|a| a.show_in_nav && a.ui_prefix.is_some())
+        .map(|a| {
+            json!({
+                "name": a.name,
+                "version": a.version,
+                "description": a.description,
+                "nav_label": a.nav_label,
+                "nav_icon": a.nav_icon,
+                "ui_prefix": a.ui_prefix,
+                "status": a.status,
+                "status_detail": a.status_detail,
+            })
+        })
+        .collect();
+    Json(json!({ "apps": apps }))
+}
+
 fn settings_error_response(err: SettingsError) -> Response {
     match err {
         SettingsError::Invalid(m) | SettingsError::InvalidUser(m) => {
@@ -849,6 +887,34 @@ async fn bytehive_logo_full_handler() -> impl IntoResponse {
     )
 }
 
+async fn app_core_js_handler() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        APP_CORE_JS,
+    )
+}
+
+async fn app_ops_js_handler() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        APP_OPS_JS,
+    )
+}
+
+async fn app_files_js_handler() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        APP_FILES_JS,
+    )
+}
+
+async fn app_notes_js_handler() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        APP_NOTES_JS,
+    )
+}
+
 async fn bytehive_icon_32_handler() -> impl IntoResponse {
     (
         [(axum::http::header::CONTENT_TYPE, "image/png")],
@@ -888,6 +954,190 @@ async fn core_status_handler(State(s): State<ApiState>) -> impl IntoResponse {
 
 async fn list_apps_handler(State(s): State<ApiState>) -> impl IntoResponse {
     Json(json!({"apps": s.registry.all_app_infos()}))
+}
+
+async fn list_shares_handler(State(s): State<ApiState>) -> impl IntoResponse {
+    Json(json!({"shares": s.shares.shares()}))
+}
+
+async fn framework_config_get_handler(State(s): State<ApiState>) -> Response {
+    let reg = Arc::clone(&s.registry);
+    match tokio::task::spawn_blocking(move || reg.framework_section()).await {
+        Ok(Ok(f)) => Json(json!({
+            "config": {
+                "http_addr": f.http_addr,
+                "web_root": f.web_root,
+                "log_level": f.log_level,
+                "http_token_set": !f.http_token.is_empty(),
+            }
+        }))
+        .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "task panicked"})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateFrameworkConfigBody {
+    http_addr: String,
+    #[serde(default)]
+    web_root: String,
+    #[serde(default)]
+    log_level: String,
+    #[serde(default)]
+    http_token: Option<String>,
+}
+
+async fn framework_config_put_handler(
+    State(s): State<ApiState>,
+    Json(b): Json<UpdateFrameworkConfigBody>,
+) -> Response {
+    let mut section = FrameworkSection {
+        http_addr: b.http_addr,
+        http_token: b.http_token.clone().unwrap_or_default(),
+        web_root: b.web_root,
+        log_level: b.log_level,
+    }
+    .normalized();
+
+    if let Err(e) = section.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response();
+    }
+
+    let requested_token = b.http_token;
+    let reg = Arc::clone(&s.registry);
+    let result = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
+        if requested_token.is_none() {
+            let existing = reg
+                .framework_section()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            section.http_token = existing.http_token;
+            section
+                .validate()
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
+        reg.update_framework_config(&section)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+    })
+    .await;
+
+    match result {
+        Ok(Ok(())) => Json(json!({
+            "ok": true,
+            "message": "Saved. Restart the server to apply."
+        }))
+        .into_response(),
+        Ok(Err((status, msg))) => {
+            (status, Json(json!({"error": msg}))).into_response()
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "task panicked"})),
+        )
+            .into_response(),
+    }
+}
+
+const MAX_SHARE_FOLDER_DEPTH: usize = 16;
+const MAX_SHARE_FOLDERS: usize = 500;
+
+/// Recursively collect directories under a share (relative paths, forward
+/// slashes), skipping `.bh_filesync`, symlinks/non-directories, and non-UTF-8
+/// names. Unreadable subdirectories are skipped; the root listing is handled
+/// by the caller.
+fn collect_share_folders(
+    safe: &SafeRoot,
+    dir_rel: Option<&RelPath>,
+    depth: usize,
+    out: &mut Vec<(String, String)>,
+) {
+    if depth >= MAX_SHARE_FOLDER_DEPTH || out.len() >= MAX_SHARE_FOLDERS {
+        return;
+    }
+    let listing = match dir_rel {
+        Some(rel) => safe.read_dir(rel),
+        None => safe.read_dir_root(),
+    };
+    let listing = match listing {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    for entry in listing {
+        if out.len() >= MAX_SHARE_FOLDERS {
+            break;
+        }
+        if entry.kind != EntryKind::Dir {
+            continue;
+        }
+        let Some(name) = entry.name.to_str().map(str::to_string) else {
+            continue;
+        };
+        if name == ".bh_filesync" {
+            continue;
+        }
+        let joined = match dir_rel {
+            Some(base) => format!("{}/{}", base.to_string_lossy(), name),
+            None => name.clone(),
+        };
+        let Ok(rel) = RelPath::parse(&joined) else {
+            continue;
+        };
+        let path = rel.to_string_lossy();
+        out.push((name, path));
+        collect_share_folders(safe, Some(&rel), depth + 1, out);
+    }
+}
+
+async fn list_share_folders_handler(
+    State(s): State<ApiState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(share) = s
+        .shares
+        .get_share(&id)
+        .or_else(|| s.shares.share_by_name(&id))
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "share not found"})),
+        )
+            .into_response();
+    };
+    let safe = match SafeRoot::open(std::path::Path::new(&share.path)) {
+        Ok(safe) => safe,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "share root unavailable"})),
+            )
+                .into_response();
+        }
+    };
+    let mut folders: Vec<(String, String)> = Vec::new();
+    collect_share_folders(&safe, None, 0, &mut folders);
+    folders.sort_by(|a, b| a.1.cmp(&b.1));
+    let folders: Vec<_> = folders
+        .into_iter()
+        .map(|(name, path)| json!({"name": name, "path": path}))
+        .collect();
+    Json(json!({
+        "share_id": share.id,
+        "name": share.name,
+        "folders": folders,
+    }))
+    .into_response()
 }
 
 async fn app_info_handler(State(s): State<ApiState>, Path(name): Path<String>) -> Response {

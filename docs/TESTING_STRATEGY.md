@@ -42,7 +42,7 @@ Update this matrix when a high-risk area or its evidence changes.
   catch hangs, and CI uploads JUnit results. Doctests run in a separate CI step.
 - Property tests (`proptest`) cover pure logic; snapshot tests (`insta`) cover
   stable CLI/API output with volatile values redacted; changed-code mutation
-  testing runs advisory via `scripts/run_mutants_diff.sh`.
+  testing runs advisory via `../scripts/run_mutants_diff.sh`.
 - Every fixed bug gets a regression test that fails without the fix.
 
 ## Deliberately Excluded / Hard-to-Test Areas

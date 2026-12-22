@@ -947,6 +947,984 @@
                 line-height: 1.5;
             }
 
+            /* ── App settings UI ── */
+            .app-page {
+                max-width: 1120px;
+            }
+            .cs-sr {
+                position: absolute !important;
+                width: 1px;
+                height: 1px;
+                padding: 0;
+                margin: -1px;
+                overflow: hidden;
+                clip: rect(0 0 0 0);
+                clip-path: inset(50%);
+                white-space: nowrap;
+                border: 0;
+            }
+            .cs-cfg-lede {
+                max-width: 62rem;
+                margin-bottom: 0.85rem;
+            }
+            .cs-inline-ic {
+                font-size: 0.9rem;
+                width: 0.9rem;
+                height: 0.9rem;
+                color: var(--lo);
+                vertical-align: -0.12em;
+            }
+            .cs-form {
+                display: flex;
+                flex-direction: column;
+                gap: 1rem;
+            }
+            .cs-form [hidden] {
+                display: none !important;
+            }
+            .cs-tip-defs {
+                position: absolute;
+                width: 1px;
+                height: 1px;
+                overflow: hidden;
+                clip: rect(0 0 0 0);
+                clip-path: inset(50%);
+                white-space: nowrap;
+            }
+            .cs-section {
+                background: var(--sf);
+                border: 1px solid var(--bd);
+                position: relative;
+                animation: fadeUp 0.22s ease both;
+            }
+            .cs-section::before {
+                content: "";
+                position: absolute;
+                top: 0;
+                bottom: 0;
+                left: 0;
+                width: 2px;
+                background: linear-gradient(
+                    180deg,
+                    var(--bh-hi),
+                    var(--bh-lo)
+                );
+                opacity: 0.72;
+                pointer-events: none;
+            }
+            .cs-section-head {
+                display: flex;
+                align-items: flex-start;
+                gap: 0.7rem;
+                padding: 0.85rem 1rem 0.8rem;
+                border-bottom: 1px solid var(--slate-4);
+                background: linear-gradient(
+                    90deg,
+                    rgba(255, 172, 28, 0.06),
+                    transparent 52%
+                );
+            }
+            .cs-sec-ic {
+                width: 30px;
+                height: 30px;
+                flex: none;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                border: 1px solid rgba(255, 172, 28, 0.35);
+                background: var(--accent-sun-bg);
+                color: var(--bh-hi);
+            }
+            .cs-sec-ic .material-icons {
+                font-size: 1.05rem;
+                width: 1.05rem;
+                height: 1.05rem;
+            }
+            .cs-sec-title {
+                font-size: var(--fs-base);
+                font-weight: 500;
+                color: var(--text);
+                line-height: 1.3;
+            }
+            .cs-sec-desc {
+                font-size: var(--fs-xs);
+                color: var(--muted);
+                line-height: 1.55;
+                margin-top: 0.18rem;
+                max-width: 48rem;
+            }
+            .cs-section-body {
+                padding: 0.05rem 1rem 0.3rem;
+            }
+            .cs-section-body.cs-shares-body {
+                padding: 0.95rem 1rem 1rem;
+            }
+            .cs-field {
+                display: grid;
+                grid-template-columns: minmax(0, 15.5rem) minmax(0, 1fr);
+                gap: 1.2rem;
+                align-items: start;
+                padding: 0.95rem 0;
+            }
+            .cs-field + .cs-field,
+            .cs-group + .cs-group,
+            .cs-field + .cs-group,
+            .cs-group + .cs-field {
+                border-top: 1px solid var(--slate-4);
+            }
+            .cs-label-row {
+                display: flex;
+                align-items: center;
+                gap: 0.25rem;
+                flex-wrap: wrap;
+                min-width: 0;
+            }
+            .cs-label-row.cs-tip-anchor {
+                width: fit-content;
+                max-width: 100%;
+            }
+            .cs-label {
+                font-size: var(--fs-sm);
+                font-weight: 500;
+                color: var(--text);
+                line-height: 1.4;
+            }
+            .cs-tip-btn {
+                width: 28px;
+                height: 28px;
+                padding: 0;
+                border: 1px solid transparent;
+                background: transparent;
+                color: var(--muted);
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                cursor: help;
+                border-radius: var(--r);
+                flex: none;
+                font: inherit;
+                transition:
+                    color var(--tr),
+                    border-color var(--tr),
+                    background var(--tr);
+                -webkit-tap-highlight-color: transparent;
+            }
+            .cs-tip-btn .material-icons {
+                font-size: 1rem;
+                width: 1rem;
+                height: 1rem;
+            }
+            .cs-tip-btn:hover,
+            .cs-tip-btn[aria-expanded="true"] {
+                color: var(--bh-hi);
+                border-color: rgba(255, 172, 28, 0.35);
+                background: var(--accent-sun-bg);
+            }
+            .cs-tip-btn:focus-visible {
+                outline: none;
+                box-shadow: 0 0 0 2px var(--focus-ring);
+                color: var(--bh-hi);
+            }
+            .cs-key {
+                display: inline-block;
+                font-family: var(--mono);
+                font-size: var(--fs-xs);
+                color: var(--muted);
+                border: 1px solid var(--slate-5);
+                background: var(--slate-1);
+                padding: 0.08rem 0.32rem;
+                margin-top: 0.38rem;
+                letter-spacing: 0.01em;
+                line-height: 1.35;
+                max-width: 100%;
+                overflow-wrap: anywhere;
+            }
+            .cs-hint {
+                font-size: var(--fs-xs);
+                color: var(--muted);
+                line-height: 1.55;
+                margin-top: 0.42rem;
+                max-width: 23rem;
+            }
+            .cs-field-control {
+                min-width: 0;
+                display: flex;
+                flex-direction: column;
+                gap: 0.4rem;
+            }
+            .cs-field-control > .cs-input,
+            .cs-field-control > .cs-select {
+                max-width: 34rem;
+            }
+            .cs-input,
+            .cs-select {
+                width: 100%;
+                padding: 0.5rem 0.68rem;
+                min-height: 38px;
+                line-height: 1.35;
+            }
+            .cs-input.mono,
+            .cs-select.mono {
+                font-family: var(--mono);
+            }
+            .cs-input.cs-invalid,
+            .cs-select.cs-invalid,
+            .cs-input[aria-invalid="true"],
+            .cs-select[aria-invalid="true"] {
+                border-color: rgba(229, 77, 46, 0.72);
+                box-shadow: inset 0 0 0 1px rgba(229, 77, 46, 0.24);
+            }
+            .cs-live-hint {
+                font-size: var(--fs-xs);
+                color: var(--lo);
+                font-family: var(--mono);
+                line-height: 1.45;
+                min-height: 1em;
+            }
+            .cs-live-hint:empty {
+                display: none;
+            }
+            .cs-notes-info {
+                display: flex;
+                align-items: flex-start;
+                gap: 0.55rem;
+                padding: 0.95rem 0;
+                font-size: var(--fs-xs);
+                color: var(--muted);
+                line-height: 1.55;
+                max-width: 48rem;
+            }
+            .cs-notes-info .material-icons {
+                font-size: 1rem;
+                width: 1rem;
+                height: 1rem;
+                flex: none;
+                margin-top: 0.1rem;
+                color: var(--bh-hi);
+            }
+            .cs-notes-info .mono {
+                color: var(--lo);
+            }
+            .cs-unit-wrap {
+                display: flex;
+                align-items: stretch;
+                width: 100%;
+                max-width: 16rem;
+            }
+            .cs-unit-wrap .cs-input {
+                flex: 1;
+                min-width: 0;
+                border-right: none;
+            }
+            .cs-unit {
+                display: inline-flex;
+                align-items: center;
+                padding: 0 0.65rem;
+                border: 1px solid var(--bd);
+                background: var(--slate-3);
+                color: var(--lo);
+                font-family: var(--mono);
+                font-size: var(--fs-xs);
+                white-space: nowrap;
+                transition:
+                    border-color var(--tr),
+                    background var(--tr);
+            }
+            .cs-unit-wrap:focus-within .cs-unit {
+                border-color: var(--focus-ring);
+                background: var(--slate-4);
+            }
+            .cs-unit-wrap.is-invalid .cs-unit {
+                border-color: rgba(229, 77, 46, 0.72);
+            }
+            .cs-err {
+                font-size: var(--fs-xs);
+                color: var(--tomato-11);
+                line-height: 1.5;
+            }
+            .cs-err:not(:empty) {
+                display: flex;
+                gap: 0.3rem;
+                align-items: flex-start;
+            }
+            .cs-err:not(:empty)::before {
+                content: "✗";
+                color: var(--danger-lo);
+                font-weight: 500;
+                flex: none;
+            }
+            .cs-switch {
+                display: inline-flex;
+                align-items: center;
+                gap: 0.55rem;
+                cursor: pointer;
+                min-height: 32px;
+                width: fit-content;
+                -webkit-tap-highlight-color: transparent;
+            }
+            .cs-switch-track {
+                width: 42px;
+                height: 24px;
+                flex: none;
+                border: 1px solid var(--slate-7);
+                background: var(--slate-1);
+                display: inline-flex;
+                align-items: center;
+                padding: 3px;
+                transition:
+                    background var(--tr),
+                    border-color var(--tr);
+            }
+            .cs-switch-thumb {
+                width: 16px;
+                height: 16px;
+                background: var(--slate-10);
+                transform: translateX(0);
+                transition:
+                    transform 0.14s ease,
+                    background var(--tr);
+                display: block;
+            }
+            .cs-switch input:checked + .cs-switch-track {
+                background: var(--grad-sun);
+                border-color: var(--bh-lo);
+            }
+            .cs-switch input:checked + .cs-switch-track .cs-switch-thumb {
+                transform: translateX(18px);
+                background: var(--slate-1);
+            }
+            .cs-switch input:focus-visible + .cs-switch-track {
+                box-shadow: 0 0 0 2px var(--focus-ring);
+            }
+            .cs-switch-state {
+                font-size: var(--fs-xs);
+                color: var(--lo);
+                font-family: var(--mono);
+                line-height: 1.35;
+            }
+            .cs-switch input:checked ~ .cs-switch-state {
+                color: var(--bh-hi);
+            }
+            .cs-seg {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 0.6rem;
+                max-width: 40rem;
+            }
+            .cs-seg-card {
+                position: relative;
+                display: block;
+                cursor: pointer;
+                -webkit-tap-highlight-color: transparent;
+            }
+            .cs-seg-inner {
+                height: 100%;
+                display: flex;
+                align-items: flex-start;
+                gap: 0.65rem;
+                border: 1px solid var(--bd);
+                background: var(--sf2);
+                padding: 0.72rem 1.65rem 0.72rem 0.78rem;
+                transition:
+                    border-color var(--tr),
+                    background var(--tr),
+                    box-shadow var(--tr);
+                position: relative;
+            }
+            .cs-seg-card:hover .cs-seg-inner {
+                border-color: var(--bd2);
+                background: var(--sf3);
+            }
+            .cs-seg-card input:checked + .cs-seg-inner {
+                border-color: var(--bh-ring);
+                background: linear-gradient(
+                    135deg,
+                    rgba(255, 172, 28, 0.15),
+                    rgba(255, 138, 28, 0.035)
+                );
+                box-shadow: inset 0 0 0 1px rgba(255, 172, 28, 0.22);
+            }
+            .cs-seg-card input:focus-visible + .cs-seg-inner {
+                box-shadow: 0 0 0 2px var(--focus-ring);
+            }
+            .cs-seg-ic {
+                width: 28px;
+                height: 28px;
+                flex: none;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                border: 1px solid var(--slate-6);
+                background: var(--slate-1);
+                color: var(--lo);
+                transition:
+                    color var(--tr),
+                    border-color var(--tr),
+                    background var(--tr);
+            }
+            .cs-seg-card input:checked + .cs-seg-inner .cs-seg-ic {
+                color: var(--bh-hi);
+                border-color: rgba(255, 172, 28, 0.45);
+                background: var(--accent-sun-bg);
+            }
+            .cs-seg-ic .material-icons {
+                font-size: 1.05rem;
+                width: 1.05rem;
+                height: 1.05rem;
+            }
+            .cs-seg-body {
+                display: flex;
+                flex-direction: column;
+                gap: 0.15rem;
+                min-width: 0;
+            }
+            .cs-seg-title {
+                font-size: var(--fs-sm);
+                font-weight: 500;
+                color: var(--text);
+                display: flex;
+                align-items: center;
+                gap: 0.35rem;
+            }
+            .cs-seg-desc {
+                font-size: var(--fs-xs);
+                color: var(--muted);
+                line-height: 1.45;
+            }
+            .cs-seg-mark {
+                position: absolute;
+                top: 0.5rem;
+                right: 0.5rem;
+                color: var(--bh-hi);
+                opacity: 0;
+                font-size: 1rem;
+                width: 1rem;
+                height: 1rem;
+                transition: opacity var(--tr);
+            }
+            .cs-seg-card input:checked + .cs-seg-inner .cs-seg-mark {
+                opacity: 1;
+            }
+            .cs-chip-editor {
+                border: 1px solid var(--bd);
+                background: var(--sf2);
+                max-width: 44rem;
+            }
+            .cs-chip-editor.regex {
+                border-left: 2px solid var(--bh-lo);
+            }
+            .cs-chip-list {
+                display: flex;
+                flex-wrap: wrap;
+                align-content: flex-start;
+                gap: 0.35rem;
+                padding: 0.55rem;
+                min-height: 2.6rem;
+                max-height: 11.5rem;
+                overflow-y: auto;
+            }
+            .cs-chip {
+                display: inline-flex;
+                align-items: center;
+                gap: 0.28rem;
+                max-width: 100%;
+                background: var(--slate-3);
+                border: 1px solid var(--slate-6);
+                padding: 0.22rem 0.24rem 0.22rem 0.48rem;
+                font-size: var(--fs-xs);
+                line-height: 1.4;
+                color: var(--text);
+            }
+            .cs-chip-text {
+                font-family: var(--mono);
+                white-space: pre-wrap;
+                overflow-wrap: anywhere;
+            }
+            .cs-chip-remove {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                width: 22px;
+                height: 22px;
+                flex: none;
+                background: transparent;
+                border: 1px solid transparent;
+                color: var(--muted);
+                cursor: pointer;
+                padding: 0;
+                border-radius: var(--r);
+                transition:
+                    color var(--tr),
+                    border-color var(--tr),
+                    background var(--tr);
+                -webkit-tap-highlight-color: transparent;
+            }
+            .cs-chip-remove .material-icons {
+                font-size: 0.85rem;
+                width: 0.85rem;
+                height: 0.85rem;
+            }
+            .cs-chip-remove:hover {
+                color: var(--danger-lo);
+                border-color: rgba(229, 77, 46, 0.35);
+                background: rgba(229, 77, 46, 0.1);
+            }
+            .cs-chip-remove:focus-visible {
+                outline: none;
+                box-shadow: 0 0 0 2px var(--focus-ring);
+            }
+            .cs-chip-editor.regex .cs-chip {
+                border-color: rgba(255, 172, 28, 0.3);
+                background: rgba(255, 172, 28, 0.055);
+            }
+            .cs-chip-editor.regex .cs-chip-text {
+                color: var(--orange-11);
+            }
+            .cs-chip-empty {
+                font-size: var(--fs-xs);
+                color: var(--muted);
+                font-style: italic;
+                padding: 0.25rem 0.15rem;
+                line-height: 1.5;
+            }
+            .cs-chip-add {
+                display: flex;
+                align-items: stretch;
+                gap: 0.4rem;
+                padding: 0.45rem;
+                border-top: 1px solid var(--slate-4);
+                background: var(--slate-1);
+            }
+            .cs-chip-add .cs-input {
+                flex: 1;
+                min-width: 0;
+                min-height: 34px;
+                padding: 0.35rem 0.55rem;
+                font-size: var(--fs-sm);
+            }
+            .cs-mini-btn {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                gap: 0.28rem;
+                min-height: 34px;
+                padding: 0.3rem 0.62rem;
+                background: transparent;
+                border: 1px solid var(--bd);
+                color: var(--lo);
+                font-family: var(--sans);
+                font-size: var(--fs-xs);
+                font-weight: 500;
+                cursor: pointer;
+                white-space: nowrap;
+                border-radius: var(--r);
+                transition:
+                    color var(--tr),
+                    border-color var(--tr),
+                    background var(--tr);
+                -webkit-tap-highlight-color: transparent;
+            }
+            .cs-mini-btn .material-icons {
+                font-size: 0.95rem;
+                width: 0.95rem;
+                height: 0.95rem;
+            }
+            .cs-mini-btn:hover {
+                color: var(--text);
+                border-color: var(--bd2);
+                background: var(--sf3);
+            }
+            .cs-mini-btn:focus-visible {
+                outline: none;
+                box-shadow: 0 0 0 2px var(--focus-ring);
+            }
+            .cs-mini-btn.danger {
+                color: var(--muted);
+            }
+            .cs-mini-btn.danger:hover {
+                color: var(--danger-lo);
+                border-color: rgba(229, 77, 46, 0.4);
+                background: rgba(229, 77, 46, 0.08);
+            }
+            .cs-inline-row {
+                display: flex;
+                align-items: center;
+                gap: 0.5rem;
+                flex-wrap: wrap;
+                margin-top: 0.15rem;
+                transition: opacity var(--tr);
+            }
+            .cs-inline-row.is-disabled {
+                opacity: 0.42;
+            }
+            .cs-inline-label {
+                font-size: var(--fs-xs);
+                color: var(--muted);
+            }
+            .cs-inline-row .cs-unit-wrap {
+                max-width: 12rem;
+            }
+            .cs-shares-list {
+                display: flex;
+                flex-direction: column;
+                gap: 0.8rem;
+            }
+            .cs-share-card {
+                border: 1px solid var(--bd);
+                background: var(--sf2);
+                animation: fadeUp 0.18s ease both;
+            }
+            .cs-share-head {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 0.55rem;
+                padding: 0.55rem 0.75rem;
+                border-bottom: 1px solid var(--slate-4);
+                background: linear-gradient(
+                    90deg,
+                    rgba(255, 172, 28, 0.055),
+                    transparent 55%
+                );
+                flex-wrap: wrap;
+            }
+            .cs-share-title {
+                display: flex;
+                align-items: center;
+                gap: 0.45rem;
+                font-size: var(--fs-sm);
+                font-weight: 500;
+                color: var(--text);
+            }
+            .cs-share-title .material-icons {
+                font-size: 1rem;
+                width: 1rem;
+                height: 1rem;
+                color: var(--bh-hi);
+            }
+            .cs-share-hash {
+                color: var(--muted);
+                font-family: var(--mono);
+                font-size: var(--fs-xs);
+            }
+            .cs-share-grid {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 0.85rem 1rem;
+                padding: 0.85rem 0.8rem 0.95rem;
+            }
+            .cs-vfield {
+                min-width: 0;
+                display: flex;
+                flex-direction: column;
+                gap: 0.28rem;
+            }
+            .cs-vfield.cs-span-2 {
+                grid-column: 1 / -1;
+            }
+            .cs-vfield .cs-key {
+                margin-top: 0.18rem;
+                align-self: flex-start;
+            }
+            .cs-vfield .cs-hint {
+                margin-top: 0.18rem;
+                max-width: none;
+            }
+            .cs-vfield-control {
+                min-width: 0;
+                display: flex;
+                flex-direction: column;
+                gap: 0.35rem;
+            }
+            .cs-vfield .cs-err {
+                margin-top: 0.1rem;
+            }
+            .cs-shares-empty {
+                display: flex;
+                align-items: flex-start;
+                gap: 0.7rem;
+                border: 1px dashed var(--slate-6);
+                background: var(--slate-1);
+                padding: 0.9rem 0.95rem;
+                color: var(--muted);
+            }
+            .cs-shares-empty .material-icons {
+                color: var(--bh-hi);
+                font-size: 1.25rem;
+                width: 1.25rem;
+                height: 1.25rem;
+                flex: none;
+                opacity: 0.8;
+            }
+            .cs-shares-empty-title {
+                font-size: var(--fs-sm);
+                font-weight: 500;
+                color: var(--lo);
+                margin-bottom: 0.15rem;
+            }
+            .cs-shares-empty-desc {
+                font-size: var(--fs-xs);
+                line-height: 1.5;
+            }
+            .cs-shares-foot {
+                margin-top: 0.75rem;
+                display: flex;
+                align-items: center;
+                gap: 0.6rem;
+                flex-wrap: wrap;
+            }
+            .cs-add-btn {
+                display: inline-flex;
+                align-items: center;
+                gap: 0.35rem;
+                padding: 0.45rem 0.75rem;
+                min-height: 36px;
+                background: transparent;
+                border: 1px dashed var(--bd2);
+                color: var(--lo);
+                font-family: var(--sans);
+                font-size: var(--fs-sm);
+                font-weight: 500;
+                cursor: pointer;
+                border-radius: var(--r);
+                transition:
+                    color var(--tr),
+                    border-color var(--tr),
+                    background var(--tr);
+                -webkit-tap-highlight-color: transparent;
+            }
+            .cs-add-btn .material-icons {
+                font-size: 1rem;
+                width: 1rem;
+                height: 1rem;
+            }
+            .cs-add-btn:hover {
+                color: var(--bh-hi);
+                border-color: var(--bh-ring);
+                background: var(--accent-sun-bg);
+            }
+            .cs-add-btn:focus-visible {
+                outline: none;
+                box-shadow: 0 0 0 2px var(--focus-ring);
+            }
+            .cs-val-summary {
+                font-size: var(--fs-xs);
+                color: var(--tomato-11);
+                line-height: 1.5;
+                margin-top: 0.7rem;
+                border-left: 2px solid var(--tomato-9);
+                padding: 0.45rem 0.65rem;
+                background: rgba(229, 77, 46, 0.07);
+                display: none;
+            }
+            .cs-val-summary.show {
+                display: block;
+            }
+            .cs-unknown-body {
+                display: flex;
+                gap: 0.75rem;
+                align-items: flex-start;
+                padding: 1rem;
+            }
+            .cs-unknown-title {
+                font-size: var(--fs-base);
+                font-weight: 500;
+                margin-bottom: 0.2rem;
+            }
+            .cs-unknown-desc {
+                font-size: var(--fs-sm);
+                color: var(--muted);
+                line-height: 1.6;
+                max-width: 46rem;
+            }
+            .cs-raw-wrap {
+                margin-top: 1.8rem;
+            }
+            .cs-raw {
+                border: 1px solid var(--bd);
+                background: var(--sf);
+            }
+            .cs-raw[open] {
+                border-color: var(--bd2);
+            }
+            .cs-raw-summary {
+                display: flex;
+                align-items: center;
+                gap: 0.7rem;
+                padding: 0.8rem 0.95rem;
+                cursor: pointer;
+                list-style: none;
+                user-select: none;
+                transition: background var(--tr);
+            }
+            .cs-raw-summary::-webkit-details-marker {
+                display: none;
+            }
+            .cs-raw-summary:hover {
+                background: var(--sf2);
+            }
+            .cs-raw-summary:focus-visible {
+                outline: none;
+                box-shadow: inset 0 0 0 2px var(--focus-ring);
+            }
+            .cs-raw-chevron {
+                color: var(--muted);
+                transition: transform 0.16s ease;
+                flex: none;
+            }
+            .cs-raw[open] .cs-raw-chevron {
+                transform: rotate(90deg);
+                color: var(--bh-hi);
+            }
+            .cs-raw-ic {
+                color: var(--lo);
+                flex: none;
+            }
+            .cs-raw-titles {
+                display: flex;
+                flex-direction: column;
+                gap: 0.12rem;
+                min-width: 0;
+                flex: 1;
+            }
+            .cs-raw-title {
+                font-size: var(--fs-sm);
+                font-weight: 500;
+                color: var(--text);
+            }
+            .cs-raw-sub {
+                font-size: var(--fs-xs);
+                color: var(--muted);
+                line-height: 1.45;
+            }
+            .cs-raw-badge {
+                font-size: var(--fs-xs);
+                font-family: var(--mono);
+                text-transform: uppercase;
+                letter-spacing: 0.06em;
+                padding: 0.16rem 0.42rem;
+                border: 1px solid rgba(255, 172, 28, 0.32);
+                color: var(--bh-hi);
+                background: var(--accent-sun-bg);
+                flex: none;
+            }
+            .cs-raw-body {
+                padding: 0 0.95rem 1rem;
+                border-top: 1px solid var(--slate-4);
+            }
+            .cs-raw-body .cfg-note {
+                margin-top: 0.75rem;
+                margin-bottom: 0.6rem;
+                max-width: 64rem;
+            }
+            .cs-raw-body textarea.cfg {
+                width: 100%;
+            }
+            .cs-raw-actions {
+                display: flex;
+                align-items: center;
+                gap: 0.65rem;
+                flex-wrap: wrap;
+                margin-top: 0.65rem;
+            }
+            .cs-raw-msg {
+                margin-top: 0;
+                min-height: 1.1em;
+            }
+            .cs-tooltip {
+                position: fixed;
+                z-index: 1400;
+                max-width: min(340px, calc(100vw - 16px));
+                padding: 0.62rem 0.72rem;
+                background: linear-gradient(
+                    180deg,
+                    var(--slate-3),
+                    var(--slate-2)
+                );
+                color: var(--slate-12);
+                border: 1px solid rgba(255, 172, 28, 0.38);
+                border-left: 2px solid var(--bh-hi);
+                box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6);
+                font-family: var(--sans);
+                font-size: var(--fs-xs);
+                line-height: 1.55;
+                pointer-events: none;
+                animation: fadeIn 0.12s ease;
+            }
+            .cs-tooltip[hidden] {
+                display: none;
+            }
+            .cs-raw-wrap .actions {
+                margin-top: 0;
+            }
+            @media (max-width: 768px) {
+                .cs-field {
+                    grid-template-columns: minmax(0, 1fr);
+                    gap: 0.55rem;
+                    padding: 0.85rem 0;
+                }
+                .cs-notes-info {
+                    padding: 0.85rem 0;
+                }
+                .cs-section-head {
+                    padding: 0.8rem 0.85rem 0.75rem;
+                }
+                .cs-section-body {
+                    padding: 0.05rem 0.85rem 0.25rem;
+                }
+                .cs-section-body.cs-shares-body {
+                    padding: 0.85rem 0.85rem 0.9rem;
+                }
+                .cs-hint {
+                    max-width: none;
+                }
+                .cs-field-control > .cs-input,
+                .cs-field-control > .cs-select {
+                    max-width: none;
+                }
+                .cs-raw-summary {
+                    flex-wrap: wrap;
+                    gap: 0.45rem;
+                    padding: 0.75rem 0.85rem;
+                }
+                .cs-raw-badge {
+                    margin-left: 1.75rem;
+                }
+                .cs-raw-body {
+                    padding: 0 0.85rem 0.9rem;
+                }
+                .cs-raw-wrap {
+                    margin-top: 1.35rem;
+                }
+                .cs-chip-add .cs-mini-btn {
+                    padding: 0.3rem 0.55rem;
+                }
+                .cs-shares-foot .cs-add-btn {
+                    width: 100%;
+                    justify-content: center;
+                }
+            }
+            @media (max-width: 640px) {
+                .cs-seg {
+                    grid-template-columns: minmax(0, 1fr);
+                }
+                .cs-share-grid {
+                    grid-template-columns: minmax(0, 1fr);
+                }
+                .cs-vfield.cs-span-2 {
+                    grid-column: auto;
+                }
+                .cs-share-head .cs-mini-btn {
+                    padding: 0.3rem 0.5rem;
+                }
+            }
+            @media (pointer: coarse) {
+                .cs-tip-btn {
+                    width: 34px;
+                    height: 34px;
+                }
+            }
+
             /* Security panels */
             .sec-panel-title {
                 font-size: var(--fs-base);
@@ -1897,6 +2875,8 @@
             </div>
         </div>
 
+        <div id="cs-tooltip" class="cs-tooltip" role="tooltip" hidden></div>
+
         <script>
             let TOKEN = "",
                 es = null,
@@ -2831,6 +3811,1935 @@ ${
         )
         .join("")}`;
             }
+            /* ── App settings (schema-driven visual config + live TOML) ── */
+            const CS_TIPS = {
+                filesync: {
+                    mode: "Controls how Filesync runs. Server mode listens for mutually authenticated TLS 1.3 clients and serves the shares configured in the framework. Client mode connects to a remote Filesync server for each entry in Shares and keeps the listed local folders in sync. Save to persist; restart Filesync to apply.",
+                    bind_addr: "host:port the Filesync server listens on. Use 0.0.0.0:7878 to accept connections on all interfaces, or 127.0.0.1:7878 for localhost only. Required in server mode and ignored in client mode. Save to persist; restart Filesync to apply.",
+                    exclude_patterns: "Glob patterns matched against each file's relative path using forward slashes. * matches any characters except '/', ** matches across directories, and ? matches a single character. If any pattern matches, the path is skipped. Patterns are OR-combined with exclude_regex rules and applied after built-in ignores such as .git, .DS_Store, and .bh_filesync. Save to persist; restart Filesync to apply.",
+                    exclude_regex: "Rust regular expressions matched against each relative path (forward-slash separators). Any match skips the path. OR-combined with glob exclude_patterns rules. Examples: .*\\.(tmp|bak)$ excludes temporary and backup files; ^private/ excludes everything under private/. Save to persist; restart Filesync to apply.",
+                    trash_expiry_days: "Deleted files are first moved to .bh_filesync/trash inside the share. When auto-purge is on, a positive number of days automatically purges trash entries older than that many days. When off (or 0/unset), trashed files are kept forever for manual purge. Save to persist; restart Filesync to apply.",
+                    full_scan_interval_secs: "How often, in seconds, Filesync performs a full directory rescan to catch changes missed by live file watching. Leave blank or set 0 to use the built-in default of 3600 seconds (1 hour). Save to persist; restart Filesync to apply.",
+                    "share.name": "Unique label for this client share: 1-64 characters. It cannot contain '/', '\\', '..', or control characters, and it cannot start with a dot. Names are compared case-insensitively. This label identifies the share in local state and logs.",
+                    "share.server_addr": "Address of the remote Filesync server for this share, as host:port — for example 192.168.1.10:7878. The server must be running in server mode and have a share available to bind to this client.",
+                    "share.local": "Absolute path to the local directory to sync. It must be an existing real directory (not a symlink), must not be inside .bh_filesync, and must not overlap another share's local folder. Sync state is kept under .bh_filesync inside this folder.",
+                    "share.share_id": "Cached server share ID. Normally leave this empty: after the first successful bind, the server's share ID is written back here automatically. Set it only when you want to pin this entry to a known server share ID.",
+                    "share.adopt": "Explicitly adopt an existing local folder whose .bh_filesync marker is missing or does not match the server share. Adopting quarantines the stale local sync state and binds the server share to this folder. Only enable this deliberately — it changes how existing local state is treated.",
+                },
+                filebrowser: {
+                    root: "Directory served by File Browser. When empty, it falls back to the legacy [apps.filesync].root setting and then to the first configured [[shares]] path. It must be an absolute real directory; symlinks are rejected, and the directory is created on startup if missing. Save to persist; restart File Browser to apply.",
+                    max_upload_mb: "Maximum size of a single upload in MiB (1 MiB = 1,048,576 bytes; the backend multiplies this value by 1024 * 1024). The default is 200 MiB (209,715,200 bytes). Larger uploads are rejected. Save to persist; restart File Browser to apply.",
+                    allow_delete: "Whether deleting files and folders through the File Browser UI and API is allowed. When off, delete requests are rejected. When on, deleted items are moved to the trash when trash support is available. Save to persist; restart File Browser to apply.",
+                },
+                notes: {
+                    mode: "Where Notes stores its content. Cloud keeps all notes in a single notes.json file on the server next to config.toml — no share or share permissions are needed. Share stores .md notes in a folder inside a chosen share and uses that share's permissions. Save to persist; restart Notes to apply.",
+                    share_id: "Share that stores the .md notes when Storage mode is Share. Only used in Share mode — Cloud mode ignores this value and keeps all notes in notes.json next to the server config. Save to persist; restart Notes to apply.",
+                    folder: "Relative folder inside the selected share where .md notes are stored when Storage mode is Share. Cloud mode ignores this value. Defaults to Notes; an empty value stores notes in the share root. Leading slashes, '..' segments, and .bh_filesync are not allowed. Save to persist; restart Notes to apply.",
+                    max_note_bytes: "Maximum size of a single note write in bytes, in both Cloud and Share storage modes. Leave blank to use the built-in default of 1,000,000 bytes (about 0.95 MiB). Larger writes are rejected. Save to persist; restart Notes to apply.",
+                },
+            };
+
+            const CS_SCHEMAS = {
+                filesync: {
+                    kind: "filesync",
+                    knownKeys: [
+                        "mode",
+                        "bind_addr",
+                        "shares",
+                        "exclude_patterns",
+                        "exclude_regex",
+                        "trash_expiry_days",
+                        "full_scan_interval_secs",
+                    ],
+                    init: csInitFilesync,
+                    render: csRenderFilesync,
+                    validate: csValidateFilesync,
+                    serialize: csSerializeFilesync,
+                    hints: csHintsFilesync,
+                },
+                filebrowser: {
+                    kind: "filebrowser",
+                    knownKeys: ["root", "max_upload_mb", "allow_delete"],
+                    init: csInitFilebrowser,
+                    render: csRenderFilebrowser,
+                    validate: csValidateFilebrowser,
+                    serialize: csSerializeFilebrowser,
+                    hints: csHintsFilebrowser,
+                },
+                notes: {
+                    kind: "notes",
+                    knownKeys: ["share_id", "folder", "max_note_bytes"],
+                    init: csInitNotes,
+                    render: csRenderNotes,
+                    validate: csValidateNotes,
+                    serialize: csSerializeNotes,
+                    hints: csHintsNotes,
+                },
+            };
+
+            let cfgStates = {};
+            let csSharesCache = null;
+            let csSharesPromise = null;
+            const csFoldersCache = Object.create(null);
+            const csFoldersPending = Object.create(null);
+            let csTipCurrent = null;
+            let csTipPinned = null;
+
+            function csDomId(app, key) {
+                return (
+                    "cs-" +
+                    app +
+                    "-" +
+                    String(key).replace(/[^a-zA-Z0-9_-]/g, "-")
+                );
+            }
+            function csTipId(app, key) {
+                return (
+                    "cs-tip-" +
+                    app +
+                    "-" +
+                    String(key).replace(/[^a-zA-Z0-9_-]/g, "-")
+                );
+            }
+            function csTipDefsHtml(app) {
+                const tips = CS_TIPS[app] || {};
+                return (
+                    `<div class="cs-tip-defs">` +
+                    Object.keys(tips)
+                        .map(
+                            (k) =>
+                                `<span id="${escAttr(csTipId(app, k))}">${esc(tips[k])}</span>`,
+                        )
+                        .join("") +
+                    `</div>`
+                );
+            }
+            function csTipBtn(app, tipKey, label) {
+                const id = csTipId(app, tipKey);
+                return `<button type="button" class="cs-tip-btn" data-cs-tip-btn="1" aria-label="Details: ${escAttr(label)}" aria-describedby="${escAttr(id)}" aria-expanded="false"><span class="material-icons" aria-hidden="true">info</span></button>`;
+            }
+            function csFieldHtml(app, opts) {
+                const baseId = csDomId(app, opts.idKey || opts.key);
+                const tipId = csTipId(app, opts.tip || opts.key);
+                const labelEl = opts.labelSpan
+                    ? `<span class="cs-label" id="${escAttr(baseId)}-label">${esc(opts.label)}</span>`
+                    : `<label class="cs-label" for="${escAttr(opts.labelFor || baseId)}">${esc(opts.label)}</label>`;
+                const labelRow = `<div class="cs-label-row cs-tip-anchor" data-cs-tip-anchor="${escAttr(tipId)}">${labelEl}${csTipBtn(app, opts.tip || opts.key, opts.label)}</div>`;
+                const keyEl = `<div class="cs-key">${esc(opts.key)}</div>`;
+                const hintEl = opts.hintHtml
+                    ? `<div class="cs-hint" id="${escAttr(baseId)}-hint">${opts.hintHtml}</div>`
+                    : "";
+                const errEl = `<div class="cs-err" id="${escAttr(baseId)}-err" data-cs-err="${escAttr(opts.errorKey || opts.key)}" aria-live="polite"></div>`;
+                if (opts.vfield) {
+                    return `<div class="cs-vfield ${opts.fieldClass || ""}">${labelRow}${keyEl}${hintEl}<div class="cs-vfield-control">${opts.control}</div>${errEl}</div>`;
+                }
+                return `<div class="cs-field ${opts.fieldClass || ""}"><div class="cs-field-label">${labelRow}${keyEl}${hintEl}</div><div class="cs-field-control">${opts.control}${errEl}</div></div>`;
+            }
+
+            function csCloneJson(v) {
+                try {
+                    return v === undefined ? null : JSON.parse(JSON.stringify(v));
+                } catch (_) {
+                    return null;
+                }
+            }
+            function csIsPlainObject(v) {
+                return !!v && typeof v === "object" && !Array.isArray(v);
+            }
+            function csTrimmed(v) {
+                return String(v == null ? "" : v).trim();
+            }
+
+            function csInitFilesync(cfg) {
+                const mode = cfg.mode === "client" ? "client" : "server";
+                const shares = Array.isArray(cfg.shares)
+                    ? cfg.shares
+                          .filter(
+                              (s) =>
+                                  s && typeof s === "object" && !Array.isArray(s),
+                          )
+                          .map((s) => ({
+                              name: s.name != null ? String(s.name) : "",
+                              server_addr:
+                                  s.server_addr != null
+                                      ? String(s.server_addr)
+                                      : "",
+                              local: s.local != null ? String(s.local) : "",
+                              share_id:
+                                  s.share_id != null ? String(s.share_id) : "",
+                              adopt: !!s.adopt,
+                          }))
+                    : [];
+                const arr = (v) =>
+                    Array.isArray(v)
+                        ? v.filter(
+                              (x) =>
+                                  typeof x === "string" ||
+                                  typeof x === "number",
+                          ).map(String)
+                        : [];
+                let trashOn = false;
+                let trashDays = "";
+                if (
+                    typeof cfg.trash_expiry_days === "number" &&
+                    Number.isFinite(cfg.trash_expiry_days) &&
+                    cfg.trash_expiry_days > 0
+                ) {
+                    trashOn = true;
+                    trashDays = String(cfg.trash_expiry_days);
+                }
+                return {
+                    mode,
+                    bind_addr:
+                        typeof cfg.bind_addr === "string" ? cfg.bind_addr : "",
+                    shares,
+                    exclude_patterns: arr(cfg.exclude_patterns),
+                    exclude_regex: arr(cfg.exclude_regex),
+                    trashOn,
+                    trash_expiry_days: trashDays,
+                    full_scan_interval_secs:
+                        cfg.full_scan_interval_secs != null
+                            ? String(cfg.full_scan_interval_secs)
+                            : "",
+                };
+            }
+            function csInitFilebrowser(cfg) {
+                return {
+                    root: typeof cfg.root === "string" ? cfg.root : "",
+                    max_upload_mb:
+                        cfg.max_upload_mb != null
+                            ? String(cfg.max_upload_mb)
+                            : "200",
+                    allow_delete:
+                        typeof cfg.allow_delete === "boolean"
+                            ? cfg.allow_delete
+                            : true,
+                };
+            }
+            function csInitNotes(cfg) {
+                const shareId =
+                    typeof cfg.share_id === "string" ? cfg.share_id : "";
+                return {
+                    mode: csTrimmed(shareId) ? "share" : "cloud",
+                    share_id: shareId,
+                    folder:
+                        typeof cfg.folder === "string" ? cfg.folder : "Notes",
+                    max_note_bytes:
+                        cfg.max_note_bytes != null
+                            ? String(cfg.max_note_bytes)
+                            : "",
+                };
+            }
+
+            function csInitState(info) {
+                const app = info.name;
+                const schema = Object.prototype.hasOwnProperty.call(
+                    CS_SCHEMAS,
+                    app,
+                )
+                    ? CS_SCHEMAS[app]
+                    : null;
+                const prev = cfgStates[app];
+                const rawOpen =
+                    prev && typeof prev.rawOpen === "boolean"
+                        ? prev.rawOpen
+                        : !schema;
+                let cfg = info.config_json;
+                if (typeof cfg === "string") {
+                    try {
+                        cfg = JSON.parse(cfg);
+                    } catch (_) {
+                        cfg = null;
+                    }
+                }
+                const missing =
+                    !cfg || typeof cfg !== "object" || Array.isArray(cfg);
+                if (missing) cfg = {};
+                const st = {
+                    app,
+                    schema,
+                    rawOpen,
+                    rawDirty: false,
+                    configJsonMissing: missing,
+                    extra: {},
+                    sharesLoading: false,
+                    sharesUnavailable: false,
+                    foldersLoading: false,
+                    foldersError: "",
+                    foldersShareId: "",
+                };
+                if (schema) {
+                    const known = new Set(schema.knownKeys);
+                    for (const k of Object.keys(cfg)) {
+                        if (!known.has(k)) st.extra[k] = csCloneJson(cfg[k]);
+                    }
+                    Object.assign(st, schema.init(cfg));
+                }
+                return st;
+            }
+
+            function csChipItemsHtml(app, field, emptyText) {
+                const st = cfgStates[app];
+                const arr =
+                    st && Array.isArray(st[field]) ? st[field] : [];
+                if (!arr.length) {
+                    return `<div class="cs-chip-empty">${esc(emptyText)}</div>`;
+                }
+                const kindLabel = field === "exclude_regex" ? "regex" : "pattern";
+                return arr
+                    .map((val, i) => {
+                        const preview =
+                            val.length > 28 ? val.slice(0, 28) + "…" : val;
+                        return `<span class="cs-chip" role="listitem"><span class="cs-chip-text">${esc(val)}</span><button type="button" class="cs-chip-remove" data-cs-chip-remove="${field}" data-cs-chip-index="${i}" aria-label="Remove ${kindLabel} ${i + 1}: ${escAttr(preview)}"><span class="material-icons" aria-hidden="true">close</span></button></span>`;
+                    })
+                    .join("");
+            }
+            function csChipEditorHtml(app, field, opts) {
+                const baseId = csDomId(app, field);
+                const describedBy = `${baseId}-hint ${baseId}-err ${csTipId(app, opts.tipKey)}`;
+                return `<div class="cs-chip-editor${opts.regex ? " regex" : ""}" data-cs-chip-field="${field}">
+                    <div class="cs-chip-list" data-cs-chip-list="${field}" role="list" aria-label="${escAttr(opts.listLabel)}">${csChipItemsHtml(app, field, opts.emptyText)}</div>
+                    <div class="cs-chip-add">
+                        <input class="cs-input mono cs-chip-input" type="text" id="${escAttr(baseId)}-add" data-cs-chip-input="${field}" placeholder="${escAttr(opts.placeholder)}" spellcheck="false" autocomplete="off" aria-label="${escAttr(opts.inputLabel)}" aria-describedby="${escAttr(describedBy)}">
+                        <button class="cs-mini-btn" type="button" data-cs-chip-add="${field}"><span class="material-icons" aria-hidden="true">add</span>Add</button>
+                    </div>
+                </div>`;
+            }
+            function csShareCardHtml(app, s, i) {
+                const n = i + 1;
+                const errKey = (f) => `shares.${i}.${f}`;
+                const base = (f) => csDomId(app, `share-${i}-${f}`);
+                const described = (f, tipKey) =>
+                    `${base(f)}-hint ${base(f)}-err ${csTipId(app, tipKey)}`;
+                const nameField = csFieldHtml(app, {
+                    key: "name",
+                    idKey: `share-${i}-name`,
+                    label: "Share name",
+                    tip: "share.name",
+                    vfield: true,
+                    hintHtml:
+                        "Unique label (1-64 chars). No slashes, '..', or leading dot.",
+                    errorKey: errKey("name"),
+                    control: `<input class="cs-input mono" type="text" id="${base("name")}" data-cs-share-field="name" data-cs-share-index="${i}" data-cs-error-key="${errKey("name")}" value="${escAttr(s.name)}" placeholder="Docs" spellcheck="false" autocomplete="off" aria-describedby="${escAttr(described("name", "share.name"))}">`,
+                });
+                const serverField = csFieldHtml(app, {
+                    key: "server_addr",
+                    idKey: `share-${i}-server_addr`,
+                    label: "Server address",
+                    tip: "share.server_addr",
+                    vfield: true,
+                    hintHtml: "Remote host:port, e.g. 192.168.1.10:7878.",
+                    errorKey: errKey("server_addr"),
+                    control: `<input class="cs-input mono" type="text" id="${base("server_addr")}" data-cs-share-field="server_addr" data-cs-share-index="${i}" data-cs-error-key="${errKey("server_addr")}" value="${escAttr(s.server_addr)}" placeholder="192.168.1.10:7878" spellcheck="false" autocomplete="off" aria-describedby="${escAttr(described("server_addr", "share.server_addr"))}">`,
+                });
+                const localField = csFieldHtml(app, {
+                    key: "local",
+                    idKey: `share-${i}-local`,
+                    label: "Local folder",
+                    tip: "share.local",
+                    vfield: true,
+                    fieldClass: "cs-span-2",
+                    hintHtml:
+                        "Absolute local directory path. Must not overlap another share.",
+                    errorKey: errKey("local"),
+                    control: `<input class="cs-input mono" type="text" id="${base("local")}" data-cs-share-field="local" data-cs-share-index="${i}" data-cs-error-key="${errKey("local")}" value="${escAttr(s.local)}" placeholder="/home/alice/cloud" spellcheck="false" autocomplete="off" aria-describedby="${escAttr(described("local", "share.local"))}">`,
+                });
+                const shareIdField = csFieldHtml(app, {
+                    key: "share_id",
+                    idKey: `share-${i}-share_id`,
+                    label: "Share ID (cached)",
+                    tip: "share.share_id",
+                    vfield: true,
+                    hintHtml:
+                        "Normally leave empty. The server share ID is cached after the first bind.",
+                    errorKey: errKey("share_id"),
+                    control: `<input class="cs-input mono" type="text" id="${base("share_id")}" data-cs-share-field="share_id" data-cs-share-index="${i}" data-cs-error-key="${errKey("share_id")}" value="${escAttr(s.share_id)}" placeholder="Auto-filled after first bind" spellcheck="false" autocomplete="off" aria-describedby="${escAttr(described("share_id", "share.share_id"))}">`,
+                });
+                const adoptField = csFieldHtml(app, {
+                    key: "adopt",
+                    idKey: `share-${i}-adopt`,
+                    label: "Adopt existing folder",
+                    tip: "share.adopt",
+                    vfield: true,
+                    hintHtml:
+                        "Only enable deliberately — quarantines stale local sync state and adopts the folder.",
+                    errorKey: errKey("adopt"),
+                    control: `<label class="cs-switch"><input class="cs-sr" type="checkbox" id="${base("adopt")}" data-cs-share-adopt="1" data-cs-share-index="${i}" data-cs-error-key="${errKey("adopt")}" ${s.adopt ? "checked" : ""} data-cs-on="On — adopt on bind" data-cs-off="Off" aria-label="Adopt local folder for share ${n}" aria-describedby="${escAttr(described("adopt", "share.adopt"))}"><span class="cs-switch-track" aria-hidden="true"><span class="cs-switch-thumb"></span></span><span class="cs-switch-state">${s.adopt ? "On — adopt on bind" : "Off"}</span></label>`,
+                });
+                return `<div class="cs-share-card" data-cs-share-card="${i}">
+                    <div class="cs-share-head">
+                        <div class="cs-share-title"><span class="material-icons" aria-hidden="true">folder_shared</span>Share <span class="cs-share-hash">#${n}</span></div>
+                        <button type="button" class="cs-mini-btn danger" data-cs-remove-share="${i}" aria-label="Remove share ${n}"><span class="material-icons" aria-hidden="true">delete_outline</span>Remove</button>
+                    </div>
+                    <div class="cs-share-grid">${nameField}${serverField}${localField}${shareIdField}${adoptField}</div>
+                </div>`;
+            }
+            function csSharesInnerHtml(app, st) {
+                if (!st.shares || !st.shares.length) {
+                    return `<div class="cs-shares-empty"><span class="material-icons" aria-hidden="true">folder_off</span><div><div class="cs-shares-empty-title">No client shares yet</div><div class="cs-shares-empty-desc">Add a share to sync a folder from a remote Filesync server. You can add more than one.</div></div></div>`;
+                }
+                return st.shares
+                    .map((s, i) => csShareCardHtml(app, s, i))
+                    .join("");
+            }
+
+            function csRenderFilesync(app, st) {
+                const base = (k) => csDomId(app, k);
+                const modeHint = `Server listens for approved TLS clients and serves configured shares. Client connects to a remote server and syncs the listed local folders.`;
+                const modeControl = `<div class="cs-seg" role="radiogroup" aria-labelledby="${base("mode")}-label" aria-describedby="${base("mode")}-hint ${base("mode")}-err ${csTipId(app, "mode")}">
+                    <label class="cs-seg-card">
+                        <input class="cs-sr" type="radio" name="cs-mode-${escAttr(app)}" value="server" data-cs-mode="1" data-cs-error-key="mode" ${st.mode === "server" ? "checked" : ""}>
+                        <span class="cs-seg-inner"><span class="cs-seg-ic"><span class="material-icons" aria-hidden="true">dns</span></span><span class="cs-seg-body"><span class="cs-seg-title">Server</span><span class="cs-seg-desc">Listen for approved clients and serve shares.</span></span><span class="material-icons cs-seg-mark" aria-hidden="true">check_circle</span></span>
+                    </label>
+                    <label class="cs-seg-card">
+                        <input class="cs-sr" type="radio" name="cs-mode-${escAttr(app)}" value="client" data-cs-mode="1" data-cs-error-key="mode" ${st.mode === "client" ? "checked" : ""}>
+                        <span class="cs-seg-inner"><span class="cs-seg-ic"><span class="material-icons" aria-hidden="true">sync_alt</span></span><span class="cs-seg-body"><span class="cs-seg-title">Client</span><span class="cs-seg-desc">Connect to a remote server and sync listed folders.</span></span><span class="material-icons cs-seg-mark" aria-hidden="true">check_circle</span></span>
+                    </label>
+                </div>`;
+                const bindField = csFieldHtml(app, {
+                    key: "bind_addr",
+                    label: "Listen address",
+                    tip: "bind_addr",
+                    hintHtml:
+                        "Server mode only. Use <span class=\"mono\">0.0.0.0:7878</span> for all interfaces or <span class=\"mono\">127.0.0.1:7878</span> for localhost.",
+                    control: `<input class="cs-input mono" type="text" id="${base("bind_addr")}" data-cs-field="bind_addr" data-cs-error-key="bind_addr" value="${escAttr(st.bind_addr)}" placeholder="0.0.0.0:7878" spellcheck="false" autocomplete="off" inputmode="url" aria-describedby="${base("bind_addr")}-hint ${base("bind_addr")}-err ${csTipId(app, "bind_addr")}">`,
+                });
+                const patternsField = csFieldHtml(app, {
+                    key: "exclude_patterns",
+                    label: "Exclude patterns",
+                    tip: "exclude_patterns",
+                    labelFor: `${base("exclude_patterns")}-add`,
+                    hintHtml:
+                        "<span class=\"mono\">*</span> within a folder, <span class=\"mono\">**</span> across folders, <span class=\"mono\">?</span> one character. Any match skips the path.",
+                    control: csChipEditorHtml(app, "exclude_patterns", {
+                        tipKey: "exclude_patterns",
+                        regex: false,
+                        placeholder: "e.g. **/node_modules/** or *.log",
+                        inputLabel: "Add glob pattern",
+                        listLabel: "Excluded glob patterns",
+                        emptyText: "No glob patterns — nothing excluded by glob.",
+                    }),
+                });
+                const regexField = csFieldHtml(app, {
+                    key: "exclude_regex",
+                    label: "Exclude regexes",
+                    tip: "exclude_regex",
+                    labelFor: `${base("exclude_regex")}-add`,
+                    hintHtml:
+                        "Rust regexes matched against the relative path. OR-combined with glob patterns.",
+                    control: csChipEditorHtml(app, "exclude_regex", {
+                        tipKey: "exclude_regex",
+                        regex: true,
+                        placeholder: "e.g. .*\\.(tmp|bak)$ or ^private/",
+                        inputLabel: "Add regex pattern",
+                        listLabel: "Excluded regex patterns",
+                        emptyText: "No regex patterns — nothing excluded by regex.",
+                    }),
+                });
+                const trashSwitch = `<label class="cs-switch"><input class="cs-sr" type="checkbox" id="${base("trash_expiry_days")}-switch" data-cs-trash-toggle="1" ${st.trashOn ? "checked" : ""} data-cs-on="Auto-purge on" data-cs-off="Keep forever" aria-label="Auto-purge trashed files" aria-describedby="${base("trash_expiry_days")}-hint ${base("trash_expiry_days")}-err ${csTipId(app, "trash_expiry_days")}"><span class="cs-switch-track" aria-hidden="true"><span class="cs-switch-thumb"></span></span><span class="cs-switch-state">${st.trashOn ? "Auto-purge on" : "Keep forever"}</span></label>`;
+                const trashRow = `<div class="cs-inline-row${st.trashOn ? "" : " is-disabled"}" data-cs-inline-row="trash"><label class="cs-inline-label" for="${base("trash_expiry_days")}">Purge trash older than</label><div class="cs-unit-wrap"><input class="cs-input mono" type="number" min="1" step="1" inputmode="numeric" id="${base("trash_expiry_days")}" data-cs-field="trash_expiry_days" data-cs-error-key="trash_expiry_days" value="${escAttr(st.trash_expiry_days)}" placeholder="30" ${st.trashOn ? "" : "disabled"} aria-describedby="${base("trash_expiry_days")}-hint ${base("trash_expiry_days")}-err ${csTipId(app, "trash_expiry_days")}"><span class="cs-unit">days</span></div></div>`;
+                const trashField = csFieldHtml(app, {
+                    key: "trash_expiry_days",
+                    label: "Auto-purge trashed files",
+                    tip: "trash_expiry_days",
+                    hintHtml:
+                        "Off keeps trashed files forever. On automatically purges trash older than the chosen number of days.",
+                    control: `${trashSwitch}${trashRow}`,
+                });
+                const scanField = csFieldHtml(app, {
+                    key: "full_scan_interval_secs",
+                    label: "Full scan interval",
+                    tip: "full_scan_interval_secs",
+                    hintHtml:
+                        "How often to rescan the full directory tree to catch changes missed by live watching. Blank uses the default; 0 also falls back to it.",
+                    control: `<div class="cs-unit-wrap"><input class="cs-input mono" type="number" min="0" step="1" inputmode="numeric" id="${base("full_scan_interval_secs")}" data-cs-field="full_scan_interval_secs" data-cs-error-key="full_scan_interval_secs" value="${escAttr(st.full_scan_interval_secs)}" placeholder="3600" aria-describedby="${base("full_scan_interval_secs")}-hint ${base("full_scan_interval_secs")}-err ${csTipId(app, "full_scan_interval_secs")}"><span class="cs-unit">seconds</span></div><div class="cs-live-hint" data-cs-hint="full_scan_interval_secs"></div>`,
+                });
+                return `<form class="cs-form" id="cs-form-${escAttr(app)}" data-cs-app="${escAttr(app)}" autocomplete="off" onsubmit="return false;">
+                    ${csTipDefsHtml(app)}
+                    <section class="cs-section">
+                        <div class="cs-section-head"><div class="cs-sec-ic"><span class="material-icons" aria-hidden="true">settings_ethernet</span></div><div><div class="cs-sec-title">Connection</div><div class="cs-sec-desc">Choose how Filesync runs. Server mode listens for approved TLS clients; client mode syncs folders from a remote server.</div></div></div>
+                        <div class="cs-section-body">
+                            ${csFieldHtml(app, { key: "mode", label: "Mode", tip: "mode", labelSpan: true, hintHtml: modeHint, control: modeControl })}
+                            <div class="cs-group" data-cs-server-only ${st.mode === "server" ? "" : "hidden"}>${bindField}</div>
+                        </div>
+                    </section>
+                    <section class="cs-section" data-cs-client-only ${st.mode === "client" ? "" : "hidden"}>
+                        <div class="cs-section-head"><div class="cs-sec-ic"><span class="material-icons" aria-hidden="true">folder_shared</span></div><div><div class="cs-sec-title">Client shares</div><div class="cs-sec-desc">Folders synced from a remote Filesync server while in client mode. Each share keeps its own .bh_filesync state and sync thread.</div></div></div>
+                        <div class="cs-section-body cs-shares-body">
+                            <div class="cs-shares-list" data-cs-shares-list>${csSharesInnerHtml(app, st)}</div>
+                            <div class="cs-shares-foot"><button type="button" class="cs-add-btn" data-cs-add-share="1"><span class="material-icons" aria-hidden="true">add</span>Add share</button><span class="cs-hint">At least one share is required in client mode.</span></div>
+                            <div class="cs-err" id="${base("shares")}-err" data-cs-err="shares" aria-live="polite"></div>
+                        </div>
+                    </section>
+                    <section class="cs-section">
+                        <div class="cs-section-head"><div class="cs-sec-ic"><span class="material-icons" aria-hidden="true">filter_alt</span></div><div><div class="cs-sec-title">Exclusion rules</div><div class="cs-sec-desc">Matching paths are skipped during sync. Glob patterns and Rust regexes are OR-combined and matched against relative paths with forward-slash separators.</div></div></div>
+                        <div class="cs-section-body">${patternsField}${regexField}</div>
+                    </section>
+                    <section class="cs-section">
+                        <div class="cs-section-head"><div class="cs-sec-ic"><span class="material-icons" aria-hidden="true">history</span></div><div><div class="cs-sec-title">Trash &amp; rescanning</div><div class="cs-sec-desc">Control how long deleted files are kept and how often the full directory tree is rescanned for changes missed by live watching.</div></div></div>
+                        <div class="cs-section-body">${trashField}${scanField}</div>
+                    </section>
+                </form>`;
+            }
+
+            function csRenderFilebrowser(app, st) {
+                const base = (k) => csDomId(app, k);
+                const rootField = csFieldHtml(app, {
+                    key: "root",
+                    label: "Root directory",
+                    tip: "root",
+                    hintHtml:
+                        "Optional. Leave empty to use the first share root (falling back to the legacy filesync root).",
+                    control: `<input class="cs-input mono" type="text" id="${base("root")}" data-cs-field="root" data-cs-error-key="root" value="${escAttr(st.root)}" placeholder="Leave empty to use first share root" spellcheck="false" autocomplete="off" aria-describedby="${base("root")}-hint ${base("root")}-err ${csTipId(app, "root")}">`,
+                });
+                const maxField = csFieldHtml(app, {
+                    key: "max_upload_mb",
+                    label: "Max upload size",
+                    tip: "max_upload_mb",
+                    hintHtml:
+                        "Maximum size of a single upload in MiB (1 MiB = 1,048,576 bytes). Blank uses the default of 200 MiB.",
+                    control: `<div class="cs-unit-wrap"><input class="cs-input mono" type="number" min="1" step="1" inputmode="numeric" id="${base("max_upload_mb")}" data-cs-field="max_upload_mb" data-cs-error-key="max_upload_mb" value="${escAttr(st.max_upload_mb)}" placeholder="200" aria-describedby="${base("max_upload_mb")}-hint ${base("max_upload_mb")}-err ${csTipId(app, "max_upload_mb")}"><span class="cs-unit">MiB</span></div><div class="cs-live-hint" data-cs-hint="max_upload_mb"></div>`,
+                });
+                const deleteField = csFieldHtml(app, {
+                    key: "allow_delete",
+                    label: "Allow delete",
+                    tip: "allow_delete",
+                    hintHtml:
+                        "When off, delete requests through the File Browser UI and API are rejected.",
+                    control: `<label class="cs-switch"><input class="cs-sr" type="checkbox" id="${base("allow_delete")}" data-cs-field="allow_delete" data-cs-error-key="allow_delete" ${st.allow_delete ? "checked" : ""} data-cs-on="Allowed" data-cs-off="Blocked" aria-describedby="${base("allow_delete")}-hint ${base("allow_delete")}-err ${csTipId(app, "allow_delete")}"><span class="cs-switch-track" aria-hidden="true"><span class="cs-switch-thumb"></span></span><span class="cs-switch-state">${st.allow_delete ? "Allowed" : "Blocked"}</span></label>`,
+                });
+                return `<form class="cs-form" id="cs-form-${escAttr(app)}" data-cs-app="${escAttr(app)}" autocomplete="off" onsubmit="return false;">
+                    ${csTipDefsHtml(app)}
+                    <section class="cs-section">
+                        <div class="cs-section-head"><div class="cs-sec-ic"><span class="material-icons" aria-hidden="true">folder_open</span></div><div><div class="cs-sec-title">Storage &amp; access</div><div class="cs-sec-desc">Choose which directory File Browser serves and set upload and delete limits.</div></div></div>
+                        <div class="cs-section-body">${rootField}${maxField}${deleteField}</div>
+                    </section>
+                </form>`;
+            }
+
+            function csShareIdControlHtml(app) {
+                const st = cfgStates[app];
+                if (!st) return "";
+                const base = csDomId(app, "share_id");
+                const describedBy = `${base}-hint ${base}-err ${csTipId(app, "share_id")}`;
+                if (st.sharesUnavailable) {
+                    return `<input class="cs-input mono" type="text" id="${base}" data-cs-field="share_id" data-cs-error-key="share_id" value="${escAttr(st.share_id)}" placeholder="Share ID or name" spellcheck="false" autocomplete="off" aria-describedby="${escAttr(describedBy)}"><div class="cs-live-hint">Could not load the share list — enter a share ID or name manually.</div>`;
+                }
+                const shares = Array.isArray(csSharesCache)
+                    ? csSharesCache
+                    : [];
+                let wanted = csTrimmed(st.share_id);
+                if (wanted && shares.length) {
+                    const match =
+                        shares.find(
+                            (sh) => String(sh.id ?? "") === wanted,
+                        ) ||
+                        shares.find(
+                            (sh) => String(sh.name ?? "") === wanted,
+                        );
+                    const matchId = match ? String(match.id ?? "") : "";
+                    if (matchId) {
+                        if (st.share_id !== matchId) st.share_id = matchId;
+                        wanted = matchId;
+                    }
+                }
+                let opts = `<option value="" disabled${wanted ? "" : " selected"}>Select a share…</option>`;
+                let foundSelected = !wanted;
+                for (const sh of shares) {
+                    if (!sh || typeof sh !== "object") continue;
+                    const id = String(sh.id ?? "");
+                    if (!id) continue;
+                    const name = String(sh.name ?? "") || id;
+                    const sel = id === wanted ? " selected" : "";
+                    if (id === wanted) foundSelected = true;
+                    opts += `<option value="${escAttr(id)}"${sel}>${esc(name)}</option>`;
+                }
+                if (!foundSelected && wanted) {
+                    opts += `<option value="${escAttr(wanted)}" selected>${esc(wanted)} (not found in share list)</option>`;
+                }
+                let extra = "";
+                if (csSharesCache === null) {
+                    extra = `<div class="cs-live-hint">Loading available shares…</div>`;
+                } else if (!shares.length) {
+                    extra = `<div class="cs-live-hint">No shares are configured yet. Create a share first, or choose Cloud storage.</div>`;
+                }
+                return `<select class="cs-select mono" id="${base}" data-cs-field="share_id" data-cs-notes-share="1" data-cs-error-key="share_id" aria-describedby="${escAttr(describedBy)}">${opts}</select>${extra}`;
+            }
+            function csRefreshShareControl(app) {
+                const wrap = $("cs-share-wrap-" + app);
+                if (!wrap) return;
+                wrap.innerHTML = csShareIdControlHtml(app);
+            }
+            function csFolderControlHtml(app) {
+                const st = cfgStates[app];
+                if (!st) return "";
+                const base = csDomId(app, "folder");
+                const describedBy = `${base}-hint ${base}-err ${csTipId(app, "folder")}`;
+                const current = csTrimmed(st.folder);
+                const sid = csTrimmed(st.share_id);
+                const attrs = `class="cs-select mono" id="${base}" data-cs-notes-folder="1" data-cs-error-key="folder" aria-describedby="${escAttr(describedBy)}"`;
+                if (!sid) {
+                    return `<select ${attrs} disabled><option value="" selected>Select a share first</option></select>`;
+                }
+                const cacheHas = Object.prototype.hasOwnProperty.call(
+                    csFoldersCache,
+                    sid,
+                );
+                if (!cacheHas) {
+                    const errored =
+                        !!st.foldersError && st.foldersShareId === sid;
+                    let opts = `<option value=""${current === "" ? " selected" : ""}>Share root (/)</option>`;
+                    if (current) {
+                        opts += `<option value="${escAttr(current)}" selected>${esc(current)}</option>`;
+                    }
+                    if (errored) {
+                        return `<select ${attrs}>${opts}</select><div class="cs-live-hint">Could not load folders — ${esc(st.foldersError)}. Keeping current folder.</div>`;
+                    }
+                    return `<select ${attrs} disabled>${opts}</select><div class="cs-live-hint">Loading folders…</div>`;
+                }
+                const folders = Array.isArray(csFoldersCache[sid])
+                    ? csFoldersCache[sid]
+                    : [];
+                let opts = `<option value=""${current === "" ? " selected" : ""}>Share root (/)</option>`;
+                const seen = new Set([""]);
+                for (const f of folders) {
+                    if (!f || typeof f !== "object") continue;
+                    const p = String(f.path == null ? "" : f.path);
+                    if (!p || seen.has(p)) continue;
+                    seen.add(p);
+                    opts += `<option value="${escAttr(p)}"${p === current ? " selected" : ""}>${esc(p)}</option>`;
+                }
+                let extra = "";
+                if (current && !seen.has(current)) {
+                    opts += `<option value="${escAttr(current)}" selected>${esc(current)} (will be created)</option>`;
+                    extra = `<div class="cs-live-hint">“${esc(current)}” is not on this share yet and will be created when notes are stored.</div>`;
+                }
+                return `<select ${attrs}>${opts}</select>${extra}`;
+            }
+            function csRefreshFolderControl(app) {
+                const wrap = $("cs-folders-wrap-" + app);
+                if (!wrap) return;
+                wrap.innerHTML = csFolderControlHtml(app);
+            }
+            function csLoadSharesFor(app) {
+                const st = cfgStates[app];
+                if (
+                    !st ||
+                    !st.schema ||
+                    st.schema.kind !== "notes" ||
+                    csSharesCache ||
+                    st.sharesLoading ||
+                    st.sharesUnavailable
+                ) {
+                    return;
+                }
+                st.sharesLoading = true;
+                if (!csSharesPromise) {
+                    csSharesPromise = api("GET", "/api/core/shares").then(
+                        async (r) => {
+                            if (!r.ok) throw new Error("HTTP " + r.status);
+                            const d = await r.json();
+                            if (!d || !Array.isArray(d.shares)) {
+                                throw new Error("invalid shares response");
+                            }
+                            return d.shares;
+                        },
+                    );
+                }
+                csSharesPromise
+                    .then((shares) => {
+                        csSharesCache = shares;
+                        const cur = cfgStates[app];
+                        if (
+                            cur &&
+                            cur.schema &&
+                            cur.schema.kind === "notes"
+                        ) {
+                            cur.sharesLoading = false;
+                            csRefreshShareControl(app);
+                            csLoadFoldersFor(app);
+                        }
+                    })
+                    .catch((e) => {
+                        console.warn("Failed to load shares", e);
+                        csSharesPromise = null;
+                        const cur = cfgStates[app];
+                        if (
+                            cur &&
+                            cur.schema &&
+                            cur.schema.kind === "notes"
+                        ) {
+                            cur.sharesLoading = false;
+                            cur.sharesUnavailable = true;
+                            csRefreshShareControl(app);
+                            csLoadFoldersFor(app);
+                        }
+                    });
+            }
+            function csLoadFoldersFor(app) {
+                const st = cfgStates[app];
+                if (!st || !st.schema || st.schema.kind !== "notes") return;
+                if (st.mode !== "share") return;
+                const sid = csTrimmed(st.share_id);
+                if (!sid) {
+                    st.foldersLoading = false;
+                    st.foldersError = "";
+                    st.foldersShareId = "";
+                    csRefreshFolderControl(app);
+                    return;
+                }
+                if (csSharesCache === null && !st.sharesUnavailable) {
+                    st.foldersShareId = sid;
+                    st.foldersLoading = true;
+                    st.foldersError = "";
+                    csRefreshFolderControl(app);
+                    return;
+                }
+                if (Object.prototype.hasOwnProperty.call(csFoldersCache, sid)) {
+                    st.foldersShareId = sid;
+                    st.foldersLoading = false;
+                    st.foldersError = "";
+                    csRefreshFolderControl(app);
+                    return;
+                }
+                if (
+                    st.foldersLoading &&
+                    st.foldersShareId === sid &&
+                    csFoldersPending[sid]
+                ) {
+                    csRefreshFolderControl(app);
+                    return;
+                }
+                st.foldersShareId = sid;
+                st.foldersLoading = true;
+                st.foldersError = "";
+                csRefreshFolderControl(app);
+                let promise = csFoldersPending[sid];
+                if (!promise) {
+                    const url =
+                        "/api/core/shares/" +
+                        encodeURIComponent(sid) +
+                        "/folders";
+                    promise = api("GET", url).then(async (r) => {
+                        const d = await r.json().catch(() => ({}));
+                        if (!r.ok) {
+                            throw new Error(
+                                (d && d.error) || "HTTP " + r.status,
+                            );
+                        }
+                        if (!d || !Array.isArray(d.folders)) {
+                            throw new Error("invalid folders response");
+                        }
+                        return d.folders;
+                    });
+                    csFoldersPending[sid] = promise;
+                }
+                promise
+                    .then((folders) => {
+                        csFoldersCache[sid] = folders;
+                        delete csFoldersPending[sid];
+                        const cur = cfgStates[app];
+                        if (
+                            !cur ||
+                            !cur.schema ||
+                            cur.schema.kind !== "notes"
+                        ) {
+                            return;
+                        }
+                        if (
+                            cur.mode !== "share" ||
+                            csTrimmed(cur.share_id) !== sid
+                        ) {
+                            return;
+                        }
+                        cur.foldersShareId = sid;
+                        cur.foldersLoading = false;
+                        cur.foldersError = "";
+                        csRefreshFolderControl(app);
+                    })
+                    .catch((e) => {
+                        delete csFoldersPending[sid];
+                        console.warn("Failed to load share folders", e);
+                        const cur = cfgStates[app];
+                        if (
+                            !cur ||
+                            !cur.schema ||
+                            cur.schema.kind !== "notes"
+                        ) {
+                            return;
+                        }
+                        if (
+                            cur.mode !== "share" ||
+                            csTrimmed(cur.share_id) !== sid
+                        ) {
+                            return;
+                        }
+                        cur.foldersShareId = sid;
+                        cur.foldersLoading = false;
+                        cur.foldersError =
+                            (e && e.message) || "Could not load folders";
+                        csRefreshFolderControl(app);
+                    });
+            }
+
+            function csRenderNotes(app, st) {
+                const base = (k) => csDomId(app, k);
+                const modeControl = `<div class="cs-seg" role="radiogroup" aria-labelledby="${base("mode")}-label" aria-describedby="${base("mode")}-hint ${base("mode")}-err ${csTipId(app, "mode")}">
+                    <label class="cs-seg-card">
+                        <input class="cs-sr" type="radio" name="cs-notes-mode-${escAttr(app)}" value="cloud" data-cs-notes-mode="1" data-cs-error-key="mode" ${st.mode === "cloud" ? "checked" : ""}>
+                        <span class="cs-seg-inner"><span class="cs-seg-ic"><span class="material-icons" aria-hidden="true">cloud</span></span><span class="cs-seg-body"><span class="cs-seg-title">Cloud</span><span class="cs-seg-desc">Keep all notes in notes.json on the server, next to config.toml. No share required.</span></span><span class="material-icons cs-seg-mark" aria-hidden="true">check_circle</span></span>
+                    </label>
+                    <label class="cs-seg-card">
+                        <input class="cs-sr" type="radio" name="cs-notes-mode-${escAttr(app)}" value="share" data-cs-notes-mode="1" data-cs-error-key="mode" ${st.mode === "share" ? "checked" : ""}>
+                        <span class="cs-seg-inner"><span class="cs-seg-ic"><span class="material-icons" aria-hidden="true">folder_shared</span></span><span class="cs-seg-body"><span class="cs-seg-title">Share</span><span class="cs-seg-desc">Store notes in a folder inside a chosen share, using that share's permissions.</span></span><span class="material-icons cs-seg-mark" aria-hidden="true">check_circle</span></span>
+                    </label>
+                </div>`;
+                const modeField = csFieldHtml(app, {
+                    key: "mode",
+                    label: "Storage mode",
+                    tip: "mode",
+                    labelSpan: true,
+                    hintHtml:
+                        "Cloud keeps notes in notes.json next to the server config. Share stores .md files in a folder inside a chosen share.",
+                    control: modeControl,
+                });
+                const shareField = csFieldHtml(app, {
+                    key: "share_id",
+                    label: "Share",
+                    tip: "share_id",
+                    hintHtml:
+                        "Share that stores notes in Share mode. Cloud mode stores all notes in notes.json and ignores this setting.",
+                    control: `<div id="cs-share-wrap-${escAttr(app)}">${csShareIdControlHtml(app)}</div>`,
+                });
+                const folderField = csFieldHtml(app, {
+                    key: "folder",
+                    label: "Notes folder",
+                    tip: "folder",
+                    hintHtml:
+                        "Relative folder inside the selected share. Default is Notes; Share root (/) stores notes directly in the share root.",
+                    control: `<div id="cs-folders-wrap-${escAttr(app)}">${csFolderControlHtml(app)}</div>`,
+                });
+                const maxField = csFieldHtml(app, {
+                    key: "max_note_bytes",
+                    label: "Max note size",
+                    tip: "max_note_bytes",
+                    hintHtml:
+                        "Maximum size of a single note write, in both Cloud and Share modes. Blank uses the default of 1,000,000 bytes (~0.95 MiB).",
+                    control: `<div class="cs-unit-wrap"><input class="cs-input mono" type="number" min="1" step="1" inputmode="numeric" id="${base("max_note_bytes")}" data-cs-field="max_note_bytes" data-cs-error-key="max_note_bytes" value="${escAttr(st.max_note_bytes)}" placeholder="1000000" aria-describedby="${base("max_note_bytes")}-hint ${base("max_note_bytes")}-err ${csTipId(app, "max_note_bytes")}"><span class="cs-unit">bytes</span></div><div class="cs-live-hint" data-cs-hint="max_note_bytes"></div>`,
+                });
+                return `<form class="cs-form" id="cs-form-${escAttr(app)}" data-cs-app="${escAttr(app)}" autocomplete="off" onsubmit="return false;">
+                    ${csTipDefsHtml(app)}
+                    <section class="cs-section">
+                        <div class="cs-section-head"><div class="cs-sec-ic"><span class="material-icons" aria-hidden="true">description</span></div><div><div class="cs-sec-title">Notes storage</div><div class="cs-sec-desc">Choose where notes are stored — a local notes.json file on the server or a folder inside a share — and the maximum size of a single note write.</div></div></div>
+                        <div class="cs-section-body">
+                            ${modeField}
+                            <div class="cs-group" data-cs-notes-cloud-only ${st.mode === "cloud" ? "" : "hidden"}>
+                                <div class="cs-notes-info"><span class="material-icons" aria-hidden="true">info</span><span>All notes are stored in <span class="mono">notes.json</span> next to <span class="mono">config.toml</span> on the server and shared by all users. No share or share permissions are needed.</span></div>
+                            </div>
+                            <div class="cs-group" data-cs-notes-share-only ${st.mode === "share" ? "" : "hidden"}>${shareField}${folderField}</div>
+                            ${maxField}
+                        </div>
+                    </section>
+                </form>`;
+            }
+
+            function csUnknownHtml(app) {
+                return `<div class="cs-section"><div class="cs-unknown-body"><div class="cs-sec-ic"><span class="material-icons" aria-hidden="true">info</span></div><div><div class="cs-unknown-title">No visual settings defined</div><div class="cs-unknown-desc">There is no visual settings schema for “${esc(app)}”. Use the raw TOML configuration editor at the bottom of this page to view or edit its settings.</div></div></div></div>`;
+            }
+
+            /* ── TOML serialization (valid for Rust toml::from_str) ── */
+            function csTomlString(s) {
+                let out = '"';
+                for (const ch of String(s)) {
+                    const code = ch.codePointAt(0);
+                    if (ch === "\\") out += "\\\\";
+                    else if (ch === '"') out += '\\"';
+                    else if (ch === "\n") out += "\\n";
+                    else if (ch === "\r") out += "\\r";
+                    else if (ch === "\t") out += "\\t";
+                    else if (ch === "\b") out += "\\b";
+                    else if (ch === "\f") out += "\\f";
+                    else if (
+                        code < 0x20 ||
+                        code === 0x7f ||
+                        (code >= 0x80 && code <= 0x9f)
+                    )
+                        out += "\\u" + code.toString(16).padStart(4, "0");
+                    else out += ch;
+                }
+                return out + '"';
+            }
+            function csTomlKey(k) {
+                return /^[A-Za-z0-9_-]+$/.test(k) ? k : csTomlString(k);
+            }
+            function csTomlInlineValue(v) {
+                if (typeof v === "string") return csTomlString(v);
+                if (typeof v === "boolean") return v ? "true" : "false";
+                if (typeof v === "number") {
+                    if (!Number.isFinite(v)) return null;
+                    if (Number.isInteger(v)) return String(v === 0 ? 0 : v);
+                    return String(v);
+                }
+                if (Array.isArray(v)) {
+                    const parts = [];
+                    for (const item of v) {
+                        const s = csTomlInlineValue(item);
+                        if (s !== null) parts.push(s);
+                    }
+                    return "[" + parts.join(", ") + "]";
+                }
+                if (csIsPlainObject(v)) {
+                    const entries = [];
+                    for (const [k, val] of Object.entries(v)) {
+                        const s = csTomlInlineValue(val);
+                        if (s !== null)
+                            entries.push(csTomlKey(k) + " = " + s);
+                    }
+                    return "{ " + entries.join(", ") + " }";
+                }
+                return null;
+            }
+            function csTomlArrayLines(arr) {
+                const parts = [];
+                for (const item of arr) {
+                    const s = csTomlInlineValue(item);
+                    if (s !== null) parts.push(s);
+                }
+                if (!parts.length) return "[]";
+                const inline = "[" + parts.join(", ") + "]";
+                if (inline.length <= 76) return inline;
+                return (
+                    "[\n" +
+                    parts
+                        .map(
+                            (p, i) =>
+                                "  " + p + (i < parts.length - 1 ? "," : ""),
+                        )
+                        .join("\n") +
+                    "\n]"
+                );
+            }
+            function csTomlWriteTableBodyLines(lines, obj, opts) {
+                for (const [k, v] of Object.entries(obj)) {
+                    if (v === undefined || v === null) continue;
+                    if (csIsPlainObject(v)) {
+                        const rendered = csTomlInlineValue(v);
+                        if (rendered !== null)
+                            lines.push(csTomlKey(k) + " = " + rendered);
+                        continue;
+                    }
+                    if (
+                        Array.isArray(v) &&
+                        v.length &&
+                        v.every(csIsPlainObject)
+                    ) {
+                        const rendered = csTomlInlineValue(v);
+                        if (rendered !== null)
+                            lines.push(csTomlKey(k) + " = " + rendered);
+                        continue;
+                    }
+                    const rendered = Array.isArray(v)
+                        ? csTomlArrayLines(v)
+                        : csTomlInlineValue(v);
+                    if (rendered !== null)
+                        lines.push(csTomlKey(k) + " = " + rendered);
+                }
+            }
+            function csTomlWriteArrayTable(lines, path, rows) {
+                for (const row of rows) {
+                    if (!csIsPlainObject(row)) continue;
+                    lines.push(
+                        "[[" + path.map(csTomlKey).join(".") + "]]",
+                    );
+                    csTomlWriteTableBodyLines(lines, row, {
+                        allowInlineObjects: true,
+                    });
+                }
+            }
+            function csTomlWriteTable(lines, path, obj) {
+                lines.push("[" + path.map(csTomlKey).join(".") + "]");
+                const subs = [];
+                const arrs = [];
+                for (const [k, v] of Object.entries(obj)) {
+                    if (v === undefined || v === null) continue;
+                    if (csIsPlainObject(v)) {
+                        subs.push([k, v]);
+                        continue;
+                    }
+                    if (
+                        Array.isArray(v) &&
+                        v.length &&
+                        v.every(csIsPlainObject)
+                    ) {
+                        arrs.push([k, v]);
+                        continue;
+                    }
+                    const rendered = Array.isArray(v)
+                        ? csTomlArrayLines(v)
+                        : csTomlInlineValue(v);
+                    if (rendered !== null)
+                        lines.push(csTomlKey(k) + " = " + rendered);
+                }
+                for (const [k, sub] of subs) {
+                    lines.push("");
+                    csTomlWriteTable(lines, [...path, k], sub);
+                }
+                for (const [k, rows] of arrs) {
+                    lines.push("");
+                    csTomlWriteArrayTable(lines, [...path, k], rows);
+                }
+            }
+            function csSerializeWithExtra(knownObj, shareRows, extra) {
+                const rootEntries = [];
+                for (const [k, v] of Object.entries(knownObj)) {
+                    rootEntries.push([k, v]);
+                }
+                const extraTables = [];
+                const extraArrayTables = [];
+                const extraRoot = csIsPlainObject(extra) ? extra : {};
+                for (const k of Object.keys(extraRoot)) {
+                    if (
+                        Object.prototype.hasOwnProperty.call(knownObj, k)
+                    )
+                        continue;
+                    const v = extraRoot[k];
+                    if (v === null || v === undefined) continue;
+                    if (csIsPlainObject(v)) {
+                        extraTables.push([k, v]);
+                        continue;
+                    }
+                    if (
+                        Array.isArray(v) &&
+                        v.length &&
+                        v.every(csIsPlainObject)
+                    ) {
+                        extraArrayTables.push([k, v]);
+                        continue;
+                    }
+                    rootEntries.push([k, v]);
+                }
+                const lines = [];
+                for (const [k, v] of rootEntries) {
+                    const rendered = Array.isArray(v)
+                        ? csTomlArrayLines(v)
+                        : csTomlInlineValue(v);
+                    if (rendered === null) continue;
+                    lines.push(csTomlKey(k) + " = " + rendered);
+                }
+                if (shareRows && shareRows.length) {
+                    if (lines.length) lines.push("");
+                    shareRows.forEach((row, idx) => {
+                        if (idx > 0) lines.push("");
+                        lines.push("[[shares]]");
+                        csTomlWriteTableBodyLines(lines, row, {});
+                    });
+                }
+                for (const [k, rows] of extraArrayTables) {
+                    if (lines.length) lines.push("");
+                    csTomlWriteArrayTable(lines, [k], rows);
+                }
+                for (const [k, tbl] of extraTables) {
+                    if (lines.length) lines.push("");
+                    csTomlWriteTable(lines, [k], tbl);
+                }
+                return lines.join("\n") + (lines.length ? "\n" : "");
+            }
+            function csSerializeFilesync(st) {
+                const o = {};
+                const mode = st.mode === "client" ? "client" : "server";
+                o.mode = mode;
+                if (mode === "server") {
+                    const bind = csTrimmed(st.bind_addr);
+                    if (bind) o.bind_addr = bind;
+                }
+                if (st.exclude_patterns && st.exclude_patterns.length) {
+                    o.exclude_patterns = st.exclude_patterns.slice();
+                }
+                if (st.exclude_regex && st.exclude_regex.length) {
+                    o.exclude_regex = st.exclude_regex.slice();
+                }
+                if (st.trashOn) {
+                    const p = csParsePositive(st.trash_expiry_days);
+                    if (p.state === "ok") o.trash_expiry_days = p.value;
+                }
+                const scan = csParseUint(st.full_scan_interval_secs);
+                if (scan.state === "ok") {
+                    o.full_scan_interval_secs = scan.value;
+                }
+                let shareRows = [];
+                if (mode === "client" && st.shares && st.shares.length) {
+                    shareRows = st.shares.map((s) => {
+                        const row = {
+                            name: csTrimmed(s.name),
+                            server_addr: csTrimmed(s.server_addr),
+                            local: csTrimmed(s.local),
+                        };
+                        const sid = csTrimmed(s.share_id);
+                        if (sid) row.share_id = sid;
+                        if (s.adopt) row.adopt = true;
+                        return row;
+                    });
+                }
+                return csSerializeWithExtra(o, shareRows, st.extra);
+            }
+            function csSerializeFilebrowser(st) {
+                const o = {};
+                const root = csTrimmed(st.root);
+                if (root) o.root = root;
+                const up = csParsePositive(st.max_upload_mb);
+                if (up.state === "ok") o.max_upload_mb = up.value;
+                o.allow_delete = !!st.allow_delete;
+                return csSerializeWithExtra(o, [], st.extra);
+            }
+            function csSerializeNotes(st) {
+                const o = {};
+                if (st.mode === "share") {
+                    const sid = csTrimmed(st.share_id);
+                    if (sid) o.share_id = sid;
+                    o.folder = csTrimmed(st.folder);
+                }
+                const mb = csParsePositive(st.max_note_bytes);
+                if (mb.state === "ok") o.max_note_bytes = mb.value;
+                return csSerializeWithExtra(o, [], st.extra);
+            }
+
+            /* ── Validation + live hints ── */
+            function csParseUint(raw) {
+                const t = String(raw == null ? "" : raw).trim();
+                if (t === "") return { state: "empty", value: null };
+                if (!/^\d+$/.test(t))
+                    return { state: "invalid", value: null };
+                const n = Number(t);
+                if (!Number.isSafeInteger(n))
+                    return { state: "invalid", value: null };
+                return { state: "ok", value: n };
+            }
+            function csParsePositive(raw) {
+                const p = csParseUint(raw);
+                if (p.state !== "ok") return p;
+                if (p.value < 1)
+                    return { state: "invalid", value: null };
+                return p;
+            }
+            function csFmtDuration(secs) {
+                const parts = [];
+                let rem = secs;
+                const d = Math.floor(rem / 86400);
+                rem %= 86400;
+                if (d) parts.push(d + " d");
+                const h = Math.floor(rem / 3600);
+                rem %= 3600;
+                if (h) parts.push(h + " h");
+                const m = Math.floor(rem / 60);
+                rem %= 60;
+                if (m) parts.push(m + " min");
+                if (rem) parts.push(rem + " s");
+                if (!parts.length) return "0 s";
+                return parts.slice(0, 2).join(" ");
+            }
+            function csScanHint(raw) {
+                const p = csParseUint(raw);
+                if (p.state === "empty")
+                    return "Default: 3600 s = 1 h.";
+                if (p.state === "invalid") return "";
+                if (p.value === 0)
+                    return "0 uses the built-in default: 3600 s = 1 h.";
+                const exact = p.value.toLocaleString("en-US") + " s";
+                const human = csFmtDuration(p.value);
+                return human === p.value + " s"
+                    ? "= " + exact
+                    : "= " + human + " (" + exact + ")";
+            }
+            function csBytesHint(raw) {
+                const p = csParsePositive(raw);
+                if (p.state === "empty")
+                    return "Default: 1,000,000 bytes (~0.95 MiB).";
+                if (p.state === "invalid") return "";
+                const n = p.value;
+                if (n < 1024)
+                    return "= " + n.toLocaleString("en-US") + " bytes";
+                const human =
+                    n >= 1048576
+                        ? (n / 1048576).toFixed(2) + " MiB"
+                        : (n / 1024).toFixed(2) + " KiB";
+                return (
+                    "= " +
+                    n.toLocaleString("en-US") +
+                    " bytes (~" +
+                    human +
+                    ")"
+                );
+            }
+            function csUploadHint(raw) {
+                const p = csParsePositive(raw);
+                if (p.state === "empty")
+                    return "Default: 200 MiB (209,715,200 bytes).";
+                if (p.state === "invalid") return "";
+                const n = p.value;
+                return (
+                    "= " +
+                    n.toLocaleString("en-US") +
+                    " MiB (" +
+                    (n * 1048576).toLocaleString("en-US") +
+                    " bytes)"
+                );
+            }
+            function csHintsFilesync(st) {
+                return {
+                    full_scan_interval_secs: csScanHint(
+                        st.full_scan_interval_secs,
+                    ),
+                };
+            }
+            function csHintsFilebrowser(st) {
+                return {
+                    max_upload_mb: csUploadHint(st.max_upload_mb),
+                };
+            }
+            function csHintsNotes(st) {
+                return {
+                    max_note_bytes: csBytesHint(st.max_note_bytes),
+                };
+            }
+            function csShareNameError(name) {
+                if (!name) return "Share name is required.";
+                if (/[\u0000-\u001f\u007f-\u009f]/.test(name))
+                    return "Share name must not contain control characters.";
+                if ([...name].length > 64)
+                    return "Share name must be 64 characters or fewer.";
+                if (name.includes("/") || name.includes("\\"))
+                    return "Share name must not contain '/' or '\\'.";
+                if (name.includes(".."))
+                    return "Share name must not contain '..'.";
+                if (name.startsWith("."))
+                    return "Share name must not start with '.'.";
+                return "";
+            }
+            function csShareLocalError(p) {
+                if (!p) return "Local folder path is required.";
+                if (/[\u0000-\u001f\u007f-\u009f]/.test(p))
+                    return "Local folder must not contain control characters.";
+                if (!p.startsWith("/"))
+                    return "Local folder must be an absolute path (start with '/').";
+                const parts = p.split("/");
+                if (parts.includes(".bh_filesync"))
+                    return "Local folder must not be inside .bh_filesync.";
+                if (parts.includes(".."))
+                    return "Local folder must not contain '..' segments.";
+                return "";
+            }
+            function csNormalizePath(p) {
+                return p.replace(/\/+/g, "/").replace(/\/+$/, "") || "/";
+            }
+            function csValidateFilesync(st) {
+                const errs = {};
+                if (st.mode !== "server" && st.mode !== "client")
+                    errs.mode = "Choose server or client mode.";
+                if (st.mode === "server") {
+                    if (!csTrimmed(st.bind_addr))
+                        errs.bind_addr =
+                            "Listen address is required in server mode (for example 0.0.0.0:7878).";
+                } else {
+                    if (!Array.isArray(st.shares) || !st.shares.length)
+                        errs.shares =
+                            "Client mode needs at least one share. Use Add share to create one.";
+                    const nameOwners = new Map();
+                    const paths = [];
+                    (st.shares || []).forEach((s, i) => {
+                        const name = csTrimmed(s.name);
+                        const nameErr = csShareNameError(name);
+                        if (nameErr) {
+                            errs[`shares.${i}.name`] = nameErr;
+                        } else {
+                            const key = name.replace(/[A-Z]/g, (c) =>
+                                c.toLowerCase(),
+                            );
+                            if (nameOwners.has(key)) {
+                                const other = nameOwners.get(key);
+                                const msg = `Share name must be unique — share #${other + 1} already uses "${name}".`;
+                                errs[`shares.${other}.name`] = msg;
+                                errs[`shares.${i}.name`] = msg;
+                            } else {
+                                nameOwners.set(key, i);
+                            }
+                        }
+                        if (!csTrimmed(s.server_addr))
+                            errs[`shares.${i}.server_addr`] =
+                                "Server address is required (host:port, for example 192.168.1.10:7878).";
+                        const local = csTrimmed(s.local);
+                        const localErr = csShareLocalError(local);
+                        if (localErr) {
+                            errs[`shares.${i}.local`] = localErr;
+                        } else {
+                            paths.push({
+                                path: csNormalizePath(local),
+                                i,
+                            });
+                        }
+                    });
+                    for (let a = 0; a < paths.length; a++) {
+                        for (let b = a + 1; b < paths.length; b++) {
+                            const pa = paths[a].path;
+                            const pb = paths[b].path;
+                            if (
+                                pa === pb ||
+                                pb.startsWith(pa + "/") ||
+                                pa.startsWith(pb + "/")
+                            ) {
+                                const ka = `shares.${paths[a].i}.local`;
+                                const kb = `shares.${paths[b].i}.local`;
+                                if (!errs[ka])
+                                    errs[ka] = `Local path overlaps share #${paths[b].i + 1}. Choose a separate folder.`;
+                                if (!errs[kb])
+                                    errs[kb] = `Local path overlaps share #${paths[a].i + 1}. Choose a separate folder.`;
+                            }
+                        }
+                    }
+                }
+                if (st.trashOn) {
+                    const p = csParsePositive(st.trash_expiry_days);
+                    if (p.state === "empty")
+                        errs.trash_expiry_days =
+                            "Enter how many days to keep trashed files (1 or more), or turn auto-purge off.";
+                    else if (p.state === "invalid")
+                        errs.trash_expiry_days =
+                            "Enter a whole number of days (1 or more), or turn auto-purge off.";
+                }
+                const scan = csParseUint(st.full_scan_interval_secs);
+                if (scan.state === "invalid")
+                    errs.full_scan_interval_secs =
+                        "Enter a whole number of seconds (1 or more), or leave blank / use 0 for the default (3600).";
+                return errs;
+            }
+            function csValidateFilebrowser(st) {
+                const errs = {};
+                const root = csTrimmed(st.root);
+                if (root) {
+                    if (/[\u0000-\u001f\u007f-\u009f]/.test(root))
+                        errs.root =
+                            "Root path must not contain control characters.";
+                    else if (!root.startsWith("/"))
+                        errs.root =
+                            "Root path must be absolute (start with '/'), or leave empty for the default.";
+                }
+                const up = csParsePositive(st.max_upload_mb);
+                if (up.state === "invalid")
+                    errs.max_upload_mb =
+                        "Enter a whole number of MiB (1 or more), or leave blank for the default (200 MiB).";
+                return errs;
+            }
+            function csValidateNotes(st) {
+                const errs = {};
+                if (st.mode === "share") {
+                    const sid = csTrimmed(st.share_id);
+                    if (!sid) {
+                        errs.share_id =
+                            "Select a share, or choose Cloud storage.";
+                    }
+                    const folder = csTrimmed(st.folder);
+                    if (/[\u0000-\u001f\u007f-\u009f]/.test(folder))
+                        errs.folder =
+                            "Folder must not contain control characters.";
+                    else if (folder.startsWith("/"))
+                        errs.folder =
+                            "Folder must be relative to the share (no leading '/').";
+                    else {
+                        const parts = folder.split("/");
+                        if (parts.includes(".."))
+                            errs.folder =
+                                "Folder must not contain '..' segments.";
+                        else if (parts.includes(".bh_filesync"))
+                            errs.folder =
+                                "Folder must not reference .bh_filesync.";
+                    }
+                }
+                const mb = csParsePositive(st.max_note_bytes);
+                if (mb.state === "invalid")
+                    errs.max_note_bytes =
+                        "Enter a whole number of bytes (1 or more), or leave blank for the default (1,000,000).";
+                return errs;
+            }
+
+            function csUpdateHints(app) {
+                const st = cfgStates[app];
+                const form = $("cs-form-" + app);
+                if (!st || !st.schema || !form) return;
+                const hints = st.schema.hints
+                    ? st.schema.hints(st)
+                    : {};
+                form.querySelectorAll("[data-cs-hint]").forEach((el) => {
+                    const k = el.getAttribute("data-cs-hint");
+                    el.textContent = hints[k] || "";
+                });
+            }
+            function csValidateVisual(app, focusFirst) {
+                const st = cfgStates[app];
+                if (!st || !st.schema) return true;
+                const form = $("cs-form-" + app);
+                if (!form) return true;
+                const errors = st.schema.validate(st) || {};
+                st.errors = errors;
+                form.querySelectorAll(".cs-err").forEach((el) => {
+                    el.textContent = "";
+                });
+                form.querySelectorAll(".cs-invalid").forEach((el) => {
+                    el.classList.remove("cs-invalid");
+                });
+                form.querySelectorAll(".cs-unit-wrap.is-invalid").forEach(
+                    (el) => el.classList.remove("is-invalid"),
+                );
+                form.querySelectorAll("[aria-invalid]").forEach((el) => {
+                    el.setAttribute("aria-invalid", "false");
+                });
+                for (const key of Object.keys(errors)) {
+                    form.querySelectorAll(
+                        `[data-cs-err="${key}"]`,
+                    ).forEach((el) => {
+                        el.textContent = errors[key];
+                    });
+                }
+                form.querySelectorAll("[data-cs-error-key]").forEach((el) => {
+                    const key = el.getAttribute("data-cs-error-key");
+                    if (errors[key]) {
+                        el.classList.add("cs-invalid");
+                        el.setAttribute("aria-invalid", "true");
+                        const unit = el.closest(".cs-unit-wrap");
+                        if (unit) unit.classList.add("is-invalid");
+                    }
+                });
+                const summary = $("cs-valsum-" + app);
+                const count = Object.keys(errors).length;
+                if (summary) {
+                    if (count) {
+                        summary.textContent = `⚠ ${count} setting${count === 1 ? " needs" : "s need"} attention before saving. Fix the highlighted fields or edit the raw TOML directly.`;
+                        summary.classList.add("show");
+                    } else {
+                        summary.textContent = "";
+                        summary.classList.remove("show");
+                    }
+                }
+                if (count && focusFirst) {
+                    const first = form.querySelector(".cs-invalid");
+                    if (first && typeof first.focus === "function") {
+                        first.focus();
+                    } else {
+                        const add = form.querySelector("[data-cs-add-share]");
+                        if (add) add.focus();
+                    }
+                }
+                return count === 0;
+            }
+            function csRegenToml(app) {
+                const st = cfgStates[app];
+                const ta = $("cfg-" + app);
+                if (!st || !st.schema || !ta) return;
+                try {
+                    ta.value = st.schema.serialize(st);
+                    st.rawDirty = false;
+                } catch (e) {
+                    console.warn("TOML serialization failed", e);
+                }
+            }
+            function csAfterChange(app) {
+                csRegenToml(app);
+                csUpdateHints(app);
+                csValidateVisual(app, false);
+                if (app === "notes") csSyncNotesVisibility(app);
+            }
+            function csSyncModeVisibility(app) {
+                const st = cfgStates[app];
+                const form = $("cs-form-" + app);
+                if (!st || !form) return;
+                form.querySelectorAll("[data-cs-server-only]").forEach((el) => {
+                    el.hidden = st.mode !== "server";
+                });
+                form.querySelectorAll("[data-cs-client-only]").forEach((el) => {
+                    el.hidden = st.mode !== "client";
+                });
+            }
+            function csSyncNotesVisibility(app) {
+                const st = cfgStates[app];
+                const form = $("cs-form-" + app);
+                if (!st || !form) return;
+                const isShare = st.mode === "share";
+                form.querySelectorAll("[data-cs-notes-cloud-only]").forEach((el) => {
+                    el.hidden = isShare;
+                });
+                form.querySelectorAll("[data-cs-notes-share-only]").forEach((el) => {
+                    el.hidden = !isShare;
+                });
+            }
+            function csSyncSwitchLabel(input) {
+                const wrap = input.closest(".cs-switch");
+                if (!wrap) return;
+                const el = wrap.querySelector(".cs-switch-state");
+                if (!el) return;
+                el.textContent = input.checked
+                    ? input.dataset.csOn || "On"
+                    : input.dataset.csOff || "Off";
+            }
+
+            function csPanelApp(el) {
+                const form = el.closest ? el.closest("[data-cs-app]") : null;
+                return form ? form.getAttribute("data-cs-app") : null;
+            }
+            function csRenderChipList(app, field) {
+                const form = $("cs-form-" + app);
+                if (!form) return;
+                const list = form.querySelector(
+                    `[data-cs-chip-list="${field}"]`,
+                );
+                if (!list) return;
+                const emptyText =
+                    field === "exclude_regex"
+                        ? "No regex patterns — nothing excluded by regex."
+                        : "No glob patterns — nothing excluded by glob.";
+                list.innerHTML = csChipItemsHtml(app, field, emptyText);
+            }
+            function csAddChip(app, field) {
+                const st = cfgStates[app];
+                const form = $("cs-form-" + app);
+                if (!st || !form) return;
+                const editor = form.querySelector(
+                    `[data-cs-chip-field="${field}"]`,
+                );
+                if (!editor) return;
+                const input = editor.querySelector("[data-cs-chip-input]");
+                if (!input) return;
+                const val = input.value;
+                if (!val.trim()) {
+                    input.focus();
+                    return;
+                }
+                if (!Array.isArray(st[field])) st[field] = [];
+                st[field].push(val);
+                input.value = "";
+                csRenderChipList(app, field);
+                csAfterChange(app);
+                input.focus();
+            }
+            function csRemoveChip(app, field, idx) {
+                const st = cfgStates[app];
+                if (!st || !Array.isArray(st[field])) return;
+                if (!Number.isInteger(idx) || idx < 0 || idx >= st[field].length)
+                    return;
+                st[field].splice(idx, 1);
+                csRenderChipList(app, field);
+                csAfterChange(app);
+                const form = $("cs-form-" + app);
+                const input =
+                    form &&
+                    form.querySelector(`[data-cs-chip-input="${field}"]`);
+                if (input) input.focus();
+            }
+            function csRenderSharesList(app) {
+                csTipClose(true);
+                const st = cfgStates[app];
+                const form = $("cs-form-" + app);
+                if (!st || !form) return;
+                const list = form.querySelector("[data-cs-shares-list]");
+                if (!list) return;
+                list.innerHTML = csSharesInnerHtml(app, st);
+            }
+            function csAddShare(app) {
+                const st = cfgStates[app];
+                if (!st || !Array.isArray(st.shares)) return;
+                st.shares.push({
+                    name: "",
+                    server_addr: "",
+                    local: "",
+                    share_id: "",
+                    adopt: false,
+                });
+                csRenderSharesList(app);
+                csAfterChange(app);
+                const form = $("cs-form-" + app);
+                const idx = st.shares.length - 1;
+                const input =
+                    form &&
+                    form.querySelector(
+                        `[data-cs-share-field="name"][data-cs-share-index="${idx}"]`,
+                    );
+                if (input) input.focus();
+            }
+            function csRemoveShare(app, idx) {
+                const st = cfgStates[app];
+                if (!st || !Array.isArray(st.shares)) return;
+                if (!Number.isInteger(idx) || idx < 0 || idx >= st.shares.length)
+                    return;
+                st.shares.splice(idx, 1);
+                csRenderSharesList(app);
+                csAfterChange(app);
+                const form = $("cs-form-" + app);
+                const add =
+                    form && form.querySelector("[data-cs-add-share]");
+                if (add) add.focus();
+            }
+
+            function csOnInput(e) {
+                const el = e.target;
+                if (!el || !el.dataset) return;
+                if (el.hasAttribute("data-cs-raw")) {
+                    const app = el.getAttribute("data-cs-raw");
+                    const st = cfgStates[app];
+                    if (st) st.rawDirty = true;
+                    return;
+                }
+                if (
+                    el.tagName === "SELECT" ||
+                    el.type === "checkbox" ||
+                    el.type === "radio" ||
+                    el.hasAttribute("data-cs-chip-input")
+                )
+                    return;
+                const app = csPanelApp(el);
+                if (!app) return;
+                const st = cfgStates[app];
+                if (!st || !st.schema) return;
+                if (el.dataset.csShareField) {
+                    const i = Number(el.dataset.csShareIndex);
+                    const share = st.shares && st.shares[i];
+                    if (!share) return;
+                    share[el.dataset.csShareField] = el.value;
+                    csAfterChange(app);
+                    return;
+                }
+                if (el.dataset.csField) {
+                    st[el.dataset.csField] = el.value;
+                    csAfterChange(app);
+                }
+            }
+            function csOnChange(e) {
+                const el = e.target;
+                if (!el || !el.dataset) return;
+                const app = csPanelApp(el);
+                if (!app) return;
+                const st = cfgStates[app];
+                if (!st || !st.schema) return;
+                if (el.dataset.csMode) {
+                    st.mode = el.value === "client" ? "client" : "server";
+                    csSyncModeVisibility(app);
+                    csAfterChange(app);
+                    return;
+                }
+                if (el.dataset.csNotesMode) {
+                    st.mode = el.value === "share" ? "share" : "cloud";
+                    csSyncNotesVisibility(app);
+                    if (st.mode === "share") {
+                        csLoadSharesFor(app);
+                        csLoadFoldersFor(app);
+                    }
+                    csAfterChange(app);
+                    return;
+                }
+                if (el.dataset.csNotesShare) {
+                    st.share_id = el.value;
+                    csLoadFoldersFor(app);
+                    csAfterChange(app);
+                    return;
+                }
+                if (el.dataset.csNotesFolder) {
+                    st.folder = el.value;
+                    csAfterChange(app);
+                    return;
+                }
+                if (el.dataset.csTrashToggle) {
+                    st.trashOn = !!el.checked;
+                    if (st.trashOn) {
+                        const p = csParsePositive(st.trash_expiry_days);
+                        if (p.state !== "ok") st.trash_expiry_days = "30";
+                    }
+                    const form = $("cs-form-" + app);
+                    if (form) {
+                        const days = form.querySelector(
+                            '[data-cs-field="trash_expiry_days"]',
+                        );
+                        if (days) {
+                            days.disabled = !st.trashOn;
+                            days.value = st.trash_expiry_days;
+                        }
+                        const row = form.querySelector(
+                            '[data-cs-inline-row="trash"]',
+                        );
+                        if (row)
+                            row.classList.toggle("is-disabled", !st.trashOn);
+                    }
+                    csSyncSwitchLabel(el);
+                    csAfterChange(app);
+                    return;
+                }
+                if (el.dataset.csShareAdopt) {
+                    const i = Number(el.dataset.csShareIndex);
+                    if (st.shares && st.shares[i])
+                        st.shares[i].adopt = !!el.checked;
+                    csSyncSwitchLabel(el);
+                    csAfterChange(app);
+                    return;
+                }
+                if (el.dataset.csShareField) {
+                    const i = Number(el.dataset.csShareIndex);
+                    if (st.shares && st.shares[i])
+                        st.shares[i][el.dataset.csShareField] = el.value;
+                    csAfterChange(app);
+                    return;
+                }
+                if (el.dataset.csField) {
+                    const field = el.dataset.csField;
+                    if (field === "allow_delete") {
+                        st.allow_delete = !!el.checked;
+                        csSyncSwitchLabel(el);
+                        csAfterChange(app);
+                        return;
+                    }
+                    if (field === "share_id") {
+                        st.share_id = el.value;
+                        if (app === "notes") csLoadFoldersFor(app);
+                        csAfterChange(app);
+                        return;
+                    }
+                }
+            }
+            function csOnClick(e) {
+                const t = e.target;
+                if (!t || !t.closest) return;
+                const addChipBtn = t.closest("[data-cs-chip-add]");
+                if (addChipBtn) {
+                    e.preventDefault();
+                    const app = csPanelApp(addChipBtn);
+                    if (app)
+                        csAddChip(
+                            app,
+                            addChipBtn.getAttribute("data-cs-chip-add"),
+                        );
+                    return;
+                }
+                const removeChipBtn = t.closest("[data-cs-chip-remove]");
+                if (removeChipBtn) {
+                    e.preventDefault();
+                    const app = csPanelApp(removeChipBtn);
+                    if (app)
+                        csRemoveChip(
+                            app,
+                            removeChipBtn.getAttribute("data-cs-chip-remove"),
+                            Number(
+                                removeChipBtn.getAttribute(
+                                    "data-cs-chip-index",
+                                ),
+                            ),
+                        );
+                    return;
+                }
+                const addShareBtn = t.closest("[data-cs-add-share]");
+                if (addShareBtn) {
+                    e.preventDefault();
+                    const app = csPanelApp(addShareBtn);
+                    if (app) csAddShare(app);
+                    return;
+                }
+                const removeShareBtn = t.closest("[data-cs-remove-share]");
+                if (removeShareBtn) {
+                    e.preventDefault();
+                    const app = csPanelApp(removeShareBtn);
+                    if (app)
+                        csRemoveShare(
+                            app,
+                            Number(
+                                removeShareBtn.getAttribute(
+                                    "data-cs-remove-share",
+                                ),
+                            ),
+                        );
+                }
+            }
+            function csOnKeydown(e) {
+                const input =
+                    e.target &&
+                    e.target.closest &&
+                    e.target.closest("[data-cs-chip-input]");
+                if (!input) return;
+                if (e.key === "Enter") {
+                    if (e.isComposing) return;
+                    e.preventDefault();
+                    const app = csPanelApp(input);
+                    if (app)
+                        csAddChip(
+                            app,
+                            input.getAttribute("data-cs-chip-input"),
+                        );
+                }
+            }
+
+            /* ── Accessible custom tooltip ── */
+            function csTipAnchorOf(target) {
+                return target && target.closest
+                    ? target.closest("[data-cs-tip-anchor]")
+                    : null;
+            }
+            function csTipPosition() {
+                if (!csTipCurrent) return;
+                const tip = $("cs-tooltip");
+                if (!tip || tip.hidden) return;
+                const rect =
+                    csTipCurrent.btn.getBoundingClientRect();
+                const gap = 8;
+                const vw =
+                    window.innerWidth ||
+                    document.documentElement.clientWidth;
+                const vh =
+                    window.innerHeight ||
+                    document.documentElement.clientHeight;
+                const tw = tip.offsetWidth;
+                const th = tip.offsetHeight;
+                let left = rect.left + rect.width / 2 - tw / 2;
+                if (left < gap) left = gap;
+                if (left + tw > vw - gap)
+                    left = Math.max(gap, vw - tw - gap);
+                let top = rect.bottom + gap;
+                if (top + th > vh - gap) {
+                    const above = rect.top - th - gap;
+                    top =
+                        above >= gap
+                            ? above
+                            : Math.max(gap, vh - th - gap);
+                }
+                top = Math.max(
+                    gap,
+                    Math.min(top, Math.max(gap, vh - th - gap)),
+                );
+                tip.style.left = Math.round(left) + "px";
+                tip.style.top = Math.round(top) + "px";
+            }
+            function csTipOpen(anchor) {
+                if (!anchor) return;
+                const btn = anchor.querySelector(".cs-tip-btn");
+                if (!btn) return;
+                const descId = btn.getAttribute("aria-describedby");
+                const src = descId ? $(descId) : null;
+                const tip = $("cs-tooltip");
+                if (!src || !tip) return;
+                if (csTipCurrent && csTipCurrent.btn !== btn)
+                    csTipCurrent.btn.setAttribute("aria-expanded", "false");
+                csTipCurrent = { anchor, btn, descId };
+                tip.textContent = src.textContent;
+                tip.hidden = false;
+                btn.setAttribute("aria-expanded", "true");
+                csTipPosition();
+            }
+            function csTipClose(force) {
+                if (!force && csTipPinned) return;
+                if (csTipCurrent)
+                    csTipCurrent.btn.setAttribute("aria-expanded", "false");
+                csTipCurrent = null;
+                const tip = $("cs-tooltip");
+                if (tip) {
+                    tip.hidden = true;
+                    tip.textContent = "";
+                }
+                if (force) csTipPinned = null;
+            }
+            function csTipHoverIn(e) {
+                const anchor = csTipAnchorOf(e.target);
+                if (!anchor) return;
+                if (csTipPinned && csTipPinned !== anchor)
+                    csTipPinned = null;
+                if (
+                    !csTipCurrent ||
+                    csTipCurrent.anchor !== anchor
+                )
+                    csTipOpen(anchor);
+            }
+            function csTipHoverOut(e) {
+                const anchor = csTipAnchorOf(e.target);
+                if (!anchor) return;
+                if (
+                    e.relatedTarget &&
+                    anchor.contains(e.relatedTarget)
+                )
+                    return;
+                if (csTipPinned === anchor) return;
+                if (csTipCurrent && csTipCurrent.anchor === anchor)
+                    csTipClose();
+            }
+            function csTipFocusIn(e) {
+                const btn =
+                    e.target &&
+                    e.target.closest &&
+                    e.target.closest(".cs-tip-btn");
+                if (!btn) return;
+                const anchor = btn.closest("[data-cs-tip-anchor]");
+                if (anchor) csTipOpen(anchor);
+            }
+            function csTipFocusOut(e) {
+                const btn =
+                    e.target &&
+                    e.target.closest &&
+                    e.target.closest(".cs-tip-btn");
+                if (!btn) return;
+                const anchor = btn.closest("[data-cs-tip-anchor]");
+                if (
+                    anchor &&
+                    csTipPinned !== anchor &&
+                    csTipCurrent &&
+                    csTipCurrent.anchor === anchor
+                )
+                    csTipClose();
+            }
+            function csTipDocClick(e) {
+                const btn =
+                    e.target &&
+                    e.target.closest &&
+                    e.target.closest(".cs-tip-btn");
+                if (btn) {
+                    e.preventDefault();
+                    const anchor = btn.closest("[data-cs-tip-anchor]");
+                    if (!anchor) return;
+                    if (csTipPinned === anchor) {
+                        csTipPinned = null;
+                        csTipClose(true);
+                    } else {
+                        csTipPinned = anchor;
+                        csTipOpen(anchor);
+                    }
+                    return;
+                }
+                if (csTipCurrent) {
+                    if (!csTipCurrent.anchor.contains(e.target)) {
+                        csTipPinned = null;
+                        csTipClose(true);
+                    }
+                }
+            }
+            function csTipDocKeydown(e) {
+                if (e.key !== "Escape" || !csTipCurrent) return;
+                csTipPinned = null;
+                csTipClose(true);
+            }
+            function csInitUi() {
+                const panel = $("panel-app");
+                if (panel) {
+                    panel.addEventListener("input", csOnInput);
+                    panel.addEventListener("change", csOnChange);
+                    panel.addEventListener("click", csOnClick);
+                    panel.addEventListener("keydown", csOnKeydown);
+                }
+                document.addEventListener("mouseover", csTipHoverIn);
+                document.addEventListener("mouseout", csTipHoverOut);
+                document.addEventListener("focusin", csTipFocusIn);
+                document.addEventListener("focusout", csTipFocusOut);
+                document.addEventListener("click", csTipDocClick);
+                document.addEventListener("keydown", csTipDocKeydown);
+                window.addEventListener(
+                    "scroll",
+                    () => {
+                        if (csTipCurrent) csTipPosition();
+                    },
+                    true,
+                );
+                window.addEventListener("resize", () => {
+                    if (csTipCurrent) csTipPosition();
+                });
+            }
+
             async function selAppFn(name) {
                 selApp = name;
                 $("nav-ov").classList.remove("active");
@@ -2851,6 +5760,11 @@ ${
             }
             function renderAppPanel(info) {
                 if (!info) return;
+                csTipClose(true);
+                const app = info.name;
+                const st = csInitState(info);
+                cfgStates[app] = st;
+                const schema = st.schema;
                 const pills = [
                     ...(info.publishes || []).map(
                         (t) => `<span class="pill pub">▲ ${esc(t)}</span>`,
@@ -2862,7 +5776,14 @@ ${
                         ? `<span class="pill http">HTTP ${esc(info.http_prefix)}</span>`
                         : "",
                 ].join("");
+                const formHtml = schema
+                    ? schema.render(app, st)
+                    : csUnknownHtml(app);
+                const lede = schema
+                    ? `Visual controls update the raw TOML below as you edit. Save to persist changes, then restart the app to apply. Hover or focus the <span class="material-icons cs-inline-ic" aria-hidden="true">info</span> icon beside any setting for a detailed explanation.`
+                    : `No visual settings are defined for this app. Use the raw TOML editor at the bottom of this page.`;
                 $("panel-app").innerHTML = `
+    <div class="app-page" data-cs-app-page="${escAttr(app)}">
     <div class="ap-header">
       <h2>${esc(info.name)}</h2>
       <span class="badge ${info.status}">${info.status}</span>
@@ -2875,16 +5796,55 @@ ${
     ${pills ? `<div style="margin-bottom:1rem">${pills}</div>` : ""}
     ${info.status_detail ? `<div class="err-box" style="display:flex;align-items:flex-start;gap:.35rem"><span class="material-icons" style="font-size:1rem;flex-shrink:0;margin-top:.05rem">warning</span><span>${esc(info.status_detail)}</span></div>` : ""}
     <div class="sec-title">Configuration</div>
-    <p class="cfg-note">Edit TOML → Save to persist → Restart to apply.</p>
-    <textarea class="cfg" id="cfg-${info.name}" spellcheck="false">${esc(info.config_toml || "")}</textarea>
+    <p class="cfg-note cs-cfg-lede">${lede}</p>
+    ${formHtml}
+    <div class="cs-val-summary" id="cs-valsum-${escAttr(app)}" role="status" aria-live="polite"></div>
     <div class="actions">
-      <button class="btn btn-a2" onclick="saveConfig('${info.name}')">Save Config</button>
-      <button class="btn btn-warn" onclick="doAction('restart','${info.name}')" ${info.status === "stopped" ? "disabled" : ""}>Restart</button>
-      <button class="btn btn-err" onclick="doAction('stop','${info.name}')" ${info.status === "stopped" ? "disabled" : ""}>Stop</button>
-      <button class="btn btn-ok" onclick="doAction('start','${info.name}')" ${info.status === "running" ? "disabled" : ""}>Start</button>
+      <button class="btn btn-a2" type="button" onclick="saveConfig('${escAttr(app)}')"><span class="material-icons" aria-hidden="true">save</span>Save Config</button>
+      <button class="btn btn-warn" type="button" onclick="doAction('restart','${escAttr(app)}')" ${info.status === "stopped" ? "disabled" : ""}>Restart</button>
+      <button class="btn btn-err" type="button" onclick="doAction('stop','${escAttr(app)}')" ${info.status === "stopped" ? "disabled" : ""}>Stop</button>
+      <button class="btn btn-ok" type="button" onclick="doAction('start','${escAttr(app)}')" ${info.status === "running" ? "disabled" : ""}>Start</button>
     </div>
-    <div class="act-msg" id="msg-${info.name}"></div>
-    ${info.http_prefix && info.status === "running" ? `<div class="sec-title">App Status</div><div class="app-detail-box" id="appbox-${info.name}">Loading…</div>` : ""}`;
+    <div class="act-msg" id="msg-${escAttr(app)}"></div>
+    ${info.http_prefix && info.status === "running" ? `<div class="sec-title">App Status</div><div class="app-detail-box" id="appbox-${escAttr(app)}">Loading…</div>` : ""}
+    <div class="cs-raw-wrap">
+      <details class="cs-raw" id="rawcfg-${escAttr(app)}" ${st.rawOpen ? "open" : ""}>
+        <summary class="cs-raw-summary">
+          <span class="material-icons cs-raw-chevron" aria-hidden="true">chevron_right</span>
+          <span class="material-icons cs-raw-ic" aria-hidden="true">code</span>
+          <span class="cs-raw-titles">
+            <span class="cs-raw-title">Raw TOML configuration</span>
+            <span class="cs-raw-sub">Advanced / last resort — edit only if you know the exact schema. Visual controls overwrite this editor when changed; saving refreshes the visual form and raw text from the server.</span>
+          </span>
+          <span class="cs-raw-badge">advanced</span>
+        </summary>
+        <div class="cs-raw-body">
+          <p class="cfg-note">Edit TOML → Save to persist → Restart to apply.</p>
+          <textarea class="cfg" id="cfg-${escAttr(app)}" data-cs-raw="${escAttr(app)}" spellcheck="false" aria-label="Raw TOML configuration for ${escAttr(app)}">${esc(info.config_toml || "")}</textarea>
+          <div class="cs-raw-actions">
+            <button class="btn btn-a2" type="button" onclick="saveConfig('${escAttr(app)}', true)"><span class="material-icons" aria-hidden="true">save</span>Save raw TOML</button>
+            <span class="act-msg cs-raw-msg" id="rawmsg-${escAttr(app)}"></span>
+          </div>
+        </div>
+      </details>
+    </div>
+    </div>`;
+                if (schema) {
+                    csUpdateHints(app);
+                    csValidateVisual(app, false);
+                    if (app === "notes") {
+                        csSyncNotesVisibility(app);
+                        csLoadSharesFor(app);
+                        csLoadFoldersFor(app);
+                    }
+                }
+                const det = $("rawcfg-" + app);
+                if (det) {
+                    det.addEventListener("toggle", () => {
+                        const s = cfgStates[app];
+                        if (s) s.rawOpen = det.open;
+                    });
+                }
                 if (info.http_prefix && info.status === "running")
                     fetchAppBox(info.name, info.http_prefix);
             }
@@ -2907,10 +5867,42 @@ ${
                     el.textContent = txt;
                     el.className = "act-msg " + cls;
                 }
+                const raw = $("rawmsg-" + name);
+                if (raw) {
+                    raw.textContent = txt;
+                    raw.className = "act-msg cs-raw-msg " + cls;
+                }
             }
-            async function saveConfig(name) {
+            async function saveConfig(name, forceRaw) {
                 const ta = $("cfg-" + name);
                 if (!ta) return;
+                const st = cfgStates[name];
+                const bypassValidation =
+                    !!forceRaw ||
+                    !st ||
+                    !st.schema ||
+                    !!st.rawDirty;
+                if (!bypassValidation) {
+                    const ok = csValidateVisual(name, false);
+                    if (!ok) {
+                        setMsg(
+                            name,
+                            "✗ Fix the highlighted settings before saving, or edit the raw TOML directly.",
+                            "err",
+                        );
+                        const form = $("cs-form-" + name);
+                        const first =
+                            form && form.querySelector(".cs-invalid");
+                        if (first) first.focus();
+                        else {
+                            const add =
+                                form &&
+                                form.querySelector("[data-cs-add-share]");
+                            if (add) add.focus();
+                        }
+                        return;
+                    }
+                }
                 setMsg(name, "Saving…", "");
                 try {
                     const r = await api(
@@ -2918,10 +5910,42 @@ ${
                         `/api/core/apps/${name}/config`,
                         { toml: ta.value },
                     );
-                    const d = await r.json();
-                    r.ok
-                        ? setMsg(name, "✓ " + d.message, "ok")
-                        : setMsg(name, "✗ " + d.error, "err");
+                    const d = await r.json().catch(() => ({}));
+                    if (!r.ok) {
+                        setMsg(
+                            name,
+                            "✗ " + (d.error || "HTTP " + r.status),
+                            "err",
+                        );
+                        return;
+                    }
+                    const okMsg = d.message || "Saved";
+                    const det = $("rawcfg-" + name);
+                    if (det && cfgStates[name])
+                        cfgStates[name].rawOpen = det.open;
+                    try {
+                        const fr = await api(
+                            "GET",
+                            `/api/core/apps/${name}`,
+                        );
+                        if (fr.ok) {
+                            const info = await fr.json();
+                            const idx = apps.findIndex(
+                                (a) => a.name === name,
+                            );
+                            if (idx >= 0) apps[idx] = info;
+                            if (selApp === name) {
+                                renderAppPanel(info);
+                                setMsg(name, "✓ " + okMsg, "ok");
+                                return;
+                            }
+                        }
+                    } catch (e) {
+                        console.warn("Config refresh failed", e);
+                    }
+                    const cur = cfgStates[name];
+                    if (cur) cur.rawDirty = false;
+                    setMsg(name, "✓ " + okMsg, "ok");
                 } catch (e) {
                     setMsg(name, "✗ " + e.message, "err");
                 }
@@ -2940,8 +5964,8 @@ ${
                     );
                     const d = await r.json();
                     if (r.ok) {
-                        setMsg(name, "✓ Done", "ok");
                         await loadApps();
+                        setMsg(name, "✓ Done", "ok");
                     } else setMsg(name, "✗ " + (d.error || r.status), "err");
                 } catch (e) {
                     setMsg(name, "✗ " + e.message, "err");
@@ -3529,6 +6553,7 @@ ${filtered.length ? rows : '<div class="ev-empty">' + (allEvents.length ? "No ev
                 a.download = "bytehive-auth-export.toml";
                 a.click();
             }
+            csInitUi();
             connect();
         </script>
     </body>

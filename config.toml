@@ -349,9 +349,11 @@ allow_delete  = false
 # -----------------------------------------------------------------------------
 # notes — markdown notes stored as `*.md` under `<share>/<folder>`
 #
-# share_id   Optional share id or name. Empty = first share accessible to the
-#            signed-in user (first configured share at startup).
-# folder     Folder inside the share (default "Notes").
+# share_id   Optional share id or name for share-backed storage. When unset or
+#            empty, notes are stored locally in `notes.json` next to config.toml
+#            (local JSON fallback; no share ACL, any signed-in user can edit).
+# folder     Folder inside the share for share-backed mode (default "Notes").
+#            Ignored in local JSON mode.
 # max_note_bytes  Optional per-note size cap for writes (default 1,000,000).
 # -----------------------------------------------------------------------------
 

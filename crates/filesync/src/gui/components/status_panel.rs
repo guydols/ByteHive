@@ -1,179 +1,134 @@
 use iced::{
-    widget::{button, column, container, row, text, Space},
-    Alignment, Background, Border, Color, Element, Length,
+    widget::{container, row, text, Space},
+    Alignment, Background, Border, Element, Font, Length,
 };
 
+use super::mono_medium_font;
 use crate::gui::app::Message;
 use crate::gui::state::{ConnectionStatus, SyncSnapshot};
 use crate::gui::theme;
 
-pub fn view(snap: &SyncSnapshot, is_paused: bool) -> Element<'_, Message> {
-    let status_label = text(snap.status.label()).size(13).style(theme::secondary);
-
-    let is_transferring = matches!(
-        snap.status,
-        ConnectionStatus::InitialSync | ConnectionStatus::Syncing
-    );
-
-    let right_detail: Element<Message> = if is_transferring {
-        let transferred = snap.bytes_sent + snap.bytes_received;
-        let files = snap.files_sent + snap.files_received;
-        if snap.transfer_total > 0 {
-            let pct = (transferred as f32 / snap.transfer_total as f32 * 100.0) as u32;
-            text(format!(
-                "{files} file(s) \u{b7} {} ({pct}%)",
-                fmt_bytes(transferred)
-            ))
-            .size(12)
-            .style(theme::muted)
-            .into()
-        } else {
-            text(format!(
-                "{files} file(s) \u{b7} {} transferred",
-                fmt_bytes(transferred)
-            ))
-            .size(12)
-            .style(theme::muted)
-            .into()
-        }
-    } else {
-        Space::new().width(0).into()
+/// Slim progress-only strip rendered while a transfer is active. Returns
+/// `None` for idle/paused/error states so the dashboard adds no empty band.
+pub fn view(snap: &SyncSnapshot) -> Option<Element<'static, Message>> {
+    let status_label = match snap.status {
+        ConnectionStatus::InitialSync => "INITIAL SYNC",
+        ConnectionStatus::Syncing => "SYNCING",
+        _ => return None,
     };
 
-    let pause_label = if is_paused {
-        "▶  Resume"
-    } else {
-        "⏸  Pause"
-    };
-    let pause_style: fn(&iced::Theme, button::Status) -> button::Style = if is_paused {
-        theme::btn_primary
-    } else {
-        theme::btn_ghost
-    };
-    let pause_btn = button(text(pause_label).size(12))
-        .on_press(Message::TogglePause)
-        .style(pause_style)
-        .padding(iced::Padding::from([6, 14]));
-
-    let folder_btn = button(
-        row![
-            text("📂").size(12),
-            Space::new().width(4),
-            text("Open Folder").size(12),
-        ]
-        .align_y(Alignment::Center),
-    )
-    .on_press(Message::OpenSyncFolder)
-    .style(theme::btn_ghost)
-    .padding(iced::Padding::from([6, 14]));
-
-    let top_row = row![
-        status_indicator_dot(&snap.status),
-        Space::new().width(8),
-        status_label,
-        Space::new().width(Length::Fill),
-        right_detail,
-        Space::new().width(12),
-        folder_btn,
-        Space::new().width(8),
-        pause_btn,
-    ]
-    .align_y(Alignment::Center);
-
-    let progress: Element<Message> = if is_transferring {
-        let transferred = snap.bytes_sent + snap.bytes_received;
-        let fraction = if snap.transfer_total > 0 {
-            (transferred as f32 / snap.transfer_total as f32).clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-        progress_bar(fraction)
-    } else {
-        Space::new().height(4).into()
-    };
-
-    let content = column![top_row, Space::new().height(6), progress].spacing(0);
-
-    container(content)
-        .width(Length::Fill)
-        .padding(iced::Padding::from([10, 20]))
-        .style(|_| {
-            use iced::widget::container;
-            container::Style {
-                background: Some(Background::Color(theme::BG_ELEVATED)),
+    let dot = container(Space::new())
+        .width(Length::Fixed(6.0))
+        .height(Length::Fixed(6.0))
+        .style(|_| container::Style {
+            background: Some(Background::Color(theme::AMBER)),
+            border: Border {
+                radius: 3.0.into(),
                 ..Default::default()
-            }
-        })
-        .into()
+            },
+            ..Default::default()
+        });
+
+    let status_text = text(status_label)
+        .size(10)
+        .font(mono_medium_font())
+        .color(theme::AMBER);
+
+    let detail = text(progress_detail(snap))
+        .size(11)
+        .font(Font::MONOSPACE)
+        .color(theme::TEXT_SECONDARY);
+
+    let bar = container(progress_bar(progress_fraction(snap)))
+        .width(Length::Fixed(180.0))
+        .height(Length::Fixed(3.0));
+
+    let strip = row![
+        dot,
+        Space::new().width(6),
+        status_text,
+        Space::new().width(10),
+        detail,
+        Space::new().width(Length::Fill),
+        bar,
+    ]
+    .align_y(Alignment::Center)
+    .spacing(0)
+    .width(Length::Fill)
+    .padding(iced::Padding::from([7, 14]));
+
+    Some(
+        container(strip)
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(theme::BG_PRIMARY)),
+                ..Default::default()
+            })
+            .into(),
+    )
 }
 
-fn status_indicator_dot(status: &ConnectionStatus) -> Element<'static, Message> {
-    let color = match status {
-        ConnectionStatus::Idle => theme::GREEN,
-        ConnectionStatus::InitialSync => theme::AMBER,
-        ConnectionStatus::Syncing => theme::AMBER,
-        ConnectionStatus::Connecting => theme::AMBER,
-        ConnectionStatus::Paused => theme::YELLOW,
-        ConnectionStatus::AwaitingApproval => theme::YELLOW,
-        ConnectionStatus::Error(_) => theme::RED,
-        ConnectionStatus::Disconnected => theme::RED,
-    };
+fn progress_percent(done: u64, total: u64) -> Option<u32> {
+    if total == 0 {
+        None
+    } else {
+        let ratio = (done as f64 / total as f64) * 100.0;
+        Some(ratio.clamp(0.0, 100.0).floor() as u32)
+    }
+}
 
-    container(Space::new().width(0))
-        .width(Length::Fixed(8.0))
-        .height(Length::Fixed(8.0))
-        .style(move |_| {
-            use iced::widget::container;
-            container::Style {
-                background: Some(Background::Color(color)),
-                border: Border {
-                    radius: 4.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        })
-        .into()
+fn progress_fraction(snap: &SyncSnapshot) -> f32 {
+    if snap.transfer_total > 0 {
+        (snap.transfer_done as f64 / snap.transfer_total as f64).clamp(0.0, 1.0) as f32
+    } else {
+        0.5
+    }
+}
+
+fn progress_detail(snap: &SyncSnapshot) -> String {
+    let files = snap.files_sent + snap.files_received;
+    match progress_percent(snap.transfer_done, snap.transfer_total) {
+        Some(pct) => format!(
+            "{files} file(s) \u{b7} {} ({pct}%)",
+            fmt_bytes(snap.transfer_done)
+        ),
+        None => format!(
+            "{files} file(s) \u{b7} {} transferred",
+            fmt_bytes(snap.transfer_done)
+        ),
+    }
 }
 
 fn progress_bar(fraction: f32) -> Element<'static, Message> {
     let fraction = fraction.clamp(0.0, 1.0);
+    let fill_portion = (fraction * 1000.0).round() as u16;
+    let remaining_portion = 1000u16.saturating_sub(fill_portion);
 
-    let fill = container(Space::new().width(0))
-        .width(Length::FillPortion((fraction * 1000.0) as u16))
-        .height(Length::Fixed(3.0))
-        .style(|_| {
-            use iced::widget::container;
-            container::Style {
+    let fill: Element<Message> = if fill_portion > 0 {
+        container(Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::FillPortion(fill_portion))
+            .height(Length::Fixed(3.0))
+            .style(|_| container::Style {
                 background: Some(Background::Color(theme::AMBER)),
                 border: Border {
                     radius: 2.0.into(),
                     ..Default::default()
                 },
                 ..Default::default()
-            }
-        });
-
-    let remaining_portions = ((1.0 - fraction) * 1000.0) as u16;
-    let remaining: Element<Message> = if remaining_portions > 0 {
-        container(Space::new().width(0))
-            .width(Length::FillPortion(remaining_portions))
-            .height(Length::Fixed(3.0))
-            .style(|_| {
-                use iced::widget::container;
-                container::Style {
-                    background: Some(Background::Color(Color {
-                        r: 0.25,
-                        g: 0.25,
-                        b: 0.28,
-                        a: 1.0,
-                    })),
-                    ..Default::default()
-                }
             })
             .into()
     } else {
-        Space::new().width(0).into()
+        Space::new().width(Length::Fixed(0.0)).into()
+    };
+
+    let remaining: Element<Message> = if remaining_portion > 0 {
+        container(Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::FillPortion(remaining_portion))
+            .height(Length::Fixed(3.0))
+            .style(|_| container::Style::default())
+            .into()
+    } else {
+        Space::new().width(Length::Fixed(0.0)).into()
     };
 
     let bar = row![fill, remaining]
@@ -182,21 +137,14 @@ fn progress_bar(fraction: f32) -> Element<'static, Message> {
 
     container(bar)
         .width(Length::Fill)
-        .style(|_| {
-            use iced::widget::container;
-            container::Style {
-                background: Some(Background::Color(Color {
-                    r: 0.20,
-                    g: 0.20,
-                    b: 0.23,
-                    a: 1.0,
-                })),
-                border: Border {
-                    radius: 2.0.into(),
-                    ..Default::default()
-                },
+        .height(Length::Fixed(3.0))
+        .style(|_| container::Style {
+            background: Some(Background::Color(theme::PANEL_3)),
+            border: Border {
+                radius: 2.0.into(),
                 ..Default::default()
-            }
+            },
+            ..Default::default()
         })
         .into()
 }
