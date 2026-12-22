@@ -1,7 +1,7 @@
 use crate::app::{share_accessible, NotesApp, NotesState};
 use crate::fs_util::{
-    full_base_rel, full_rel, hash_content, now_ms, parse_dir_rel, parse_note_rel, safe_kind,
-    walk_notes, WalkEntry,
+    full_base_rel, full_rel, hash_content, lock_key, note_rel_from_name, now_ms, parse_dir_rel,
+    parse_note_rel, safe_kind, walk_notes, WalkEntry,
 };
 use bytehive_core::safefs::{EntryKind, RelPath, SafeRoot};
 use bytehive_core::users::AuthContext;
@@ -14,7 +14,7 @@ use std::io;
 /// Maximum number of search results returned by `/api/notes/search`.
 pub const MAX_SEARCH_RESULTS: usize = 100;
 
-fn json_status(status: u16, value: Value) -> HttpResponse {
+pub(crate) fn json_status(status: u16, value: Value) -> HttpResponse {
     HttpResponse {
         status,
         content_type: "application/json; charset=utf-8".into(),
@@ -27,7 +27,7 @@ fn forbidden() -> HttpResponse {
     json_status(403, json!({ "error": "forbidden" }))
 }
 
-fn conflict_note(current_content: String, current_hash: String) -> HttpResponse {
+pub(crate) fn conflict_note(current_content: String, current_hash: String) -> HttpResponse {
     json_status(
         409,
         json!({
@@ -38,7 +38,7 @@ fn conflict_note(current_content: String, current_hash: String) -> HttpResponse 
     )
 }
 
-fn payload_too_large(msg: String) -> HttpResponse {
+pub(crate) fn payload_too_large(msg: String) -> HttpResponse {
     json_status(413, json!({ "error": msg }))
 }
 
@@ -180,6 +180,13 @@ fn entry_json(entry: &WalkEntry) -> Value {
 
 impl NotesApp {
     pub fn handle_list(&self, req: &HttpRequest, auth: &AuthContext) -> HttpResponse {
+        match self.snapshot() {
+            Ok(state) if state.config.target_share().is_none() => {
+                return crate::local::handle_list(self, &state, req, auth)
+            }
+            Err(r) => return r,
+            Ok(_) => {}
+        }
         let ctx = match request_ctx(self, req, auth) {
             Ok(c) => c,
             Err(r) => return r,
@@ -258,6 +265,13 @@ impl NotesApp {
     }
 
     pub fn handle_read(&self, req: &HttpRequest, auth: &AuthContext) -> HttpResponse {
+        match self.snapshot() {
+            Ok(state) if state.config.target_share().is_none() => {
+                return crate::local::handle_read(self, &state, req, auth)
+            }
+            Err(r) => return r,
+            Ok(_) => {}
+        }
         let ctx = match request_ctx(self, req, auth) {
             Ok(c) => c,
             Err(r) => return r,
@@ -311,6 +325,13 @@ impl NotesApp {
     }
 
     pub fn handle_write(&self, req: &HttpRequest, auth: &AuthContext) -> HttpResponse {
+        match self.snapshot() {
+            Ok(state) if state.config.target_share().is_none() => {
+                return crate::local::handle_write(self, &state, req, auth)
+            }
+            Err(r) => return r,
+            Ok(_) => {}
+        }
         #[derive(Deserialize)]
         struct WriteBody {
             path: String,
@@ -486,6 +507,13 @@ impl NotesApp {
     }
 
     pub fn handle_delete(&self, req: &HttpRequest, auth: &AuthContext) -> HttpResponse {
+        match self.snapshot() {
+            Ok(state) if state.config.target_share().is_none() => {
+                return crate::local::handle_delete(self, &state, req, auth)
+            }
+            Err(r) => return r,
+            Ok(_) => {}
+        }
         let ctx = match request_ctx(self, req, auth) {
             Ok(c) => c,
             Err(r) => return r,
@@ -531,7 +559,140 @@ impl NotesApp {
         HttpResponse::ok_json(json!({ "ok": true, "path": path_str }))
     }
 
+    pub fn handle_rename(&self, req: &HttpRequest, auth: &AuthContext) -> HttpResponse {
+        match self.snapshot() {
+            Ok(state) if state.config.target_share().is_none() => {
+                return crate::local::handle_rename(self, &state, req, auth)
+            }
+            Err(r) => return r,
+            Ok(_) => {}
+        }
+        #[derive(Deserialize)]
+        struct RenameBody {
+            path: String,
+            name: String,
+            #[serde(default)]
+            action_ms: Option<u64>,
+        }
+        let body: RenameBody = match serde_json::from_slice(&req.body) {
+            Ok(b) => b,
+            Err(_) => {
+                return HttpResponse::bad_request("expected JSON {path, name, action_ms?}")
+            }
+        };
+        let old_rel = match parse_note_rel(&body.path) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::bad_request(e.to_string()),
+        };
+        let new_rel = match note_rel_from_name(old_rel.parent().as_ref(), &body.name) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::bad_request(e.to_string()),
+        };
+        let ctx = match request_ctx(self, req, auth) {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        let old_full = full_rel(ctx.state.folder.as_ref(), &old_rel);
+        let new_full = full_rel(ctx.state.folder.as_ref(), &new_rel);
+        let old_role = NotesApp::role_at(&ctx.state, &ctx.auth, &ctx.share.id, &old_full);
+        if !old_role.can_write() {
+            return forbidden();
+        }
+        let new_role = NotesApp::role_at(&ctx.state, &ctx.auth, &ctx.share.id, &new_full);
+        if !new_role.can_write() {
+            return forbidden();
+        }
+
+        let action_ms = body.action_ms.unwrap_or_else(now_ms);
+        let old_path_str = old_rel.to_string_lossy();
+        let new_path_str = new_rel.to_string_lossy();
+        let new_name = new_rel.file_name().to_string_lossy().into_owned();
+        let new_title = new_name
+            .strip_suffix(".md")
+            .unwrap_or(&new_name)
+            .to_string();
+
+        // Renaming to the same path is an idempotent no-op: do not touch disk
+        // or publish an event.
+        if old_rel == new_rel {
+            return HttpResponse::ok_json(json!({
+                "ok": true,
+                "old_path": old_path_str,
+                "path": new_path_str,
+                "name": new_name,
+                "title": new_title,
+                "action_ms": action_ms,
+            }));
+        }
+
+        // Serialise concurrent writes/renames on both paths; always lock in
+        // deterministic key order to avoid deadlocks.
+        let old_key = lock_key(&ctx.share.id, &old_full);
+        let new_key = lock_key(&ctx.share.id, &new_full);
+        let (first, second) = if old_key <= new_key {
+            (
+                self.path_lock_for(&ctx.share.id, &old_full),
+                self.path_lock_for(&ctx.share.id, &new_full),
+            )
+        } else {
+            (
+                self.path_lock_for(&ctx.share.id, &new_full),
+                self.path_lock_for(&ctx.share.id, &old_full),
+            )
+        };
+        let _guard_first = first.lock();
+        let _guard_second = second.lock();
+
+        match safe_kind(&ctx.safe, &old_full) {
+            Ok(Some(EntryKind::File)) => {}
+            Ok(Some(EntryKind::Symlink)) | Ok(None) => {
+                return HttpResponse::not_found("note not found")
+            }
+            Ok(Some(EntryKind::Dir)) => return HttpResponse::bad_request("is a directory"),
+            Ok(Some(EntryKind::Other)) => return HttpResponse::not_found("note not found"),
+            Err(e) => return map_io(e),
+        }
+        match safe_kind(&ctx.safe, &new_full) {
+            Ok(Some(_)) => return json_status(409, json!({ "error": "name taken" })),
+            Ok(None) => {}
+            Err(e) => return map_io(e),
+        }
+        if let Err(e) = ctx.safe.rename(&old_full, &new_full) {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                return json_status(409, json!({ "error": "name taken" }));
+            }
+            return map_io(e);
+        }
+
+        NotesApp::publish_bus(
+            &ctx.state,
+            "notes.renamed",
+            json!({
+                "share_id": ctx.share.id,
+                "path": new_path_str,
+                "old_path": old_path_str,
+                "action_ms": action_ms,
+                "user": ctx.auth.username,
+            }),
+        );
+        HttpResponse::ok_json(json!({
+            "ok": true,
+            "old_path": old_path_str,
+            "path": new_path_str,
+            "name": new_name,
+            "title": new_title,
+            "action_ms": action_ms,
+        }))
+    }
+
     pub fn handle_mkdir(&self, req: &HttpRequest, auth: &AuthContext) -> HttpResponse {
+        match self.snapshot() {
+            Ok(state) if state.config.target_share().is_none() => {
+                return crate::local::handle_mkdir(self, &state, req, auth)
+            }
+            Err(r) => return r,
+            Ok(_) => {}
+        }
         #[derive(Deserialize)]
         struct MkdirBody {
             path: String,
@@ -569,6 +730,13 @@ impl NotesApp {
     }
 
     pub fn handle_search(&self, req: &HttpRequest, auth: &AuthContext) -> HttpResponse {
+        match self.snapshot() {
+            Ok(state) if state.config.target_share().is_none() => {
+                return crate::local::handle_search(self, &state, req, auth)
+            }
+            Err(r) => return r,
+            Ok(_) => {}
+        }
         let ctx = match request_ctx(self, req, auth) {
             Ok(c) => c,
             Err(r) => return r,

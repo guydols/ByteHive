@@ -64,6 +64,62 @@ pub fn parse_note_rel(raw: &str) -> io::Result<RelPath> {
     Ok(rp)
 }
 
+/// Build a notes-relative `.md` path from a user-supplied note name and the
+/// note's parent directory (`None` = notes folder root).
+///
+/// Trims surrounding whitespace, strips one optional trailing `.md` suffix
+/// case-insensitively, trims again, then validates the resulting `<name>.md`
+/// filename. Spaces and unicode are preserved. The final path is validated via
+/// `parse_note_rel`.
+pub fn note_rel_from_name(dir: Option<&RelPath>, name: &str) -> io::Result<RelPath> {
+    let trimmed = name.trim();
+    let without_ext = if trimmed.len() >= 3
+        && trimmed.is_char_boundary(trimmed.len() - 3)
+        && trimmed[trimmed.len() - 3..].eq_ignore_ascii_case(".md")
+    {
+        &trimmed[..trimmed.len() - 3]
+    } else {
+        trimmed
+    };
+    let stem = without_ext.trim();
+    if stem.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "name required",
+        ));
+    }
+    if stem == "." || stem == ".." {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid name",
+        ));
+    }
+    if stem.contains('/') || stem.contains('\0') || stem.chars().any(|c| c.is_control()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid name",
+        ));
+    }
+    let filename = format!("{stem}.md");
+    if filename.len() > 255 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "name too long",
+        ));
+    }
+    if is_excluded_entry_name(&filename) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "name is reserved",
+        ));
+    }
+    let joined = match dir {
+        Some(d) => format!("{}/{}", d, filename),
+        None => filename,
+    };
+    parse_note_rel(&joined)
+}
+
 /// Validate a notes-relative directory prefix for list/mkdir. Empty/`.` means
 /// the notes folder itself (`Ok(None)`). Trailing/repeated separators and `.`
 /// components are collapsed (like grant prefixes); `..`, absolute paths,

@@ -29,6 +29,10 @@ struct Running {
 }
 
 fn start_cfg(cfg: FrameworkConfig) -> Running {
+    start_cfg_at(cfg, PathBuf::from("config.toml"))
+}
+
+fn start_cfg_at(cfg: FrameworkConfig, config_path: PathBuf) -> Running {
     let app = NotesApp::new();
     let bus = MessageBus::new();
     let shares = ShareStore::from_config(&cfg, None);
@@ -38,7 +42,7 @@ fn start_cfg(cfg: FrameworkConfig) -> Running {
         config: cfg.app_config("notes"),
         shutdown: rx,
         auth_service: UserStore::empty(),
-        config_path: PathBuf::from("config.toml"),
+        config_path,
         shares,
     };
     app.start(ctx).expect("notes start");
@@ -131,13 +135,15 @@ impl Fx {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("share");
         std::fs::create_dir_all(&root).unwrap();
+        let config_dir = tmp.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
         let cfg = FrameworkConfig {
             shares: vec![share_def("s1", "Docs", &root, "owner")],
             grants,
             apps: notes_apps(folder, share_id, max),
             ..Default::default()
         };
-        let running = start_cfg(cfg);
+        let running = start_cfg_at(cfg, config_dir.join("config.toml"));
         Self {
             _tmp: tmp,
             root,
@@ -426,7 +432,7 @@ fn percent_decode_and_query_param_edge_cases() {
 
 #[test]
 fn list_prefix_filters_symlink_prefix_and_outside_grants() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     assert_eq!(fx.call(&write_req("alpha.md", "a", Some(""), &eve())).status, 200);
     assert_eq!(
         fx.call(&write_req("sub/beta.md", "b", Some(""), &eve())).status,
@@ -451,7 +457,7 @@ fn list_prefix_filters_symlink_prefix_and_outside_grants() {
         grant("s1", "user", "dave", "none", "Notes/sub"),
         grant("s1", "user", "carol", "viewer", "Notes/sub"),
     ];
-    let fx2 = Fx::new(grants, None, None, None);
+    let fx2 = Fx::new(grants, None, Some("s1"), None);
     assert_eq!(
         fx2.call(&write_req("sub/beta.md", "b", Some(""), &owner())).status,
         200
@@ -472,7 +478,7 @@ fn list_and_search_walk_errors_when_notes_folder_is_symlink_or_file() {
     symlink(outside.path(), root.join("Notes")).unwrap();
     let cfg = FrameworkConfig {
         shares: vec![share_def("s1", "Docs", &root, "owner")],
-        apps: notes_apps(None, None, None),
+        apps: notes_apps(None, Some("s1"), None),
         ..Default::default()
     };
     let r = start_cfg(cfg);
@@ -498,7 +504,7 @@ fn list_and_search_walk_errors_when_notes_folder_is_symlink_or_file() {
     std::fs::write(root2.join("Notes"), b"not a directory").unwrap();
     let cfg2 = FrameworkConfig {
         shares: vec![share_def("s1", "Docs", &root2, "owner")],
-        apps: notes_apps(None, None, None),
+        apps: notes_apps(None, Some("s1"), None),
         ..Default::default()
     };
     let r2 = start_cfg(cfg2);
@@ -523,7 +529,7 @@ fn list_and_search_walk_errors_when_notes_folder_is_symlink_or_file() {
 
 #[test]
 fn empty_folder_config_uses_share_root_and_top_level_writes() {
-    let fx = Fx::new(default_grants(), Some(""), None, None);
+    let fx = Fx::new(default_grants(), Some(""), Some("s1"), None);
     let w = fx.call(&write_req("top.md", "root note", Some(""), &eve()));
     assert_eq!(w.status, 200, "{:?}", body_json(&w));
     assert!(fx.root.join("top.md").is_file());
@@ -539,7 +545,7 @@ fn empty_folder_config_uses_share_root_and_top_level_writes() {
 
 #[test]
 fn read_write_delete_reject_special_file_kinds_and_bad_requests() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     std::fs::create_dir_all(fx.notes_root()).unwrap();
     std::fs::create_dir_all(fx.notes_root().join("dir.md")).unwrap();
     let _sock = UnixListener::bind(fx.notes_root().join("sock.md")).unwrap();
@@ -600,7 +606,7 @@ fn write_mkdir_parent_permission_edges() {
         grant("s1", "user", "eve", "editor", "Notes/sub/new.md"),
         grant("s1", "user", "eve", "editor", "Notes/sub/newdir"),
     ];
-    let fx = Fx::new(grants, None, None, None);
+    let fx = Fx::new(grants, None, Some("s1"), None);
     let w = fx.call(&write_req("sub/new.md", "x", Some(""), &eve()));
     assert_eq!(w.status, 403);
     assert!(!fx.notes_root().join("sub/new.md").exists());
@@ -618,7 +624,7 @@ fn write_mkdir_parent_permission_edges() {
 
 #[test]
 fn mkdir_bad_bodies_and_existing_file_failure() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     // Invalid JSON -> 400.
     assert_eq!(
         fx.call(&req_raw("POST", "/mkdir", "", b"{oops", Some(&eve())))
@@ -696,7 +702,7 @@ fn registry_route_sanity_unchanged() {
     std::fs::create_dir_all(&root).unwrap();
     let mut cfg = FrameworkConfig::default();
     cfg.shares = vec![share_def("s1", "Docs", &root, "owner")];
-    cfg.apps = notes_apps(None, None, None);
+    cfg.apps = notes_apps(None, Some("s1"), None);
     let cfg = Arc::new(cfg);
     let shares = ShareStore::from_config(&cfg, None);
     let registry = AppRegistry::new(

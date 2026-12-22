@@ -10,10 +10,12 @@ pub const DEFAULT_MAX_NOTE_BYTES: u64 = 1_000_000;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct NotesConfig {
-    /// Target share id or name. Empty/absent = first share accessible to the
-    /// caller (and the first configured share at startup).
+    /// Target share id or name for share-backed mode. When unset or empty
+    /// (after trimming), notes use the local JSON fallback at
+    /// `<config_dir>/notes.json` next to `config.toml`.
     pub share_id: Option<String>,
-    /// Folder relative to the share root. Default `"Notes"`.
+    /// Folder relative to the share root (share-backed mode only; ignored in
+    /// local JSON mode). Default `"Notes"`.
     pub folder: String,
     /// Optional note size cap in bytes. `None` = 1,000,000.
     pub max_note_bytes: Option<u64>,

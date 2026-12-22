@@ -22,6 +22,10 @@ struct Running {
 }
 
 fn start_cfg(cfg: FrameworkConfig) -> Running {
+    start_cfg_at(cfg, PathBuf::from("config.toml"))
+}
+
+fn start_cfg_at(cfg: FrameworkConfig, config_path: PathBuf) -> Running {
     let app = NotesApp::new();
     let bus = MessageBus::new();
     let shares = ShareStore::from_config(&cfg, None);
@@ -31,7 +35,7 @@ fn start_cfg(cfg: FrameworkConfig) -> Running {
         config: cfg.app_config("notes"),
         shutdown: rx,
         auth_service: UserStore::empty(),
-        config_path: PathBuf::from("config.toml"),
+        config_path,
         shares,
     };
     app.start(ctx).expect("notes start");
@@ -120,6 +124,7 @@ fn default_grants() -> Vec<GrantDef> {
 struct Fx {
     _tmp: TempDir,
     root: PathBuf,
+    config_dir: PathBuf,
     running: Running,
 }
 
@@ -128,16 +133,19 @@ impl Fx {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("share");
         std::fs::create_dir_all(&root).unwrap();
+        let config_dir = tmp.path().join("cfg");
+        std::fs::create_dir_all(&config_dir).unwrap();
         let cfg = FrameworkConfig {
             shares: vec![share_def("s1", "Docs", &root, "owner")],
             grants,
             apps: notes_apps(folder, share_id, max),
             ..Default::default()
         };
-        let running = start_cfg(cfg);
+        let running = start_cfg_at(cfg, config_dir.join("config.toml"));
         Self {
             _tmp: tmp,
             root,
+            config_dir,
             running,
         }
     }
@@ -148,6 +156,10 @@ impl Fx {
 
     fn notes_root(&self) -> PathBuf {
         self.root.join("Notes")
+    }
+
+    fn local_notes_path(&self) -> PathBuf {
+        self.config_dir.join("notes.json")
     }
 
     fn call(&self, req: &HttpRequest) -> HttpResponse {
@@ -249,7 +261,12 @@ fn manifest_and_config_defaults() {
     assert_eq!(m.nav_label, "Notes");
     assert!(!m.nav_icon.is_empty());
     assert!(m.show_in_nav);
-    for topic in ["notes.created", "notes.updated", "notes.deleted"] {
+    for topic in [
+        "notes.created",
+        "notes.updated",
+        "notes.deleted",
+        "notes.renamed",
+    ] {
         assert!(m.publishes.contains(&topic), "missing publish {topic}");
     }
     let cfg = NotesConfig::default();
@@ -259,7 +276,7 @@ fn manifest_and_config_defaults() {
 
 #[test]
 fn ui_route_serves_embedded_html_without_auth() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     for path in ["/apps/notes", "/apps/notes/", "/apps/notes/some/sub"] {
         let r = HttpRequest {
             method: "GET".into(),
@@ -281,7 +298,7 @@ fn ui_route_serves_embedded_html_without_auth() {
 
 #[test]
 fn api_requires_non_empty_user_header_or_auth_context() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     // No auth at all.
     let anon = req("GET", "/list", "", None, None);
     assert_eq!(fx.call(&anon).status, 401);
@@ -323,7 +340,7 @@ fn api_requires_non_empty_user_header_or_auth_context() {
 
 #[test]
 fn create_list_read_hash_and_bus_created() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     let rx = fx.running.bus.sub("notes.created");
     let resp = fx.call(&write_req("hello.md", "# Hi\n", Some(""), &eve()));
     assert_eq!(resp.status, 200, "{:?}", body_json(&resp));
@@ -388,7 +405,7 @@ fn create_list_read_hash_and_bus_created() {
 
 #[test]
 fn write_existing_stale_or_missing_base_hash_returns_409_and_updates_when_matching() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     let created = fx.call(&write_req("note.md", "v1", Some(""), &eve()));
     assert_eq!(created.status, 200);
     let h1 = body_json(&created)["hash"].as_str().unwrap().to_string();
@@ -446,7 +463,7 @@ fn write_existing_stale_or_missing_base_hash_returns_409_and_updates_when_matchi
 
 #[test]
 fn write_size_cap_returns_413() {
-    let fx = Fx::new(default_grants(), None, None, Some(10));
+    let fx = Fx::new(default_grants(), None, Some("s1"), Some(10));
     let over = fx.call(&write_req("big.md", "12345678901", Some(""), &eve()));
     assert_eq!(over.status, 413);
     assert!(!fx.notes_root().join("big.md").exists());
@@ -463,7 +480,7 @@ fn write_size_cap_returns_413() {
 
 #[test]
 fn concurrent_same_base_hash_writes_one_wins_one_409() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     let created = fx.call(&write_req("race.md", "base", Some(""), &eve()));
     assert_eq!(created.status, 200);
     let base_hash = body_json(&created)["hash"].as_str().unwrap().to_string();
@@ -512,7 +529,7 @@ fn concurrent_same_base_hash_writes_one_wins_one_409() {
 
 #[test]
 fn viewer_is_read_only_and_outsider_is_denied() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     assert_eq!(
         fx.call(&write_req("doc.md", "hello", Some(""), &eve())).status,
         200
@@ -583,7 +600,7 @@ fn viewer_is_read_only_and_outsider_is_denied() {
 
 #[test]
 fn editor_creates_folder_tree_on_write_and_viewer_cannot() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     let resp = fx.call(&write_req("sub/deep/note.md", "deep", Some(""), &eve()));
     assert_eq!(resp.status, 200, "{:?}", body_json(&resp));
     assert_eq!(
@@ -600,7 +617,7 @@ fn editor_creates_folder_tree_on_write_and_viewer_cannot() {
 
 #[test]
 fn only_md_paths_and_safe_relpaths_are_accepted() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     for (path, expect) in [
         ("plain.txt", 400),
         ("../escape.md", 400),
@@ -653,7 +670,7 @@ fn only_md_paths_and_safe_relpaths_are_accepted() {
 
 #[test]
 fn symlinks_are_never_followed_and_bh_dir_is_rejected() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     std::fs::create_dir_all(fx.notes_root()).unwrap();
     let outside = TempDir::new().unwrap();
     std::fs::write(outside.path().join("secret.md"), b"SECRET").unwrap();
@@ -725,7 +742,7 @@ fn symlinks_are_never_followed_and_bh_dir_is_rejected() {
     symlink(&real, &link).unwrap();
     let cfg = FrameworkConfig {
         shares: vec![share_def("s1", "Docs", &link, "owner")],
-        apps: notes_apps(None, None, None),
+        apps: notes_apps(None, Some("s1"), None),
         ..Default::default()
     };
     let running = start_cfg(cfg);
@@ -744,7 +761,7 @@ fn symlinks_are_never_followed_and_bh_dir_is_rejected() {
 
 #[test]
 fn prefix_grants_filter_list_read_and_search() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     let grants = default_grants();
     assert!(grants.iter().any(|g| g.principal == "carol"));
     // carol has viewer on Notes/sub only.
@@ -799,7 +816,7 @@ fn prefix_grants_filter_list_read_and_search() {
 
 #[test]
 fn list_filters_temp_lock_non_md_and_symlinks() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     std::fs::create_dir_all(fx.notes_root().join("sub")).unwrap();
     std::fs::write(fx.notes_root().join("a.md"), b"aaa").unwrap();
     std::fs::write(fx.notes_root().join("b.txt"), b"txt").unwrap();
@@ -844,7 +861,7 @@ fn list_filters_temp_lock_non_md_and_symlinks() {
 
 #[test]
 fn search_matches_name_and_content_case_insensitively_and_caps_at_100() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     assert_eq!(
         fx.call(&write_req("alpha.md", "Hello World", Some(""), &eve())).status,
         200
@@ -904,7 +921,7 @@ fn search_matches_name_and_content_case_insensitively_and_caps_at_100() {
 
 #[test]
 fn delete_is_editor_only_and_publishes_event() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     assert_eq!(
         fx.call(&write_req("gone.md", "bye", Some(""), &eve())).status,
         200
@@ -935,6 +952,866 @@ fn delete_is_editor_only_and_publishes_event() {
     assert_eq!(again.status, 404);
     // Read after delete -> 404.
     assert_eq!(fx.call(&read_req("gone.md", &eve())).status, 404);
+}
+
+fn rename_req(old_path: &str, name: &str, action_ms: Option<u64>, auth: &AuthContext) -> HttpRequest {
+    let mut body = json!({ "path": old_path, "name": name });
+    if let Some(ms) = action_ms {
+        body["action_ms"] = json!(ms);
+    }
+    req("POST", "/rename", "", Some(body), Some(auth))
+}
+
+#[test]
+fn rename_moves_note_in_same_folder_and_publishes_event() {
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
+    assert_eq!(
+        fx.call(&write_req("old.md", "# Content\n", Some(""), &eve())).status,
+        200
+    );
+    let rx = fx.running.bus.sub("notes.renamed");
+
+    let resp = fx.call(&rename_req("old.md", "My Note", Some(2222), &eve()));
+    assert_eq!(resp.status, 200, "{:?}", body_json(&resp));
+    let body = body_json(&resp);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["old_path"], "old.md");
+    assert_eq!(body["path"], "My Note.md");
+    assert_eq!(body["name"], "My Note.md");
+    assert_eq!(body["title"], "My Note");
+    assert_eq!(body["action_ms"], 2222);
+
+    assert!(!fx.notes_root().join("old.md").exists());
+    assert_eq!(
+        std::fs::read(fx.notes_root().join("My Note.md")).unwrap(),
+        b"# Content\n"
+    );
+
+    let msg = rx.try_recv().expect("notes.renamed event");
+    assert_eq!(msg.source, "notes");
+    assert_eq!(msg.topic, "notes.renamed");
+    assert_eq!(msg.payload["share_id"], "s1");
+    assert_eq!(msg.payload["path"], "My Note.md");
+    assert_eq!(msg.payload["old_path"], "old.md");
+    assert_eq!(msg.payload["action_ms"], 2222);
+    assert_eq!(msg.payload["user"], "eve");
+}
+
+#[test]
+fn rename_handles_md_suffix_and_nested_folders() {
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
+    assert_eq!(
+        fx.call(&write_req("sub/old.md", "nested", Some(""), &eve())).status,
+        200
+    );
+    // Supplied name already ends with .md -> not doubled, folder kept.
+    let with_ext = fx.call(&rename_req("sub/old.md", "Ideas.md", None, &eve()));
+    assert_eq!(with_ext.status, 200, "{:?}", body_json(&with_ext));
+    let j = body_json(&with_ext);
+    assert_eq!(j["old_path"], "sub/old.md");
+    assert_eq!(j["path"], "sub/Ideas.md");
+    assert_eq!(j["name"], "Ideas.md");
+    assert_eq!(j["title"], "Ideas");
+    assert!(fx.notes_root().join("sub/Ideas.md").is_file());
+    assert!(!fx.notes_root().join("sub/old.md").exists());
+    assert!(!fx.notes_root().join("sub/Ideas.md.md").exists());
+
+    // Without .md suffix, still stays in the same nested folder.
+    let no_ext = fx.call(&rename_req("sub/Ideas.md", "  Renamed Note  ", None, &eve()));
+    assert_eq!(no_ext.status, 200, "{:?}", body_json(&no_ext));
+    assert_eq!(body_json(&no_ext)["path"], "sub/Renamed Note.md");
+    assert!(fx.notes_root().join("sub/Renamed Note.md").is_file());
+    assert_eq!(
+        std::fs::read(fx.notes_root().join("sub/Renamed Note.md")).unwrap(),
+        b"nested"
+    );
+}
+
+#[test]
+fn rename_same_name_is_idempotent_noop() {
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
+    assert_eq!(
+        fx.call(&write_req("same.md", "body", Some(""), &eve())).status,
+        200
+    );
+    let before_mtime = std::fs::metadata(fx.notes_root().join("same.md"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let rx = fx.running.bus.sub("notes.renamed");
+
+    // Name given without .md resolves to the exact same path.
+    let resp = fx.call(&rename_req("same.md", "same", Some(3333), &eve()));
+    assert_eq!(resp.status, 200, "{:?}", body_json(&resp));
+    let j = body_json(&resp);
+    assert_eq!(j["ok"], true);
+    assert_eq!(j["old_path"], "same.md");
+    assert_eq!(j["path"], "same.md");
+    assert_eq!(j["name"], "same.md");
+    assert_eq!(j["title"], "same");
+    assert_eq!(j["action_ms"], 3333);
+
+    let after_mtime = std::fs::metadata(fx.notes_root().join("same.md"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(before_mtime, after_mtime);
+    assert_eq!(
+        std::fs::read(fx.notes_root().join("same.md")).unwrap(),
+        b"body"
+    );
+    assert!(rx.try_recv().is_err(), "no-op rename must not publish an event");
+}
+
+#[test]
+fn rename_collision_returns_409_and_keeps_source() {
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
+    assert_eq!(
+        fx.call(&write_req("a.md", "A", Some(""), &eve())).status,
+        200
+    );
+    assert_eq!(
+        fx.call(&write_req("b.md", "B", Some(""), &eve())).status,
+        200
+    );
+    std::fs::create_dir_all(fx.notes_root().join("dir.md")).unwrap();
+
+    let resp = fx.call(&rename_req("a.md", "b", None, &eve()));
+    assert_eq!(resp.status, 409);
+    assert_eq!(body_json(&resp), json!({ "error": "name taken" }));
+    assert_eq!(std::fs::read(fx.notes_root().join("a.md")).unwrap(), b"A");
+    assert_eq!(std::fs::read(fx.notes_root().join("b.md")).unwrap(), b"B");
+
+    // Any existing destination entry (including directories) conflicts.
+    let dir_resp = fx.call(&rename_req("a.md", "dir", None, &eve()));
+    assert_eq!(dir_resp.status, 409);
+    assert_eq!(body_json(&dir_resp), json!({ "error": "name taken" }));
+    assert!(fx.notes_root().join("a.md").is_file());
+}
+
+#[test]
+fn rename_validates_names_paths_and_source_kind() {
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
+    assert_eq!(
+        fx.call(&write_req("src.md", "x", Some(""), &eve())).status,
+        200
+    );
+    std::fs::create_dir_all(fx.notes_root().join("dir.md")).unwrap();
+
+    // Invalid JSON -> 400.
+    let bad_json = fx.call(&req(
+        "POST",
+        "/rename",
+        "",
+        Some(json!({ "path": "src.md" })),
+        Some(&eve()),
+    ));
+    assert_eq!(bad_json.status, 400);
+    let raw_bad = fx.call(&HttpRequest {
+        method: "POST".into(),
+        path: "/api/notes/rename".into(),
+        query: String::new(),
+        headers: HashMap::new(),
+        body: b"not-json".to_vec(),
+        auth: Some(eve()),
+    });
+    assert_eq!(raw_bad.status, 400);
+
+    for bad_name in [
+        "",
+        "   ",
+        ".",
+        "..",
+        "a/b",
+        ".md",
+        "a\u{0007}b",
+        ".~lock.src",
+    ] {
+        let resp = fx.call(&rename_req("src.md", bad_name, None, &eve()));
+        assert_eq!(resp.status, 400, "name {bad_name:?}");
+    }
+    let too_long = "a".repeat(253); // 253 + ".md" = 256 bytes > 255
+    assert_eq!(
+        fx.call(&rename_req("src.md", &too_long, None, &eve())).status,
+        400
+    );
+
+    // Invalid source paths -> 400.
+    for bad_path in ["", "src.txt", "../src.md", "/src.md", ".bh_filesync/src.md"] {
+        let resp = fx.call(&rename_req(bad_path, "New", None, &eve()));
+        assert_eq!(resp.status, 400, "path {bad_path:?}");
+    }
+
+    // Missing source -> 404; symlink source -> 404; directory source -> 400.
+    assert_eq!(
+        fx.call(&rename_req("missing.md", "New", None, &eve())).status,
+        404
+    );
+    let outside = TempDir::new().unwrap();
+    std::fs::write(outside.path().join("target.md"), b"outside").unwrap();
+    symlink(
+        outside.path().join("target.md"),
+        fx.notes_root().join("link.md"),
+    )
+    .unwrap();
+    assert_eq!(
+        fx.call(&rename_req("link.md", "New", None, &eve())).status,
+        404
+    );
+    assert_eq!(
+        fx.call(&rename_req("dir.md", "New", None, &eve())).status,
+        400
+    );
+    assert_eq!(body_json(&fx.call(&rename_req("dir.md", "New", None, &eve())))["error"], "is a directory");
+    assert!(fx.notes_root().join("src.md").is_file());
+    assert_eq!(
+        std::fs::read(outside.path().join("target.md")).unwrap(),
+        b"outside"
+    );
+}
+
+#[test]
+fn rename_permissions_require_write_on_source_and_destination() {
+    // Viewer on the notes folder cannot rename.
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
+    assert_eq!(
+        fx.call(&write_req("perm.md", "x", Some(""), &eve())).status,
+        200
+    );
+    assert_eq!(
+        fx.call(&rename_req("perm.md", "Renamed", None, &bob())).status,
+        403
+    );
+    // Carol has a viewer grant on Notes/sub only.
+    std::fs::create_dir_all(fx.notes_root().join("sub")).unwrap();
+    std::fs::write(fx.notes_root().join("sub/c.md"), b"c").unwrap();
+    assert_eq!(
+        fx.call(&rename_req("sub/c.md", "Renamed", None, &carol())).status,
+        403
+    );
+    assert!(fx.notes_root().join("perm.md").is_file());
+    assert!(fx.notes_root().join("sub/c.md").is_file());
+
+    // Editor with write on the exact source path only has no write on the
+    // destination sibling path -> 403.
+    let grants = vec![grant("s1", "user", "eve", "editor", "Notes/sub/old.md")];
+    let fx2 = Fx::new(grants, None, Some("s1"), None);
+    std::fs::create_dir_all(fx2.notes_root().join("sub")).unwrap();
+    std::fs::write(fx2.notes_root().join("sub/old.md"), b"old").unwrap();
+    let denied = fx2.call(&rename_req("sub/old.md", "new", None, &eve()));
+    assert_eq!(denied.status, 403);
+    assert!(fx2.notes_root().join("sub/old.md").is_file());
+    assert!(!fx2.notes_root().join("sub/new.md").exists());
+}
+
+#[test]
+fn local_mode_unset_and_empty_share_id_store_next_to_config() {
+    for share_id in [None, Some(""), Some("   ")] {
+        let fx = Fx::new(default_grants(), Some("Ignored/Notes"), share_id, None);
+        assert!(!fx.local_notes_path().exists());
+
+        // Any authenticated user (bob has only viewer in grants) acts as editor.
+        let w = fx.call(&write_req("hello.md", "# hi\n", Some(""), &bob()));
+        assert_eq!(w.status, 200, "share_id={share_id:?} {:?}", body_json(&w));
+        let wj = body_json(&w);
+        assert_eq!(wj["ok"], true);
+        assert_eq!(wj["path"], "hello.md");
+        assert_eq!(wj["created"], true);
+
+        // Stored in notes.json next to the config path; nothing in the share.
+        assert!(fx.local_notes_path().is_file());
+        assert!(!fx.root.join("Ignored").exists());
+        assert!(!fx.root.join("Notes").exists());
+        assert!(!fx.root.join("Ignored/Notes").exists());
+
+        let store: Value =
+            serde_json::from_slice(&std::fs::read(fx.local_notes_path()).unwrap()).unwrap();
+        assert_eq!(store["version"], 1);
+        assert_eq!(store["notes"]["hello.md"]["content"], "# hi\n");
+        assert!(store["notes"]["hello.md"]["modified_ms"].as_u64().unwrap() > 0);
+        assert_eq!(store["folders"], json!({}));
+
+        let read = fx.call(&read_req("hello.md", &eve()));
+        assert_eq!(read.status, 200, "{:?}", body_json(&read));
+        let rj = body_json(&read);
+        assert_eq!(rj["content"], "# hi\n");
+        assert_eq!(rj["editable"], true);
+        assert_eq!(rj["role"], "editor");
+        assert_eq!(rj["path"], "hello.md");
+        assert_eq!(rj["hash"], hash_content(b"# hi\n"));
+
+        let list = fx.call(&list_req("", &carol()));
+        assert_eq!(list.status, 200);
+        assert_eq!(list_paths(&list), vec!["hello.md".to_string()]);
+    }
+}
+
+#[test]
+fn local_crud_mkdir_rename_search_and_bus_events() {
+    let fx = Fx::new(default_grants(), None, None, None);
+    let created_rx = fx.running.bus.sub("notes.created");
+    let updated_rx = fx.running.bus.sub("notes.updated");
+    let deleted_rx = fx.running.bus.sub("notes.deleted");
+    let renamed_rx = fx.running.bus.sub("notes.renamed");
+
+    // Unauthenticated -> 401 on local mode too.
+    let anon = req("GET", "/list", "", None, None);
+    assert_eq!(fx.call(&anon).status, 401);
+
+    // Create nested note; ancestors are auto-created as folders.
+    let w = fx.call(&write_req("sub/idea.md", "# idea\n", Some(""), &bob()));
+    assert_eq!(w.status, 200, "{:?}", body_json(&w));
+    let wj = body_json(&w);
+    let h1 = wj["hash"].as_str().unwrap().to_string();
+    assert_eq!(wj["created"], true);
+    assert_eq!(wj["path"], "sub/idea.md");
+    assert_eq!(wj["size"], 7);
+    assert_eq!(wj["action_ms"], 1111);
+    assert_eq!(h1, hash_content(b"# idea\n"));
+
+    let msg = created_rx.try_recv().expect("notes.created local event");
+    assert_eq!(msg.source, "notes");
+    assert_eq!(msg.topic, "notes.created");
+    assert_eq!(msg.payload["share_id"], "local");
+    assert_eq!(msg.payload["path"], "sub/idea.md");
+    assert_eq!(msg.payload["hash"], h1);
+    assert_eq!(msg.payload["size"], 7);
+    assert_eq!(msg.payload["action_ms"], 1111);
+    assert_eq!(msg.payload["user"], "bob");
+
+    let mut store: Value =
+        serde_json::from_slice(&std::fs::read(fx.local_notes_path()).unwrap()).unwrap();
+    assert_eq!(store["notes"]["sub/idea.md"]["content"], "# idea\n");
+    let idea_ms = store["notes"]["sub/idea.md"]["modified_ms"]
+        .as_u64()
+        .unwrap();
+    assert!(store["folders"]["sub"]["modified_ms"].as_u64().is_some());
+
+    // Read by any authenticated user is editable.
+    let read = fx.call(&read_req("sub/idea.md", &carol()));
+    assert_eq!(read.status, 200);
+    let rj = body_json(&read);
+    assert_eq!(rj["content"], "# idea\n");
+    assert_eq!(rj["editable"], true);
+    assert_eq!(rj["role"], "editor");
+    assert_eq!(rj["hash"], h1);
+    assert_eq!(rj["modified_ms"], idea_ms);
+
+    // Optimistic concurrency: missing/stale base_hash -> 409; matching updates.
+    let missing_base = fx.call(&write_req("sub/idea.md", "v2", None, &bob()));
+    assert_eq!(missing_base.status, 409);
+    assert_eq!(body_json(&missing_base)["current_content"], "# idea\n");
+    assert_eq!(body_json(&missing_base)["current_hash"], h1);
+    let stale = "0".repeat(64);
+    let stale_resp = fx.call(&write_req("sub/idea.md", "v2", Some(&stale), &bob()));
+    assert_eq!(stale_resp.status, 409);
+    assert_eq!(body_json(&stale_resp)["current_content"], "# idea\n");
+
+    let updated = fx.call(&write_req("sub/idea.md", "v2 updated", Some(&h1), &bob()));
+    assert_eq!(updated.status, 200, "{:?}", body_json(&updated));
+    let uj = body_json(&updated);
+    assert_eq!(uj["created"], false);
+    assert_eq!(uj["path"], "sub/idea.md");
+    assert_eq!(uj["hash"], hash_content(b"v2 updated"));
+    let msg = updated_rx.try_recv().expect("notes.updated local event");
+    assert_eq!(msg.topic, "notes.updated");
+    assert_eq!(msg.payload["share_id"], "local");
+    assert_eq!(msg.payload["path"], "sub/idea.md");
+    assert_eq!(msg.payload["user"], "bob");
+    let updated_ms = {
+        let store: Value =
+            serde_json::from_slice(&std::fs::read(fx.local_notes_path()).unwrap()).unwrap();
+        store["notes"]["sub/idea.md"]["modified_ms"].as_u64().unwrap()
+    };
+
+    // Another nested note.
+    assert_eq!(
+        fx.call(&write_req("sub/deep/gamma.md", "hello gamma", Some(""), &eve())).status,
+        200
+    );
+
+    // List: dirs first then path, exact fields.
+    let list = fx.call(&list_req("", &eve()));
+    assert_eq!(list.status, 200);
+    assert_eq!(
+        list_paths(&list),
+        vec![
+            "sub".to_string(),
+            "sub/deep".to_string(),
+            "sub/deep/gamma.md".to_string(),
+            "sub/idea.md".to_string(),
+        ]
+    );
+    let lj = body_json(&list);
+    assert_eq!(lj["notes"], lj["entries"]);
+    let entries = lj["entries"].as_array().unwrap();
+    let sub_dir = &entries[0];
+    assert_eq!(sub_dir["name"], "sub");
+    assert_eq!(sub_dir["title"], "sub");
+    assert_eq!(sub_dir["is_dir"], true);
+    assert_eq!(sub_dir["size"], 0);
+    assert_eq!(
+        sub_dir["mtime"].as_u64().unwrap(),
+        sub_dir["modified_ms"].as_u64().unwrap() / 1000
+    );
+    let idea_entry = entries.iter().find(|e| e["path"] == "sub/idea.md").unwrap();
+    assert_eq!(idea_entry["name"], "idea.md");
+    assert_eq!(idea_entry["title"], "idea");
+    assert_eq!(idea_entry["is_dir"], false);
+    assert_eq!(idea_entry["size"], 10);
+
+    // Prefix semantics: dir prefix excludes itself; non-dir prefix matches itself.
+    let sub_list = fx.call(&list_req("sub", &eve()));
+    assert_eq!(sub_list.status, 200);
+    assert_eq!(
+        list_paths(&sub_list),
+        vec![
+            "sub/deep".to_string(),
+            "sub/deep/gamma.md".to_string(),
+            "sub/idea.md".to_string(),
+        ]
+    );
+    let file_prefix = fx.call(&list_req("sub/deep/gamma.md", &eve()));
+    assert_eq!(list_paths(&file_prefix), vec!["sub/deep/gamma.md".to_string()]);
+
+    // mkdir creates ancestors idempotently; rejects note targets/ancestors.
+    let mk = fx.call(&req(
+        "POST",
+        "/mkdir",
+        "",
+        Some(json!({"path": "notes/archive"})),
+        Some(&bob()),
+    ));
+    assert_eq!(mk.status, 200, "{:?}", body_json(&mk));
+    assert_eq!(body_json(&mk), json!({"ok": true, "path": "notes/archive"}));
+    let mk_again = fx.call(&req(
+        "POST",
+        "/mkdir",
+        "",
+        Some(json!({"path": "notes/archive"})),
+        Some(&bob()),
+    ));
+    assert_eq!(mk_again.status, 200);
+    let after_mk = fx.call(&list_req("notes", &bob()));
+    assert_eq!(
+        list_paths(&after_mk),
+        vec!["notes/archive".to_string()]
+    );
+    let mk_note = fx.call(&req(
+        "POST",
+        "/mkdir",
+        "",
+        Some(json!({"path": "sub/idea.md"})),
+        Some(&bob()),
+    ));
+    assert_eq!(mk_note.status, 400);
+    let mk_under_note = fx.call(&req(
+        "POST",
+        "/mkdir",
+        "",
+        Some(json!({"path": "sub/idea.md/child"})),
+        Some(&bob()),
+    ));
+    assert_eq!(mk_under_note.status, 404);
+    assert_eq!(body_json(&mk_under_note)["error"], "parent is not a directory");
+
+    // Writing onto/under a folder or note path.
+    let onto_folder = fx.call(&write_req("notes", "x", Some(""), &bob()));
+    assert_eq!(onto_folder.status, 400);
+    assert_eq!(body_json(&onto_folder)["error"], "is a directory");
+    let under_note = fx.call(&write_req("sub/idea.md/child.md", "x", Some(""), &bob()));
+    assert_eq!(under_note.status, 404);
+    assert_eq!(body_json(&under_note)["error"], "parent is not a directory");
+    let read_folder = fx.call(&read_req("notes", &bob()));
+    assert_eq!(read_folder.status, 400);
+    assert_eq!(body_json(&read_folder)["error"], "not a file");
+    let read_folder_md = fx.call(&req(
+        "POST",
+        "/mkdir",
+        "",
+        Some(json!({"path": "folder.md"})),
+        Some(&bob()),
+    ));
+    assert_eq!(read_folder_md.status, 200);
+    let read_folder_md = fx.call(&read_req("folder.md", &bob()));
+    assert_eq!(read_folder_md.status, 400);
+    assert_eq!(body_json(&read_folder_md)["error"], "not a file");
+    let write_folder_md = fx.call(&write_req("folder.md", "x", Some(""), &bob()));
+    assert_eq!(write_folder_md.status, 400);
+    assert_eq!(body_json(&write_folder_md)["error"], "is a directory");
+
+    // Rename: preserves folder/content/modified_ms and publishes local event.
+    let resp = fx.call(&rename_req("sub/idea.md", "Renamed Note", Some(2222), &bob()));
+    assert_eq!(resp.status, 200, "{:?}", body_json(&resp));
+    let rj = body_json(&resp);
+    assert_eq!(rj["ok"], true);
+    assert_eq!(rj["old_path"], "sub/idea.md");
+    assert_eq!(rj["path"], "sub/Renamed Note.md");
+    assert_eq!(rj["name"], "Renamed Note.md");
+    assert_eq!(rj["title"], "Renamed Note");
+    assert_eq!(rj["action_ms"], 2222);
+    store = serde_json::from_slice(&std::fs::read(fx.local_notes_path()).unwrap()).unwrap();
+    assert!(store["notes"].get("sub/idea.md").is_none());
+    assert_eq!(
+        store["notes"]["sub/Renamed Note.md"]["content"],
+        "v2 updated"
+    );
+    assert_eq!(
+        store["notes"]["sub/Renamed Note.md"]["modified_ms"],
+        updated_ms
+    );
+
+    let msg = renamed_rx.try_recv().expect("notes.renamed local event");
+    assert_eq!(msg.topic, "notes.renamed");
+    assert_eq!(msg.payload["share_id"], "local");
+    assert_eq!(msg.payload["path"], "sub/Renamed Note.md");
+    assert_eq!(msg.payload["old_path"], "sub/idea.md");
+    assert_eq!(msg.payload["action_ms"], 2222);
+    assert_eq!(msg.payload["user"], "bob");
+
+    // Same-path rename is an idempotent 200 no-op (no event, no write).
+    let before_bytes = std::fs::read(fx.local_notes_path()).unwrap();
+    let noop = fx.call(&rename_req("sub/Renamed Note.md", "Renamed Note", None, &bob()));
+    assert_eq!(noop.status, 200);
+    assert_eq!(body_json(&noop)["path"], "sub/Renamed Note.md");
+    assert!(renamed_rx.try_recv().is_err());
+    assert_eq!(std::fs::read(fx.local_notes_path()).unwrap(), before_bytes);
+
+    // Rename collisions (note and folder), folder source, missing source.
+    assert_eq!(
+        fx.call(&write_req("sub/taken.md", "taken", Some(""), &bob())).status,
+        200
+    );
+    let coll_note = fx.call(&rename_req("sub/Renamed Note.md", "taken", None, &bob()));
+    assert_eq!(coll_note.status, 409);
+    assert_eq!(body_json(&coll_note), json!({"error": "name taken"}));
+    let mk_blocked = fx.call(&req(
+        "POST",
+        "/mkdir",
+        "",
+        Some(json!({"path": "sub/Blocked.md"})),
+        Some(&bob()),
+    ));
+    assert_eq!(mk_blocked.status, 200);
+    let coll_folder = fx.call(&rename_req("sub/Renamed Note.md", "Blocked", None, &bob()));
+    assert_eq!(coll_folder.status, 409);
+    assert_eq!(body_json(&coll_folder), json!({"error": "name taken"}));
+    assert!(fx.call(&read_req("sub/Renamed Note.md", &bob())).status == 200);
+    let dir_src = fx.call(&rename_req("sub/deep", "x", None, &bob()));
+    assert_eq!(dir_src.status, 400);
+    assert_eq!(body_json(&dir_src)["error"], "is a directory");
+    let missing_src = fx.call(&rename_req("sub/nope.md", "x", None, &bob()));
+    assert_eq!(missing_src.status, 404);
+    assert_eq!(body_json(&missing_src)["error"], "note not found");
+
+    // Delete: missing 404, folder 400, note 200 + local bus event.
+    let del_missing = fx.call(&req(
+        "DELETE",
+        "/delete",
+        "path=sub/nope.md",
+        None,
+        Some(&bob()),
+    ));
+    assert_eq!(del_missing.status, 404);
+    assert_eq!(body_json(&del_missing)["error"], "note not found");
+    let del_folder = fx.call(&req(
+        "DELETE",
+        "/delete",
+        "path=notes",
+        None,
+        Some(&bob()),
+    ));
+    assert_eq!(del_folder.status, 400);
+    assert_eq!(body_json(&del_folder)["error"], "is a directory");
+    let del = fx.call(&req(
+        "DELETE",
+        "/delete",
+        "path=sub/taken.md",
+        None,
+        Some(&bob()),
+    ));
+    assert_eq!(del.status, 200);
+    assert_eq!(body_json(&del), json!({"ok": true, "path": "sub/taken.md"}));
+    let msg = deleted_rx.try_recv().expect("notes.deleted local event");
+    assert_eq!(msg.payload["share_id"], "local");
+    assert_eq!(msg.payload["path"], "sub/taken.md");
+    assert_eq!(msg.payload["user"], "bob");
+    assert_eq!(fx.call(&read_req("sub/taken.md", &bob())).status, 404);
+
+    // Search: name and content matches, fields + match, sorted by path.
+    assert_eq!(
+        fx.call(&write_req("other.md", "Hello search body", Some(""), &bob())).status,
+        200
+    );
+    let by_name = fx.call(&search_req("OTHER", &carol()));
+    assert_eq!(by_name.status, 200);
+    let results = body_json(&by_name)["results"].as_array().unwrap().clone();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["path"], "other.md");
+    assert_eq!(results[0]["name"], "other.md");
+    assert_eq!(results[0]["title"], "other");
+    assert_eq!(results[0]["is_dir"], false);
+    assert_eq!(results[0]["size"], 17);
+    assert!(results[0]["modified_ms"].as_u64().is_some());
+    assert_eq!(results[0]["match"], "name");
+
+    let by_content = fx.call(&search_req("search body", &carol()));
+    let results = body_json(&by_content)["results"].as_array().unwrap().clone();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["path"], "other.md");
+    assert_eq!(results[0]["match"], "content");
+    assert_eq!(fx.call(&search_req("  ", &carol())).status, 400);
+    assert_eq!(fx.call(&req("GET", "/search", "", None, Some(&carol()))).status, 400);
+}
+
+#[test]
+fn local_write_validation_size_cap_and_malformed_bodies() {
+    let fx = Fx::new(default_grants(), None, None, Some(10));
+    let over = fx.call(&write_req("big.md", "12345678901", Some(""), &bob()));
+    assert_eq!(over.status, 413);
+    assert_eq!(
+        body_json(&over)["error"],
+        "note exceeds maximum size of 10 bytes"
+    );
+    assert!(!fx.local_notes_path().exists());
+
+    let bad_json = fx.call(&HttpRequest {
+        method: "POST".into(),
+        path: "/api/notes/write".into(),
+        query: String::new(),
+        headers: HashMap::new(),
+        body: b"not-json".to_vec(),
+        auth: Some(bob()),
+    });
+    assert_eq!(bad_json.status, 400);
+
+    for (sub, body) in [
+        ("/write", json!({"path": "a.txt", "content": "x"})),
+        ("/write", json!({"path": "../a.md", "content": "x"})),
+        ("/mkdir", json!({"path": ""})),
+        ("/mkdir", json!({"path": "."})),
+        ("/mkdir", json!({"path": "../x"})),
+        ("/rename", json!({"path": "a.md", "name": "bad/name"})),
+        ("/rename", json!({"path": "a.md", "name": ""})),
+    ] {
+        let resp = fx.call(&req(
+            "POST",
+            sub,
+            "",
+            Some(body.clone()),
+            Some(&bob()),
+        ));
+        assert_eq!(resp.status, 400, "{sub} {body}");
+    }
+
+    // Creating with a non-empty base_hash is a conflict; empty base_hash is ok.
+    let conflict = fx.call(&write_req("new.md", "x", Some(&"a".repeat(64)), &bob()));
+    assert_eq!(conflict.status, 409);
+    assert_eq!(body_json(&conflict)["current_content"], "");
+    assert_eq!(body_json(&conflict)["current_hash"], "");
+
+    let ok = fx.call(&write_req("ok.md", "1234567890", Some(""), &bob()));
+    assert_eq!(ok.status, 200, "{:?}", body_json(&ok));
+    let h = body_json(&ok)["hash"].as_str().unwrap().to_string();
+    let over_update = fx.call(&write_req("ok.md", "12345678901", Some(&h), &bob()));
+    assert_eq!(over_update.status, 413);
+    assert_eq!(
+        body_json(&fx.call(&read_req("ok.md", &bob())))["content"],
+        "1234567890"
+    );
+}
+
+#[test]
+fn local_persistence_json_shape_atomicity_and_config_dir_derivation() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = FrameworkConfig {
+        shares: Vec::new(),
+        grants: Vec::new(),
+        // Invalid/irrelevant folder config must be ignored in local mode.
+        apps: notes_apps(Some("/absolute/../ignored"), None, None),
+        ..Default::default()
+    };
+
+    // Config path parent directory is created/written next to config.toml.
+    let cfg_dir = tmp.path().join("server");
+    let config_path = cfg_dir.join("config.toml");
+    let r1 = start_cfg_at(cfg.clone(), config_path.clone());
+    let w = r1
+        .app
+        .handle_http(&write_req("sub/a.md", "persisted", Some(""), &bob()))
+        .unwrap();
+    assert_eq!(w.status, 200, "{:?}", body_json(&w));
+    let mk = r1
+        .app
+        .handle_http(&req(
+            "POST",
+            "/mkdir",
+            "",
+            Some(json!({"path": "empty-dir"})),
+            Some(&bob()),
+        ))
+        .unwrap();
+    assert_eq!(mk.status, 200);
+
+    let notes_path = cfg_dir.join("notes.json");
+    assert!(notes_path.is_file());
+    let raw = std::fs::read_to_string(&notes_path).unwrap();
+    assert!(raw.contains('\n'), "store should be human-readable");
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["version"], 1);
+    assert_eq!(parsed["notes"]["sub/a.md"]["content"], "persisted");
+    assert!(parsed["notes"]["sub/a.md"]["modified_ms"].as_u64().is_some());
+    assert!(parsed["folders"]["sub"]["modified_ms"].as_u64().is_some());
+    assert!(parsed["folders"]["empty-dir"]["modified_ms"].as_u64().is_some());
+
+    // Atomic writes leave no temp files next to the store.
+    let names: Vec<String> = std::fs::read_dir(&cfg_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["notes.json".to_string()]);
+    drop(r1);
+
+    // Restart with a fresh NotesApp and same config path: notes persist.
+    let r2 = start_cfg_at(cfg.clone(), config_path.clone());
+    let list = r2
+        .app
+        .handle_http(&list_req("", &carol()))
+        .unwrap();
+    assert_eq!(list.status, 200);
+    assert_eq!(
+        list_paths(&list),
+        vec![
+            "empty-dir".to_string(),
+            "sub".to_string(),
+            "sub/a.md".to_string(),
+        ]
+    );
+    let read = r2
+        .app
+        .handle_http(&read_req("sub/a.md", &bob()))
+        .unwrap();
+    assert_eq!(read.status, 200);
+    assert_eq!(body_json(&read)["content"], "persisted");
+    let ren = r2
+        .app
+        .handle_http(&rename_req("sub/a.md", "b", None, &carol()))
+        .unwrap();
+    assert_eq!(ren.status, 200);
+    let del = r2
+        .app
+        .handle_http(&req(
+            "DELETE",
+            "/delete",
+            "path=sub/b.md",
+            None,
+            Some(&bob()),
+        ))
+        .unwrap();
+    assert_eq!(del.status, 200);
+    drop(r2);
+
+    // config_path that is an existing directory uses that directory itself.
+    let existing_dir = tmp.path().join("existing");
+    std::fs::create_dir_all(&existing_dir).unwrap();
+    let r3 = start_cfg_at(cfg, existing_dir.clone());
+    let w = r3
+        .app
+        .handle_http(&write_req("x.md", "x", Some(""), &bob()))
+        .unwrap();
+    assert_eq!(w.status, 200);
+    assert!(existing_dir.join("notes.json").is_file());
+}
+
+#[test]
+fn local_corrupt_or_invalid_store_returns_500_without_overwrite() {
+    let fx = Fx::new(default_grants(), None, None, None);
+    let corrupt = b"{ definitely not json".to_vec();
+    std::fs::write(fx.local_notes_path(), &corrupt).unwrap();
+
+    for resp in [
+        fx.call(&list_req("", &bob())),
+        fx.call(&read_req("a.md", &bob())),
+        fx.call(&write_req("a.md", "x", Some(""), &bob())),
+        fx.call(&req(
+            "DELETE",
+            "/delete",
+            "path=a.md",
+            None,
+            Some(&bob()),
+        )),
+        fx.call(&rename_req("a.md", "b", None, &bob())),
+        fx.call(&search_req("x", &bob())),
+        fx.call(&req(
+            "POST",
+            "/mkdir",
+            "",
+            Some(json!({"path": "dir"})),
+            Some(&bob()),
+        )),
+    ] {
+        assert_eq!(resp.status, 500);
+        assert!(body_json(&resp)["error"].as_str().is_some());
+        assert_eq!(std::fs::read(fx.local_notes_path()).unwrap(), corrupt);
+    }
+
+    // Invalid stored note/folder keys are also rejected with 500.
+    for bad_store in [
+        json!({
+            "version": 1,
+            "notes": { "../evil.md": { "content": "x", "modified_ms": 1 } },
+            "folders": {}
+        }),
+        json!({
+            "version": 1,
+            "notes": {},
+            "folders": { ".bh_filesync": { "modified_ms": 1 } }
+        }),
+        json!({
+            "version": 1,
+            "notes": {},
+            "folders": { "sub/": { "modified_ms": 1 } }
+        }),
+    ] {
+        let bytes = serde_json::to_vec(&bad_store).unwrap();
+        std::fs::write(fx.local_notes_path(), &bytes).unwrap();
+        let resp = fx.call(&list_req("", &bob()));
+        assert_eq!(resp.status, 500, "{bad_store}");
+        assert_eq!(std::fs::read(fx.local_notes_path()).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn local_search_caps_at_100_and_sorts_by_path() {
+    let fx = Fx::new(default_grants(), None, None, None);
+    let mut notes = serde_json::Map::new();
+    for i in 0..105 {
+        notes.insert(
+            format!("bulk-{i:03}.md"),
+            json!({ "content": format!("bulk match {i}"), "modified_ms": 1000 + i }),
+        );
+    }
+    let store = json!({
+        "version": 1,
+        "notes": notes,
+        "folders": {},
+    });
+    std::fs::write(
+        fx.local_notes_path(),
+        serde_json::to_vec_pretty(&store).unwrap(),
+    )
+    .unwrap();
+
+    let resp = fx.call(&search_req("bulk", &bob()));
+    assert_eq!(resp.status, 200, "{:?}", body_json(&resp));
+    let j = body_json(&resp);
+    assert_eq!(j["truncated"], true);
+    let results = j["results"].as_array().unwrap();
+    assert_eq!(results.len(), 100);
+    assert_eq!(results[0]["path"], "bulk-000.md");
+    assert_eq!(results[0]["match"], "name");
+    assert_eq!(results[99]["path"], "bulk-099.md");
+    assert_eq!(results[0]["title"], "bulk-000");
 }
 
 #[test]
@@ -984,20 +1861,23 @@ fn configured_share_id_and_first_accessible_share() {
     assert_eq!(resp.status, 200);
     assert!(root1.join("Notes/byid.md").exists());
 
-    // Empty share_id -> first share accessible to caller (eve only has s2).
+    // Empty share_id -> local JSON fallback next to config.toml, NOT the first
+    // share accessible to the caller.
     let cfg3 = FrameworkConfig {
         shares,
         grants,
         apps: notes_apps(None, Some(""), None),
         ..Default::default()
     };
-    let r3 = start_cfg(cfg3);
+    let local_cfg_dir = tmp.path().join("cfg-empty-share");
+    let r3 = start_cfg_at(cfg3, local_cfg_dir.join("config.toml"));
     let resp = r3
         .app
         .handle_http(&write_req("auto.md", "auto", Some(""), &eve()))
         .unwrap();
     assert_eq!(resp.status, 200, "{:?}", body_json(&resp));
-    assert!(root2.join("Notes/auto.md").exists());
+    assert!(local_cfg_dir.join("notes.json").is_file());
+    assert!(!root2.join("Notes/auto.md").exists());
     assert!(!root1.join("Notes/auto.md").exists());
 
     // Unknown configured share -> 404 at request time (start does not panic).
@@ -1013,16 +1893,26 @@ fn configured_share_id_and_first_accessible_share() {
         .unwrap();
     assert_eq!(resp.status, 404);
 
-    // No shares configured -> starts Ok, API fails cleanly, UI still served.
-    let r5 = start_cfg(FrameworkConfig {
-        apps: notes_apps(None, None, None),
-        ..Default::default()
-    });
+    // No shares configured -> local JSON mode works; UI still served.
+    let noshares_dir = tmp.path().join("cfg-no-shares");
+    let r5 = start_cfg_at(
+        FrameworkConfig {
+            apps: notes_apps(None, None, None),
+            ..Default::default()
+        },
+        noshares_dir.join("config.toml"),
+    );
     let resp = r5
         .app
         .handle_http(&list_req("", &owner()))
         .unwrap();
-    assert!(resp.status >= 400);
+    assert_eq!(resp.status, 200);
+    let w = r5
+        .app
+        .handle_http(&write_req("solo.md", "alone", Some(""), &owner()))
+        .unwrap();
+    assert_eq!(w.status, 200, "{:?}", body_json(&w));
+    assert!(noshares_dir.join("notes.json").is_file());
     let ui = r5
         .app
         .handle_http(&HttpRequest {
@@ -1039,7 +1929,7 @@ fn configured_share_id_and_first_accessible_share() {
 
 #[test]
 fn custom_folder_config_and_default_note_creation() {
-    let fx = Fx::new(default_grants(), Some("Journal"), None, None);
+    let fx = Fx::new(default_grants(), Some("Journal"), Some("s1"), None);
     let resp = fx.call(&write_req("entry.md", "journal", Some(""), &eve()));
     assert_eq!(resp.status, 200);
     assert_eq!(
@@ -1076,7 +1966,7 @@ fn registry_registration_starts_and_serves_ui_and_api() {
     std::fs::create_dir_all(&root).unwrap();
     let mut cfg = FrameworkConfig::default();
     cfg.shares = vec![share_def("s1", "Docs", &root, "owner")];
-    cfg.apps = notes_apps(None, None, None);
+    cfg.apps = notes_apps(None, Some("s1"), None);
     let cfg = Arc::new(cfg);
     let shares = ShareStore::from_config(&cfg, None);
     let registry = AppRegistry::new(
@@ -1093,7 +1983,15 @@ fn registry_registration_starts_and_serves_ui_and_api() {
     assert_eq!(info.ui_prefix, Some("/apps/notes"));
     assert_eq!(info.nav_label, "Notes");
     assert!(info.show_in_nav);
-    assert_eq!(info.publishes, vec!["notes.created", "notes.updated", "notes.deleted"]);
+    assert_eq!(
+        info.publishes,
+        vec![
+            "notes.created",
+            "notes.updated",
+            "notes.deleted",
+            "notes.renamed"
+        ]
+    );
 
     let ui = registry.route_http(&HttpRequest {
         method: "GET".into(),
@@ -1123,7 +2021,7 @@ fn registry_registration_starts_and_serves_ui_and_api() {
 
 #[test]
 fn note_hash_is_lowercase_64_char_hex_and_matches_blake3() {
-    let fx = Fx::new(default_grants(), None, None, None);
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
     let content = "unicode ✓ and \\ backslash\n";
     let resp = fx.call(&write_req("u.md", content, Some(""), &eve()));
     assert_eq!(resp.status, 200);

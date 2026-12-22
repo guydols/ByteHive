@@ -27,6 +27,69 @@ fn note_file_names_and_parse() {
 }
 
 #[test]
+fn note_rel_from_name_validates_and_normalizes() {
+    let none: Option<&RelPath> = None;
+    assert_eq!(
+        note_rel_from_name(none, "My Note").unwrap().to_string_lossy(),
+        "My Note.md"
+    );
+    assert_eq!(
+        note_rel_from_name(none, "  My Note  ").unwrap().to_string_lossy(),
+        "My Note.md"
+    );
+    // Single optional .md suffix is stripped case-insensitively and not doubled.
+    assert_eq!(
+        note_rel_from_name(none, "Ideas.md").unwrap().to_string_lossy(),
+        "Ideas.md"
+    );
+    assert_eq!(
+        note_rel_from_name(none, "Ideas.MD").unwrap().to_string_lossy(),
+        "Ideas.md"
+    );
+    assert_eq!(
+        note_rel_from_name(none, "a.md.md").unwrap().to_string_lossy(),
+        "a.md.md"
+    );
+    assert_eq!(
+        note_rel_from_name(none, "unicode ✓ note").unwrap().to_string_lossy(),
+        "unicode ✓ note.md"
+    );
+    let sub = RelPath::parse("sub/deep").unwrap();
+    assert_eq!(
+        note_rel_from_name(Some(&sub), "  Renamed.md ").unwrap().to_string_lossy(),
+        "sub/deep/Renamed.md"
+    );
+
+    for bad in [
+        "",
+        "   ",
+        ".",
+        "..",
+        ".md",
+        ".MD",
+        "  .md  ",
+        "a/b",
+        "a/b/c.md",
+        "a\0b",
+        "a\nb",
+        "a\u{0007}b",
+        ".~lock.x",
+    ] {
+        assert!(
+            note_rel_from_name(none, bad).is_err(),
+            "expected reject for {bad:?}"
+        );
+    }
+    let too_long = "a".repeat(253); // 253 + 3 = 256 bytes
+    assert!(note_rel_from_name(none, &too_long).is_err());
+    let max_len = "a".repeat(252); // 252 + 3 = 255 bytes
+    assert_eq!(
+        note_rel_from_name(none, &max_len).unwrap().to_string_lossy().len(),
+        255
+    );
+}
+
+#[test]
 fn dir_prefix_validation() {
     assert!(parse_dir_rel("").unwrap().is_none());
     assert!(parse_dir_rel("  ").unwrap().is_none());

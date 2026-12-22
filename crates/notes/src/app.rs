@@ -1,5 +1,6 @@
 use crate::config::NotesConfig;
 use crate::fs_util::lock_key;
+use crate::local::LOCAL_NOTES_FILE;
 use bytehive_core::html::NOTES_HTML;
 use bytehive_core::safefs::{RelPath, SafeRoot};
 use bytehive_core::shares::{Role, ShareStore};
@@ -22,14 +23,19 @@ pub struct NotesState {
     /// Normalised notes folder inside the share (`None` = share root).
     pub folder: Option<RelPath>,
     pub max_note_bytes: u64,
-    /// Share resolved at startup (configured share id/name, or first share).
+    /// Share resolved at startup (configured share id/name). `None` in local
+    /// JSON mode (when `share_id` is unset/empty).
     pub target_share_id: Option<String>,
+    /// Path of the local JSON store (`<config_dir>/notes.json`).
+    pub local_notes_path: PathBuf,
 }
 
 pub struct NotesApp {
     pub state: RwLock<Option<NotesState>>,
     /// Per-path write serialisation: path key -> mutex.
     pub(crate) path_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    /// Serialises all local JSON store mutations and reads.
+    pub(crate) json_lock: Mutex<()>,
 }
 
 impl Default for NotesApp {
@@ -37,6 +43,7 @@ impl Default for NotesApp {
         Self {
             state: RwLock::new(None),
             path_locks: Mutex::new(HashMap::new()),
+            json_lock: Mutex::new(()),
         }
     }
 }
@@ -46,6 +53,7 @@ impl NotesApp {
         Arc::new(Self {
             state: RwLock::new(None),
             path_locks: Mutex::new(HashMap::new()),
+            json_lock: Mutex::new(()),
         })
     }
 
@@ -97,32 +105,20 @@ impl NotesApp {
         })
     }
 
-    /// Resolve the target share for a request. Configured `share_id` (id or
-    /// name) always wins; otherwise the first share accessible to the caller,
-    /// falling back to the first configured share so per-path ACL checks still
-    /// produce a clean 403/empty result.
+    /// Resolve the configured target share (share-backed mode). Local JSON
+    /// mode never calls this; there is no "first share" fallback anymore.
     pub(crate) fn resolve_share(
         state: &NotesState,
-        auth: &AuthContext,
+        _auth: &AuthContext,
     ) -> Result<ShareDef, HttpResponse> {
         let store = &state.share_store;
-        if let Some(sel) = state.config.target_share() {
-            return store
-                .get_share(&sel)
-                .or_else(|| store.share_by_name(&sel))
-                .ok_or_else(|| HttpResponse::not_found("configured share not found"));
-        }
-        let shares = store.shares();
-        if shares.is_empty() {
-            return Err(no_shares_response());
-        }
-        if let Some(s) = shares
-            .iter()
-            .find(|s| share_accessible(store, auth, s))
-        {
-            return Ok(s.clone());
-        }
-        Ok(shares.into_iter().next().expect("non-empty"))
+        let sel = state.config.target_share().ok_or_else(|| {
+            HttpResponse::internal_error("notes local mode has no target share")
+        })?;
+        store
+            .get_share(&sel)
+            .or_else(|| store.share_by_name(&sel))
+            .ok_or_else(|| HttpResponse::not_found("configured share not found"))
     }
 
     pub(crate) fn open_share_root(share: &ShareDef) -> Result<SafeRoot, HttpResponse> {
@@ -153,18 +149,6 @@ impl NotesApp {
     }
 }
 
-fn no_shares_response() -> HttpResponse {
-    HttpResponse {
-        status: 503,
-        content_type: "application/json; charset=utf-8".into(),
-        headers: HashMap::new(),
-        body: serde_json::to_vec(&serde_json::json!({
-            "error": "no shares configured for notes"
-        }))
-        .unwrap_or_default(),
-    }
-}
-
 pub(crate) fn share_accessible(
     store: &ShareStore,
     auth: &AuthContext,
@@ -180,22 +164,26 @@ pub(crate) fn share_accessible(
 }
 
 fn resolve_start_share(store: &ShareStore, cfg: &NotesConfig) -> Option<ShareDef> {
-    if let Some(sel) = cfg.target_share() {
-        let found = store
-            .get_share(&sel)
-            .or_else(|| store.share_by_name(&sel));
-        if found.is_none() {
-            log::warn!("notes: configured share '{sel}' not found");
-        }
-        return found;
+    let sel = cfg.target_share()?;
+    let found = store
+        .get_share(&sel)
+        .or_else(|| store.share_by_name(&sel));
+    if found.is_none() {
+        log::warn!("notes: configured share '{sel}' not found");
     }
-    let first = store.shares().into_iter().next();
-    if first.is_none() {
-        log::warn!(
-            "notes: no shares configured; the notes API will fail until a share is available"
-        );
+    found
+}
+
+fn config_dir_from_path(config_path: &Path) -> PathBuf {
+    if config_path.is_dir() {
+        config_path.to_path_buf()
+    } else {
+        config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
     }
-    first
 }
 
 impl App for NotesApp {
@@ -210,7 +198,12 @@ impl App for NotesApp {
             nav_icon: "\u{1F4DD}",
             show_in_nav: true,
             subscriptions: &[],
-            publishes: &["notes.created", "notes.updated", "notes.deleted"],
+            publishes: &[
+                "notes.created",
+                "notes.updated",
+                "notes.deleted",
+                "notes.renamed",
+            ],
         }
     }
 
@@ -219,15 +212,41 @@ impl App for NotesApp {
             .config
             .get()
             .map_err(|e| CoreError::Config(format!("notes config: {e}")))?;
-        let folder = cfg
-            .folder_rel()
-            .map_err(|e| CoreError::Config(format!("notes config: {e}")))?;
         let max_note_bytes = cfg.max_bytes();
         let store = Arc::clone(&ctx.shares);
         let bus = Arc::clone(&ctx.bus);
+        let config_dir = config_dir_from_path(&ctx.config_path);
+        let local_notes_path = config_dir.join(LOCAL_NOTES_FILE);
+        let is_local = cfg.target_share().is_none();
+        // `folder` applies to share-backed mode only; ignored in local mode.
+        let folder = if is_local {
+            None
+        } else {
+            cfg.folder_rel()
+                .map_err(|e| CoreError::Config(format!("notes config: {e}")))?
+        };
 
-        let resolved = resolve_start_share(&store, &cfg);
-        if let Some(share) = &resolved {
+        let resolved = if is_local {
+            None
+        } else {
+            resolve_start_share(&store, &cfg)
+        };
+        if is_local {
+            if let Some(parent) = local_notes_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        log::warn!(
+                            "notes: cannot create local store directory {:?}: {e}",
+                            parent
+                        );
+                    }
+                }
+            }
+            log::info!(
+                "notes started: local JSON store {:?} (folder config ignored)",
+                local_notes_path
+            );
+        } else if let Some(share) = &resolved {
             match SafeRoot::open(Path::new(&share.path)) {
                 Ok(_) => log::info!(
                     "notes started: share '{}' ({}) folder={:?}",
@@ -250,6 +269,7 @@ impl App for NotesApp {
             folder,
             max_note_bytes,
             target_share_id: resolved.map(|s| s.id),
+            local_notes_path,
         });
         Ok(())
     }
@@ -276,6 +296,7 @@ impl App for NotesApp {
             ("GET", "/read") => Some(self.handle_read(req, &auth)),
             ("POST", "/write") => Some(self.handle_write(req, &auth)),
             ("POST", "/mkdir") => Some(self.handle_mkdir(req, &auth)),
+            ("POST", "/rename") => Some(self.handle_rename(req, &auth)),
             ("GET", "/search") => Some(self.handle_search(req, &auth)),
             ("DELETE", "/delete") => Some(self.handle_delete(req, &auth)),
             _ => None,
