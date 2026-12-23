@@ -98,7 +98,7 @@ fn bundler_skips_symlink_paths() {
 }
 
 #[test]
-fn symlink_swap_rejected_on_inbound_write() {
+fn symlink_targets_ignored_on_inbound_write_and_sync_continues() {
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let victim = outside.path().join("victim.txt");
@@ -108,23 +108,28 @@ fn symlink_swap_rejected_on_inbound_write() {
 
     let engine = make_engine(root.path());
 
-    // Leaf symlink: inbound write is rejected (PermissionDenied), and the
-    // symlink target outside the root is never modified.
-    let err = engine
-        .apply_bundle(&file_bundle("swap.txt", b"PWNED"))
-        .unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    // Leaf symlink: inbound write is ignored, and the rest of the same bundle
+    // still applies; the symlink target outside the root is never modified.
+    let mut bundle = file_bundle("swap.txt", b"PWNED");
+    let mut ok = file_bundle("ok.txt", b"OK");
+    bundle.files.append(&mut ok.files);
+    let applied = engine.apply_bundle(&bundle).unwrap();
+    assert_eq!(applied.written, 1);
+    assert_eq!(fs::read(root.path().join("ok.txt")).unwrap(), b"OK");
     assert_eq!(fs::read(&victim).unwrap(), b"ORIGINAL");
     assert!(fs::symlink_metadata(root.path().join("swap.txt"))
         .unwrap()
         .file_type()
         .is_symlink());
 
-    // Intermediate symlink directory: rejected, nothing created outside.
-    let err = engine
-        .apply_bundle(&file_bundle("linkdir/new.txt", b"PWNED"))
-        .unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    // Intermediate symlink directory: ignored too, nothing created outside,
+    // and other bundle entries still land.
+    let mut nested = file_bundle("linkdir/new.txt", b"PWNED");
+    let mut ok2 = file_bundle("ok2.txt", b"OK2");
+    nested.files.append(&mut ok2.files);
+    let applied2 = engine.apply_bundle(&nested).unwrap();
+    assert_eq!(applied2.written, 1);
+    assert_eq!(fs::read(root.path().join("ok2.txt")).unwrap(), b"OK2");
     assert!(!outside.path().join("new.txt").exists());
 }
 

@@ -434,10 +434,10 @@ fn large_file_start_error_and_chunk_retransmit_outcomes() {
     let dir = tempfile::tempdir().unwrap();
     let e = engine(dir.path(), "node");
 
-    // Error path: target is a symlink, start is refused and logged.
+    // Symlink target is ignored at start; no staging or write happens.
     std::os::unix::fs::symlink("target", dir.path().join("link.bin")).unwrap();
     let data = b"symlink-data";
-    let err = handle_recv_large_file_start(
+    handle_recv_large_file_start(
         &e,
         meta("link.bin", data, OLD_MTIME),
         1,
@@ -445,8 +445,12 @@ fn large_file_start_error_and_chunk_retransmit_outcomes() {
         PEER,
         "test",
     )
-    .unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    .unwrap();
+    assert!(std::fs::symlink_metadata(dir.path().join("link.bin"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!std::path::Path::new("target").exists());
 
     // Pending chunk before any end / final hash.
     let path = PathBuf::from("small.bin");

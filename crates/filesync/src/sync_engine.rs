@@ -192,6 +192,34 @@ fn mtime_from_ms(ms: u64) -> (i64, u32) {
     )
 }
 
+/// True when the leaf or any ancestor component is a symlink (never followed).
+/// Fast path: one kind() check for ordinary paths; only failures (e.g. a
+/// symlinked ancestor makes strict open fail) walk the prefix components.
+fn is_symlink_path(safe: &SafeRoot, rel: &RelPath) -> io::Result<bool> {
+    match safe.kind(rel) {
+        Ok(Some(EntryKind::Symlink)) => return Ok(true),
+        Ok(_) => return Ok(false),
+        Err(e) => {
+            let mut prefix = PathBuf::new();
+            for comp in rel.as_path().components() {
+                let Component::Normal(part) = comp else {
+                    continue;
+                };
+                prefix.push(part);
+                let Ok(prefix_rp) = RelPath::new(&prefix) else {
+                    return Err(e);
+                };
+                match safe.kind(&prefix_rp) {
+                    Ok(Some(EntryKind::Symlink)) => return Ok(true),
+                    Ok(_) => {}
+                    Err(_) => return Err(e),
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
 fn map_create_err(e: io::Error, what: &str) -> io::Error {
     match e.kind() {
         io::ErrorKind::NotADirectory | io::ErrorKind::IsADirectory => {
@@ -1570,15 +1598,17 @@ impl SyncEngine {
                 continue;
             }
 
-            // Never write onto a symlink (inbound onto symlink => PermissionDenied).
-            let target_kind = safe
-                .kind(&rp)
-                .map_err(|e| map_create_err(e, "check target"))?;
-            if matches!(target_kind, Some(EntryKind::Symlink)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("refusing to write onto symlink: {:?}", fd.metadata.rel_path),
-                ));
+            // Never write onto a symlink; skip that entry and keep syncing
+            // the rest of the bundle. Also covers paths below a symlinked
+            // parent directory.
+            if is_symlink_path(safe, &rp)
+                .map_err(|e| map_create_err(e, "check target"))?
+            {
+                warn!(
+                    "apply_bundle: ignoring {:?}: path contains a symlink",
+                    fd.metadata.rel_path
+                );
+                continue;
             }
 
             self.admit_record(
@@ -1725,14 +1755,14 @@ impl SyncEngine {
             );
             return Ok(());
         }
-        if matches!(
-            safe.kind(&rp).map_err(|e| map_create_err(e, "check target"))?,
-            Some(EntryKind::Symlink)
-        ) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("refusing to write onto symlink: {:?}", metadata.rel_path),
-            ));
+        if is_symlink_path(&safe, &rp)
+            .map_err(|e| map_create_err(e, "check target"))?
+        {
+            warn!(
+                "begin_large_file: ignoring {:?}: path contains a symlink",
+                metadata.rel_path
+            );
+            return Ok(());
         }
         self.admit_record(&metadata.rel_path, action_ms, metadata.modified_ms);
         self.flush_ledger();
@@ -1933,12 +1963,10 @@ impl SyncEngine {
             }
         }
 
-        if matches!(safe.kind(&asm.dst)?, Some(EntryKind::Symlink)) {
+        if is_symlink_path(&safe, &asm.dst)? {
             let _ = safe.remove_file(&asm.tmp_path);
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("refusing to write onto symlink: {path:?}"),
-            ));
+            warn!("commit_large_file: ignoring {path:?}: path contains a symlink");
+            return Ok(FinishResult::Committed);
         }
 
         if !self.policy.read().can_write(path) {
@@ -2127,6 +2155,15 @@ impl SyncEngine {
         };
         let safe = SafeRoot::open(&self.root)?;
 
+        if is_symlink_path(&safe, &from_rp)
+            .map_err(|e| map_create_err(e, "check rename source"))?
+            || is_symlink_path(&safe, &to_rp)
+                .map_err(|e| map_create_err(e, "check rename target"))?
+        {
+            warn!("apply_rename: ignoring {from:?} -> {to:?}: path contains a symlink");
+            return Ok(());
+        }
+
         if let Some(tomb_path) = self.veto_for(to, Some(action_ms), 0) {
             log::warn!(
                 "apply_rename: {to:?} vetoed by covering tombstone {tomb_path:?}; deleting source {from:?}"
@@ -2149,10 +2186,8 @@ impl SyncEngine {
             .kind(&to_rp)
             .map_err(|e| map_create_err(e, "check rename target"))?;
         if matches!(dst_kind, Some(EntryKind::Symlink)) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("refusing to rename onto symlink: {to:?}"),
-            ));
+            warn!("apply_rename: ignoring {from:?} -> {to:?}: destination is a symlink");
+            return Ok(());
         }
         if matches!(src_kind, Some(EntryKind::Symlink)) {
             warn!("apply_rename: refusing symlink source {from:?}");
