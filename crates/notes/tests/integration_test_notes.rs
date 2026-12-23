@@ -366,6 +366,7 @@ fn create_list_read_hash_and_bus_created() {
     assert_eq!(msg.topic, "notes.created");
     assert_eq!(msg.payload["share_id"], "s1");
     assert_eq!(msg.payload["path"], "hello.md");
+    assert_eq!(msg.payload["share_path"], "Notes/hello.md");
     assert_eq!(msg.payload["hash"], expected_hash);
     assert_eq!(msg.payload["size"], 5);
     assert_eq!(msg.payload["action_ms"], 1111);
@@ -444,6 +445,7 @@ fn write_existing_stale_or_missing_base_hash_returns_409_and_updates_when_matchi
     let msg = rx.try_recv().expect("notes.updated event");
     assert_eq!(msg.topic, "notes.updated");
     assert_eq!(msg.payload["path"], "note.md");
+    assert_eq!(msg.payload["share_path"], "Notes/note.md");
     assert_eq!(msg.payload["hash"], h2);
 
     // New (missing) file with a non-empty base_hash is a conflict.
@@ -939,7 +941,9 @@ fn delete_is_editor_only_and_publishes_event() {
     assert!(!fx.notes_root().join("gone.md").exists());
     let msg = rx.try_recv().expect("notes.deleted event");
     assert_eq!(msg.topic, "notes.deleted");
+    assert_eq!(msg.payload["share_id"], "s1");
     assert_eq!(msg.payload["path"], "gone.md");
+    assert_eq!(msg.payload["share_path"], "Notes/gone.md");
 
     // Deleting again -> 404.
     let again = fx.call(&req(
@@ -993,6 +997,8 @@ fn rename_moves_note_in_same_folder_and_publishes_event() {
     assert_eq!(msg.payload["share_id"], "s1");
     assert_eq!(msg.payload["path"], "My Note.md");
     assert_eq!(msg.payload["old_path"], "old.md");
+    assert_eq!(msg.payload["share_path"], "Notes/My Note.md");
+    assert_eq!(msg.payload["old_share_path"], "Notes/old.md");
     assert_eq!(msg.payload["action_ms"], 2222);
     assert_eq!(msg.payload["user"], "eve");
 }

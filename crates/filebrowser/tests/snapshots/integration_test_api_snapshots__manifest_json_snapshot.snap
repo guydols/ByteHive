@@ -19,7 +19,10 @@ expression: payload
     "filebrowser.download",
     "filebrowser.mkdir",
     "filebrowser.delete",
-    "filebrowser.rename"
+    "filebrowser.rename",
+    "filebrowser.write",
+    "filebrowser.copy",
+    "filebrowser.restore"
   ],
   "show_in_nav": true,
   "subscriptions": [],

@@ -1162,6 +1162,7 @@ impl FileBrowserApp {
             deleted_by
         };
         let mut deleted = 0usize;
+        let mut deleted_paths: Vec<String> = Vec::new();
         let mut failed: Vec<Value> = Vec::new();
         let safe = match open_safe_root(&scope.root) {
             Ok(s) => s,
@@ -1207,6 +1208,7 @@ impl FileBrowserApp {
                         failed.push(json!({"path": rel, "error": "could not move to trash"}));
                     } else {
                         deleted += 1;
+                        deleted_paths.push(rel.clone());
                         invalidate_dir_cache(&self.dir_size_cache, &abs);
                     }
                 }
@@ -1218,7 +1220,7 @@ impl FileBrowserApp {
             self.emit_file_op(
                 &scope,
                 "filebrowser.delete",
-                json!({"path": joined, "count": deleted}),
+                json!({"path": joined, "paths": deleted_paths, "count": deleted}),
                 &format!("paths={} count={}", joined, deleted),
             );
         }
@@ -1929,6 +1931,12 @@ impl FileBrowserApp {
         match safe.write_atomic(&rp, content.as_bytes()) {
             Ok(()) => {
                 invalidate_dir_cache(&self.dir_size_cache, &abs);
+                self.emit_file_op(
+                    &scope,
+                    "filebrowser.write",
+                    json!({"path": &rel}),
+                    &format!("path={rel} size={}", content.len()),
+                );
                 HttpResponse::ok_json(json!({
                     "ok":   true,
                     "path": rel,
@@ -2000,6 +2008,12 @@ impl FileBrowserApp {
         match copy_entry_rel(&safe, &rp_from, &rp_to) {
             Ok(()) => {
                 invalidate_dir_cache(&self.dir_size_cache, &abs_to);
+                self.emit_file_op(
+                    &scope,
+                    "filebrowser.copy",
+                    json!({"from": &from, "to": &to, "path": &to}),
+                    &format!("from={from} to={to}"),
+                );
                 HttpResponse::ok_json(json!({"ok": true, "from": from, "to": to}))
             }
             Err(e) => HttpResponse::internal_error(e),
@@ -2101,6 +2115,7 @@ impl FileBrowserApp {
         }
 
         let mut copied: Vec<Value> = Vec::new();
+        let mut copied_paths: Vec<String> = Vec::new();
         let mut failed: Vec<Value> = Vec::new();
         let safe = match open_safe_root(&root) {
             Ok(s) => s,
@@ -2172,10 +2187,21 @@ impl FileBrowserApp {
             match copy_entry_rel(&safe, &rp_from, &rp_to) {
                 Ok(()) => {
                     invalidate_dir_cache(&self.dir_size_cache, &abs_to);
+                    copied_paths.push(to.clone());
                     copied.push(json!({"from": from, "to": to}))
                 }
                 Err(e) => failed.push(json!({"path": from, "error": e})),
             }
+        }
+
+        if !copied.is_empty() {
+            let joined = copied_paths.join(",");
+            self.emit_file_op(
+                &scope,
+                "filebrowser.copy",
+                json!({"paths": copied_paths, "count": copied.len()}),
+                &format!("paths={} count={}", joined, copied.len()),
+            );
         }
 
         HttpResponse::ok_json(json!({
@@ -2445,6 +2471,13 @@ impl FileBrowserApp {
                 invalidate_dir_cache(
                     &self.dir_size_cache,
                     &cache_key(&scope.root, &restored),
+                );
+                let restored_str = restored.to_string_lossy().into_owned();
+                self.emit_file_op(
+                    &scope,
+                    "filebrowser.restore",
+                    json!({"path": restored_str}),
+                    &format!("path={restored_str}"),
                 );
                 HttpResponse::ok_json(json!({ "ok": true, "path": restored }))
             }

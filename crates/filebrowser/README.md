@@ -42,7 +42,7 @@ inline editing/previews, and password-protected public share links.
 | `nav_icon` | 🗂 |
 | `show_in_nav` | `true` |
 | `subscriptions` | *(none)* |
-| `publishes` | `security.share.created`, `security.share.revoked`, `share.created`, `share.deleted`, `grant_added`, `grant_revoked`, `filebrowser.upload`, `filebrowser.download`, `filebrowser.mkdir`, `filebrowser.delete`, `filebrowser.rename` |
+| `publishes` | `security.share.created`, `security.share.revoked`, `share.created`, `share.deleted`, `grant_added`, `grant_revoked`, `filebrowser.upload`, `filebrowser.download`, `filebrowser.mkdir`, `filebrowser.delete`, `filebrowser.rename`, `filebrowser.write`, `filebrowser.copy`, `filebrowser.restore` |
 
 ---
 
@@ -350,7 +350,8 @@ Delete multiple selected paths (max 500). Body `{"paths":[…]}`. Preflights all
 paths and refuses the whole batch with 403/409 if any path is denied or
 contains a restricted descendant. Returns:
 `{"ok":true,"deleted":2,"requested":2,"failed":[]}`. Publishes
-`filebrowser.delete` for the batch.
+`filebrowser.delete` for the batch with `path` (comma-joined requested paths),
+`paths` (actually deleted relative paths), and `count`.
 
 ### `POST /rename`
 
@@ -362,6 +363,7 @@ Requires write on source and destination. Response `{"ok":true}`. Publishes
 
 Copy a file or directory. Body `{"from":"source.txt","to":"destination.txt"}`.
 Source must exist; destination must not exist; directories copy recursively.
+Publishes `filebrowser.copy` with `{from, to, path}`.
 
 ### `POST /batch-copy`
 
@@ -372,7 +374,9 @@ Copy multiple paths. Two body shapes:
   one directory (created if missing).
 
 Max 500 copies; preflight enforces write access. Returns
-`{"ok":true,"copied":[{"from","to"}],"failed":[{"path","error"}]}`.
+`{"ok":true,"copied":[{"from","to"}],"failed":[{"path","error"}]}`. Publishes
+one `filebrowser.copy` with `paths` (destinations of successfully copied
+entries) and `count` when at least one copy succeeds.
 
 ### `GET /read`
 
@@ -392,7 +396,7 @@ rejected. Response:
 Save file contents from the editor. Body:
 `{"path":"src/main.rs","content":"…","force":false}`. Body size must fit
 `max_upload_bytes`; non-text files need `force: true`. Response:
-`{"ok":true,"path":"src/main.rs","size":34}`.
+`{"ok":true,"path":"src/main.rs","size":34}`. Publishes `filebrowser.write`.
 
 ### `GET /detect`
 
@@ -445,6 +449,8 @@ Trash is per share; entries are recorded in
 
 Viewers see only entries whose original path they can edit; restore requires
 editor access at the target; empty/purge-expired require admin or share owner.
+A successful restore publishes `filebrowser.restore` with `{path}` (restored
+relative path).
 
 ---
 
