@@ -61,9 +61,10 @@ One binary, one config file, one command to start. First-run wizard gets you goi
 <details>
 <summary>Details</summary>
 
-- Single TOML config with `[framework]` and `[apps.<name>]` sections - auto-persisted with format-preserving splicing
+- Single TOML config with `[framework]`, `[spaces]`/`[[shares]]`, and `[apps.<name>]` sections - auto-persisted with format-preserving splicing
 - Web assets embedded directly into the binary - nothing to deploy separately
-- First-run setup wizard when no users exist - just open a browser
+- First-run setup wizard: set the admin password, choose which apps to run, configure them (including FileSync shares), and start them
+- Per-app setup wizards from the Ops page for apps that are not configured, stopped, or failed
 - Built-in web file manager with Monaco editor, file preview, upload/download, and share links
 - Bidirectional file sync that just works - conflict copies are created automatically
 </details>
@@ -103,7 +104,7 @@ A plugin architecture that gives each app its own namespace, message topics, and
 cargo build --release
 ./target/release/bytehive --config config.toml
 ```
-On first run with no users, navigate to `http://<host>:9000/` you will be redirected to the setup wizard.
+On first run with no users, navigate to `http://<host>:9000/`; you will be redirected to `/setup` to set the admin password, then the setup wizard guides you through choosing and configuring apps and FileSync shares.
 
 <details>
 <summary>Example configuration</summary>
@@ -115,14 +116,29 @@ http_token = ""
 web_root   = ""
 log_level  = "info"
 
+# Allowed roots for shares (normally created by the setup wizard)
+[spaces]
+base_dirs = ["/srv/bytehive"]
+
+# ShareStore shares: served by FileSync server, shown by File Browser,
+# and selectable by Notes.
+[[shares]]
+id    = "550e8400-e29b-41d4-a716-446655440001"
+name  = "Docs"
+path  = "/srv/bytehive/docs"
+owner = "admin"
+
 [apps.filesync]
-root      = "/path/to/folder"
 mode      = "server"          # or "client"
 bind_addr = "0.0.0.0:7878"
 
 [apps.filebrowser]
 max_upload_mb = 200
 allow_delete  = true
+
+[apps.notes]
+share_id = ""                 # empty = local notes.json; or a share id/name
+folder   = "Notes"
 ```
 
 </details>

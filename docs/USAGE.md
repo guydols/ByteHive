@@ -161,17 +161,49 @@ Apps are configured under `[apps.<name>]` sections:
 
 ```toml
 [apps.filesync]
-root      = "/path/to/folder"
-mode      = "server"
-bind_addr = "0.0.0.0:7878"
+mode      = "server"          # or "client"
+bind_addr = "0.0.0.0:7878"    # server mode only
 
 [apps.filebrowser]
 max_upload_mb = 200
 allow_delete  = true
+
+[apps.notes]
+share_id = ""                 # empty = local notes.json; set to a share id/name for share-backed
+folder   = "Notes"
 ```
 
 See the [FilesSync](#filessync) and [FileBrowser](#filebrowser) sections below
 for full details on each app's configuration options.
+
+### Spaces & Shares
+
+Share roots are framework-level state rather than `[apps.filesync]` settings.
+They are written to `config.toml` as `[spaces]` and `[[shares]]`:
+
+```toml
+[spaces]
+base_dirs = ["/srv/bytehive"]
+
+[[shares]]
+id    = "550e8400-e29b-41d4-a716-446655440001"
+name  = "Docs"
+path  = "/srv/bytehive/docs"
+owner = "admin"
+```
+
+- `base_dirs` lists the only root directories under which shares may be
+  created. Paths must be absolute, normal directories (no symlinks). The
+  setup wizard and API create missing base directories when saving spaces.
+- Each share path must be normalized, absolute, inside a configured base
+  directory, and must not contain `.bh_filesync`. Shares cannot overlap each
+  other or be/contain the config directory.
+- Creating a share writes a `.bh_filesync/share-id` marker in the share root;
+  deleting a share removes the config entry, marker and grants, but keeps the
+  files on disk.
+- The same shares are served by a server-mode FilesSync server, shown in
+  FileBrowser, and selectable by Notes. They are normally created during the
+  first-run setup wizard (or later from the per-app setup wizard / admin API).
 
 ### Full Example
 
@@ -179,6 +211,15 @@ for full details on each app's configuration options.
 [framework]
 http_addr  = "0.0.0.0:9000"
 log_level  = "info"
+
+[spaces]
+base_dirs = ["/srv/bytehive"]
+
+[[shares]]
+id    = "550e8400-e29b-41d4-a716-446655440001"
+name  = "Docs"
+path  = "/srv/bytehive/docs"
+owner = "admin"
 
 [[users]]
 username      = "admin"
@@ -203,7 +244,6 @@ expires_ms = 1999999999000
 created_at = 1700000000000
 
 [apps.filesync]
-root      = "/srv/sync"
 mode      = "server"
 bind_addr = "0.0.0.0:7878"
 exclude_patterns = ["*.log", "build/**"]
@@ -211,6 +251,10 @@ exclude_patterns = ["*.log", "build/**"]
 [apps.filebrowser]
 max_upload_mb = 200
 allow_delete  = true
+
+[apps.notes]
+share_id = ""
+folder   = "Notes"
 ```
 
 ---
@@ -224,10 +268,23 @@ automatically enables an interactive setup flow:
 2. **Open your browser** and navigate to `http://<host>:<port>/`.
 3. You will be **redirected to `/setup`** automatically.
 4. **Set the admin password** — minimum 8 characters.
-5. An `admin` user is created and added to both the `admin` and `user` groups.
-6. You are **automatically logged in** and can begin using the system.
+5. An `admin` user is created and added to both the `admin` and `user` groups
+   and you are automatically logged in.
+6. The **setup wizard opens automatically**. Choose which apps to run and
+   configure each selected app:
+   - **FileSync** — server mode lets you add the framework shares and allowed
+     base directories (or client mode lets you add client share bindings).
+   - **File Browser** — root is optional when shares exist; otherwise set a
+     root directory.
+   - **Notes** — Cloud mode uses `notes.json`; Share-backed mode selects from
+     the shares configured in the previous step.
+   Each selected step is validated and saved as you advance.
+7. **Finish & start** saves and starts the selected apps. **Skip setup** leaves
+   apps unconfigured; later, any non-running app can be set up from
+   Operations → Overview or Settings via its **Setup wizard** button.
 
-The password is hashed with Argon2id and written to the configuration file.
+The password and app configuration are written to the configuration file.
+
 
 ---
 
@@ -352,20 +409,34 @@ These routes require the user to be in the `admin` group:
 | Route | Method | Description |
 |-------|--------|-------------|
 | `/admin` | GET | Ops dashboard page |
-| `/api/core/status` | GET | Framework version + registered apps |
+| `/api/core/status` | GET | Framework version + available apps (including `not_configured`) |
 | `/api/core/events` | GET | SSE event stream (all bus messages) |
 | `/api/core/config/export` | GET | Export config as TOML (keys redacted) |
+| `/api/core/onboarding` | GET | Setup wizard status — `{"completed": bool}` |
+| `/api/core/onboarding/complete` | POST | Mark first-run setup complete |
 
 #### App Management
 
 | Route | Method | Description |
 |-------|--------|-------------|
-| `/api/core/apps` | GET | List all registered apps |
-| `/api/core/apps/:name` | GET | Single app info |
+| `/api/core/apps` | GET | List available apps (registered + unconfigured built-ins) |
+| `/api/core/apps/:name` | GET | Single app info (works for unconfigured catalog apps) |
 | `/api/core/apps/:name/config` | PUT | Update app config — body: `{"toml": "..."}` |
-| `/api/core/apps/:name/start` | POST | Start a stopped app |
+| `/api/core/apps/:name/config` | DELETE | Remove `[apps.<name>]`, stop/remove its slot |
+| `/api/core/apps/:name/start` | POST | Start a stopped/failed app, or register+start a configured catalog app |
 | `/api/core/apps/:name/stop` | POST | Stop a running app |
-| `/api/core/apps/:name/restart` | POST | Restart an app (300 ms pause) |
+| `/api/core/apps/:name/restart` | POST | Restart an app (or start an unregistered configured catalog app) |
+
+#### Share & Space Management
+
+| Route | Method | Description |
+|-------|--------|-------------|
+| `/api/core/spaces` | GET | List allowed base directories — `{"base_dirs": [...]}` |
+| `/api/core/spaces` | PUT | Replace `[spaces] base_dirs` — body: `{"base_dirs": [...]}` |
+| `/api/core/shares` | GET | List configured shares — `{"shares": [...]}` |
+| `/api/core/shares` | POST | Create/adopt share — body: `{"name", "path", "adopt_id?"}` |
+| `/api/core/shares/:id` | DELETE | Delete share by id or name (data files retained) |
+| `/api/core/shares/:id/folders` | GET | List nested folders inside a share safely |
 
 #### User Management
 
@@ -403,29 +474,55 @@ server and one or more clients using mutual TLS authentication.
 
 ### Server Mode
 
-Configure the server to share a folder:
+Configure the server to serve the framework's ShareStore shares:
 
 ```toml
+[spaces]
+base_dirs = ["/srv/bytehive"]
+
+[[shares]]
+id    = "550e8400-e29b-41d4-a716-446655440001"
+name  = "Docs"
+path  = "/srv/bytehive/docs"
+owner = "admin"
+
 [apps.filesync]
-root      = "/path/to/sync/folder"
 mode      = "server"
 bind_addr = "0.0.0.0:7878"
 ```
 
-The server authenticates clients using **mutual TLS certificates**. New clients
-must be approved via the [client approval system](#client-approval-system)
-before synchronization begins.
+`[apps.filesync].root` is legacy and is not used for server mode. Server
+shares are the `[[shares]]` entries (normally created by the setup wizard or
+Core share API); create at least one share under a configured
+`[spaces].base_dirs` entry so clients have something to sync.
+
+The server authenticates clients using **mutual TLS certificates** and binds
+approved client fingerprints to framework users. New clients must be approved
+via the [client approval system](#client-approval-system) before
+synchronization begins.
 
 ### Client Mode
 
-Configure a client to connect to a server:
+Configure a client to connect to a remote server with one or more client share
+bindings:
 
 ```toml
 [apps.filesync]
-root        = "/path/to/local/folder"
-mode        = "client"
+mode = "client"
+
+[[apps.filesync.shares]]
+name        = "Docs"
 server_addr = "192.168.1.10:7878"
+local       = "/home/alice/cloud"
+share_id    = ""       # cached automatically after first bind
+adopt       = false    # explicit adopt for missing/mismatched local marker
 ```
+
+Client mode requires at least one `[[apps.filesync.shares]]` entry. Each
+binding needs a unique valid share name, a `server_addr` (`host:port`), and an
+absolute, non-symlink, non-overlapping local directory. `share_id` is normally
+left empty and filled in after the first bind. `adopt` is an explicit opt-in
+for adopting an existing local folder whose marker is missing or stale.
 
 On first connection, the client **pins the server's certificate fingerprint**
 using a Trust-On-First-Use (TOFU) model. All subsequent connections must present
@@ -506,14 +603,16 @@ All routes require authentication. Server-only endpoints are noted.
 
 | Route | Method | Description |
 |-------|--------|-------------|
-| `/api/filesync/status` | GET | Mode, root, node ID, file/dir counts, TLS info |
+| `/api/filesync/status` | GET | Mode, node ID, per-share/client counts/status, TLS info |
 | `/api/filesync/manifest` | GET | Full manifest with BLAKE3 hashes |
 | `/api/filesync/rescan` | POST | Trigger a manual rescan |
 | `/api/filesync/known-clients` | GET | List known clients *(server only)* |
-| `/api/filesync/known-clients/:fp/approve` | POST | Approve client *(server only)* |
+| `/api/filesync/known-clients/:fp/approve` | POST | Approve client and optionally bind to a user *(server only)* |
 | `/api/filesync/known-clients/:fp/reject` | POST | Reject client *(server only)* |
 | `/api/filesync/known-clients/:fp/label` | POST | Set client label *(server only)* |
 | `/api/filesync/known-clients/:fp` | DELETE | Remove client *(server only)* |
+| `/api/filesync/shares/:name/adopt` | POST | Request adopt for a client share binding *(client only)* |
+| `/api/filesync/shares/:name/retry` | POST | Retry a client share binding *(client only)* |
 
 ### FilesSync Bus Events
 
@@ -543,10 +642,21 @@ sharing capabilities.
 
 ```toml
 [apps.filebrowser]
-max_upload_mb = 200    # Maximum upload size in MB (default: 200)
+max_upload_mb = 200    # Maximum upload size in MiB (default: 200)
 allow_delete  = true   # Allow file/directory deletion (default: true)
-root          = "/optional/custom/path"  # Defaults to filesync root if omitted
+root          = "/optional/custom/path"
 ```
+
+`root` is optional when at least one ShareStore share exists. Startup resolves
+the legacy root in this order:
+
+1. `[apps.filebrowser].root` if non-empty.
+2. Legacy `[apps.filesync].root` if set.
+3. The first configured `[[shares]]` path.
+
+If none exists, File Browser fails to start until a root or share is
+configured. When shares exist, File Browser serves the ShareStore shares. Use
+the File Browser or FileSync setup wizard to configure this from the admin UI.
 
 ### Web Interface
 
@@ -622,22 +732,9 @@ All routes require authentication unless otherwise noted.
    cargo build --release
    ```
 
-2. **Create** a `config.toml` with the sync server configuration:
-
-   ```toml
-   [framework]
-   http_addr = "0.0.0.0:9000"
-   log_level = "info"
-
-   [apps.filesync]
-   root      = "/srv/sync"
-   mode      = "server"
-   bind_addr = "0.0.0.0:7878"
-
-   [apps.filebrowser]
-   max_upload_mb = 200
-   allow_delete  = true
-   ```
+2. **Start** ByteHive with an empty or minimal `config.toml` (`[framework]`
+   such as `http_addr = "0.0.0.0:9000"` is enough; app sections are optional
+   and can be created by the wizard).
 
 3. **Start** the server:
 
@@ -646,13 +743,17 @@ All routes require authentication unless otherwise noted.
    ```
 
 4. **Complete first-run setup** by navigating to `http://<host>:9000/` in your
-   browser. Set the admin password (minimum 8 characters).
+   browser. Set the admin password, then follow the automatic setup wizard:
+   choose apps, add at least one FileSync server share (name + folder path)
+   and allowed base directory, configure File Browser (root optional when
+   shares exist) and Notes as needed, then finish and start them. The wizard
+   writes `[apps.*]`, `[spaces]` and `[[shares]]` to `config.toml`.
 
 5. **Create an API key** in the admin panel at `http://<host>:9000/admin` for
    client authentication and automation.
 
-6. On each **client machine**, configure with `mode = "client"` and the
-   server's `server_addr` (see below).
+6. On each **client machine**, configure `mode = "client"` with
+   `[[apps.filesync.shares]]` entries (see below).
 
 ### Deploying Clients
 
@@ -667,9 +768,14 @@ http_addr = "0.0.0.0:9001"
 log_level = "info"
 
 [apps.filesync]
-root        = "/home/user/cloud"
-mode        = "client"
+mode = "client"
+
+[[apps.filesync.shares]]
+name        = "Docs"
 server_addr = "192.168.1.10:7878"
+local       = "/home/alice/cloud"
+share_id    = ""
+adopt       = false
 ```
 
 ```bash

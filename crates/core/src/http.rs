@@ -9,7 +9,7 @@ use crate::html::{
 use crate::registry::AppRegistry;
 use crate::safefs::{EntryKind, RelPath, SafeRoot};
 use crate::settings::{SettingsError, SettingsStore, UserSettingsPatch};
-use crate::shares::ShareStore;
+use crate::shares::{ShareError, ShareStore};
 use crate::users::{AuthContext, AuthMethod, Group, UserEntry, UserStore};
 
 use axum::{
@@ -379,10 +379,18 @@ fn build_router(state: ApiState) -> Router {
         .route("/apps", get(list_apps_handler))
         .route("/onboarding", get(onboarding_get_handler))
         .route("/onboarding/complete", post(onboarding_complete_handler))
-        .route("/shares", get(list_shares_handler))
+        .route("/spaces", get(get_spaces_handler).put(put_spaces_handler))
+        .route(
+            "/shares",
+            get(list_shares_handler).post(create_share_handler),
+        )
+        .route("/shares/:id", delete(delete_share_handler))
         .route("/shares/:id/folders", get(list_share_folders_handler))
         .route("/apps/:name", get(app_info_handler))
-        .route("/apps/:name/config", put(update_config_handler))
+        .route(
+            "/apps/:name/config",
+            put(update_config_handler).delete(delete_app_config_handler),
+        )
         .route("/apps/:name/start", post(start_app_handler))
         .route("/apps/:name/stop", post(stop_app_handler))
         .route("/apps/:name/restart", post(restart_app_handler))
@@ -1019,6 +1027,110 @@ async fn list_shares_handler(State(s): State<ApiState>) -> impl IntoResponse {
     Json(json!({"shares": s.shares.shares()}))
 }
 
+fn share_error_response(err: ShareError) -> Response {
+    let (status, msg) = match err {
+        ShareError::NotFound(m) => (StatusCode::NOT_FOUND, m),
+        ShareError::Invalid(m) => (StatusCode::BAD_REQUEST, m),
+        ShareError::Conflict(m) => (StatusCode::CONFLICT, m),
+        ShareError::Io(m) | ShareError::Persist(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
+    };
+    (status, Json(json!({"error": msg}))).into_response()
+}
+
+async fn get_spaces_handler(State(s): State<ApiState>) -> impl IntoResponse {
+    Json(json!({"base_dirs": s.shares.spaces().base_dirs}))
+}
+
+#[derive(Deserialize)]
+struct UpdateSpacesBody {
+    #[serde(default)]
+    base_dirs: Vec<String>,
+}
+
+async fn put_spaces_handler(
+    State(s): State<ApiState>,
+    Json(b): Json<UpdateSpacesBody>,
+) -> Response {
+    match s.shares.set_spaces(b.base_dirs) {
+        Ok(spaces) => Json(json!({
+            "ok": true,
+            "base_dirs": spaces.base_dirs,
+        }))
+        .into_response(),
+        Err(e) => share_error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateShareBody {
+    name: String,
+    path: String,
+    #[serde(default)]
+    adopt_id: String,
+}
+
+async fn create_share_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+    Json(b): Json<CreateShareBody>,
+) -> Response {
+    let owner = ctx.username;
+    let adopt_id = b.adopt_id.trim();
+    let result = if adopt_id.is_empty() {
+        s.shares
+            .create_share(&b.name, std::path::Path::new(&b.path), &owner)
+    } else {
+        s.shares
+            .adopt_share_named(adopt_id, &b.name, std::path::Path::new(&b.path), &owner)
+    };
+    match result {
+        Ok(share) => {
+            s.bus.publish(
+                "core",
+                "share.created",
+                json!({
+                    "share_id": &share.id,
+                    "id": &share.id,
+                    "name": &share.name,
+                    "path": &share.path,
+                    "owner": &share.owner,
+                }),
+            );
+            Json(json!({"ok": true, "share": share})).into_response()
+        }
+        Err(e) => share_error_response(e),
+    }
+}
+
+async fn delete_share_handler(State(s): State<ApiState>, Path(id): Path<String>) -> Response {
+    let Some(share) = s
+        .shares
+        .get_share(&id)
+        .or_else(|| s.shares.share_by_name(&id))
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "share not found"})),
+        )
+            .into_response();
+    };
+    match s.shares.delete_share(&share.id) {
+        Ok(removed) => {
+            s.bus.publish(
+                "core",
+                "share.deleted",
+                json!({
+                    "share_id": &removed.id,
+                    "id": &removed.id,
+                    "name": &removed.name,
+                }),
+            );
+            Json(json!({"ok": true, "share": removed})).into_response()
+        }
+        Err(e) => share_error_response(e),
+    }
+}
+
 async fn framework_config_get_handler(State(s): State<ApiState>) -> Response {
     let reg = Arc::clone(&s.registry);
     match tokio::task::spawn_blocking(move || reg.framework_section()).await {
@@ -1222,6 +1334,20 @@ async fn update_config_handler(
 ) -> Response {
     match s.registry.update_config(&name, &b.toml) {
         Ok(()) => Json(json!({"ok":true,"message":"Saved. Restart to apply."})).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_app_config_handler(
+    State(s): State<ApiState>,
+    Path(name): Path<String>,
+) -> Response {
+    match s.registry.clear_app_config(&name) {
+        Ok(()) => Json(json!({"ok":true})).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":e.to_string()})),

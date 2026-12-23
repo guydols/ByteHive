@@ -518,3 +518,136 @@ fn regions_for_and_role_root() {
     assert_eq!(s.root_role(&auth("u", &[]), &def.id), Role::None);
     assert_eq!(s.regions_for(&auth("owner", &[]), &def.id), vec![("".to_string(), Role::Editor)]);
 }
+
+#[test]
+fn set_spaces_normalizes_dedups_and_persists_preserving_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_a = dir.path().join("base-a");
+    let base_b = dir.path().join("base-b");
+    std::fs::create_dir_all(&base_a).unwrap();
+    std::fs::create_dir_all(&base_b).unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "# top comment\n[framework]\nhttp_addr = \"127.0.0.1:9000\"\n\n# spaces comment\n[spaces]\nbase_dirs = [\"/old/space\"]\n\n# user comment\n[[users]]\nusername = \"admin\"\npassword_hash = \"h\"\n",
+    )
+    .unwrap();
+    let cfg = FrameworkConfig::load(&cfg_path).unwrap();
+    let s = ShareStore::from_config(&cfg, Some(cfg_path.clone()));
+
+    let a = base_a.to_string_lossy().into_owned();
+    let b = base_b.to_string_lossy().into_owned();
+    let saved = s
+        .set_spaces(vec![
+            format!("  {a}/  "),
+            b.clone(),
+            a.clone(),
+            format!("{b}//"),
+        ])
+        .unwrap();
+    assert_eq!(saved.base_dirs, vec![a.clone(), b.clone()]);
+    assert_eq!(s.spaces().base_dirs, vec![a.clone(), b.clone()]);
+
+    let raw = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(raw.contains("# top comment"), "{raw}");
+    assert!(raw.contains("# spaces comment"), "{raw}");
+    assert!(raw.contains("# user comment"), "{raw}");
+    assert!(raw.contains("[framework]"), "{raw}");
+    assert!(raw.contains("[[users]]"), "{raw}");
+    assert!(!raw.contains("/old/space"), "{raw}");
+    assert!(raw.contains(&a), "{raw}");
+    assert!(raw.contains(&b), "{raw}");
+    assert_eq!(raw.matches(&a).count(), 1, "deduped base_dir: {raw}");
+    let reloaded = FrameworkConfig::load(&cfg_path).unwrap();
+    assert_eq!(reloaded.spaces.base_dirs, vec![a, b]);
+}
+
+#[test]
+fn set_spaces_creates_missing_nested_base_dir_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("server/spaces/nested");
+    assert!(!nested.exists());
+    let cfg_path = dir.path().join("config.toml");
+    let s = ShareStore::from_config(&FrameworkConfig::default(), Some(cfg_path.clone()));
+
+    let path = nested.to_string_lossy().into_owned();
+    let saved = s.set_spaces(vec![path.clone()]).unwrap();
+    assert_eq!(saved.base_dirs, vec![path.clone()]);
+    assert!(nested.is_dir(), "missing nested base_dir created");
+    let reloaded = FrameworkConfig::load(&cfg_path).unwrap();
+    assert_eq!(reloaded.spaces.base_dirs, vec![path]);
+}
+
+#[test]
+fn set_spaces_rejects_empty_relative_unsafe_symlink_and_file_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let s = ShareStore::from_config(&FrameworkConfig::default(), Some(cfg_path.clone()));
+
+    for bad in [
+        String::new(),
+        "   ".to_string(),
+        "relative/path".to_string(),
+        " /tmp/./x ".to_string(),
+        "/tmp/../etc".to_string(),
+        "/tmp/bad\0path".to_string(),
+        dir.path()
+            .join(".bh_filesync")
+            .to_string_lossy()
+            .into_owned(),
+    ] {
+        let err = s.set_spaces(vec![bad.clone()]).unwrap_err();
+        assert!(matches!(err, ShareError::Invalid(_)), "path {bad:?}: {err}");
+    }
+    assert!(s.spaces().base_dirs.is_empty());
+    assert!(!cfg_path.exists(), "invalid input must not persist");
+
+    let real = dir.path().join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = dir.path().join("link");
+    symlink(&real, &link).unwrap();
+    let err = s
+        .set_spaces(vec![link.to_string_lossy().into_owned()])
+        .unwrap_err();
+    assert!(matches!(err, ShareError::Invalid(_)), "symlink: {err}");
+    assert!(link.is_symlink(), "symlink must not be replaced");
+    assert!(!cfg_path.exists());
+
+    let file = dir.path().join("plain-file");
+    std::fs::write(&file, b"x").unwrap();
+    let err = s
+        .set_spaces(vec![file.to_string_lossy().into_owned()])
+        .unwrap_err();
+    assert!(matches!(err, ShareError::Invalid(_)), "file: {err}");
+    assert!(file.is_file(), "file must not be replaced");
+    assert!(s.spaces().base_dirs.is_empty());
+}
+
+#[test]
+fn set_spaces_empty_clears_spaces_preserving_other_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    std::fs::create_dir_all(&base).unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    let base_str = base.to_string_lossy().into_owned();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "# keep me\n[framework]\nhttp_addr = \"127.0.0.1:9000\"\n\n[spaces]\nbase_dirs = [{base_str:?}]\n"
+        ),
+    )
+    .unwrap();
+    let cfg = FrameworkConfig::load(&cfg_path).unwrap();
+    let s = ShareStore::from_config(&cfg, Some(cfg_path.clone()));
+
+    let saved = s.set_spaces(Vec::new()).unwrap();
+    assert!(saved.base_dirs.is_empty());
+    assert!(s.spaces().base_dirs.is_empty());
+    let raw = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(raw.contains("# keep me"), "{raw}");
+    assert!(raw.contains("[framework]"), "{raw}");
+    assert!(!raw.contains("[spaces]"), "{raw}");
+    assert!(!raw.contains(&base_str), "{raw}");
+    let reloaded = FrameworkConfig::load(&cfg_path).unwrap();
+    assert!(reloaded.spaces.base_dirs.is_empty());
+}

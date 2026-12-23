@@ -232,15 +232,24 @@ created_at = 1773176839540
 mode      = "server"
 bind_addr = "0.0.0.0:7878"
 
-# Server roots come from ShareStore (`[[shares]]` / the /spaces API), not
-# from `[apps.filesync].root`. Clients authenticate via known-clients
-# fingerprint approval and bind approved fingerprints to users.
+# Server roots come from ShareStore (`[[shares]]`), not from
+# `[apps.filesync].root`. Create shares with the setup wizard (configured in
+# the FileSync step), the admin API (`PUT /api/core/spaces` +
+# `POST /api/core/shares`), or directly here. Each share's `path` must be
+# inside one of `[spaces] base_dirs` (see below) and is written with a
+# `.bh_filesync/share-id` marker when created through the app/API.
+#
+# [spaces]
+# base_dirs = ["/srv/bytehive"]
 #
 # [[shares]]
-# id    = "00000000-0000-0000-0000-000000000000"
+# id    = "00000000-0000-0000-0000-000000000000"   # generated on creation
 # name  = "Docs"
 # path  = "/srv/bytehive/docs"
 # owner = "admin"
+#
+# Clients authenticate via known-clients fingerprint approval and bind
+# approved fingerprints to users.
 
 # Trash settings
 # ──────────────
@@ -338,12 +347,17 @@ exclude_regex = [
 # adopt       = false   # explicit Adopt for missing/mismatched local marker
 #
 # Client auth uses the approved TLS client-certificate fingerprint bound to a
-# user on the server (known-clients); auth_token/root are no longer used.
+# user on the server (known-clients). auth_token is no longer used; the legacy
+# root key is client-only/File Browser fallback, not a server share root.
 
 
 [apps.filebrowser]
 max_upload_mb = 200
 allow_delete  = false
+# root is optional when at least one [[shares]] entry is configured; when
+# omitted the app falls back to legacy [apps.filesync].root and then to the
+# first configured share path. With shares configured, File Browser serves
+# those shares.
 
 
 # -----------------------------------------------------------------------------
@@ -358,8 +372,11 @@ allow_delete  = false
 # -----------------------------------------------------------------------------
 
 [apps.notes]
+# Leave share_id empty for local notes.json next to config.toml (Cloud mode),
+# or set it to a configured share id/name to store .md notes in `folder`
+# inside that share (selectable in the setup wizard after shares are created).
 share_id = ""
-folder = "Notes"
+folder   = "Notes"
 # max_note_bytes = 1000000
 
 [[filesync_known_clients]]

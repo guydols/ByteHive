@@ -26,8 +26,8 @@ fn router_with(
 ) -> (Router, ApiState, Arc<MessageBus>, Arc<ShareStore>) {
     let bus = MessageBus::new();
     let config = Arc::new(FrameworkConfig::default());
-    let shares = ShareStore::from_config(&config, None);
     let config_path = tmp.path().join("config.toml");
+    let shares = ShareStore::from_config(&config, Some(config_path.clone()));
     let registry = AppRegistry::new(
         bus.clone(),
         config,
@@ -1631,6 +1631,513 @@ async fn catalog_app_http_routes_available_config_start_failure_retry() {
     )
     .await;
     assert_eq!(response_json(resp).await["status"], "running");
+}
+
+#[tokio::test]
+async fn core_spaces_routes_admin_only_validate_and_persist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("base");
+    let nested = base.join("nested");
+    std::fs::create_dir_all(&base).unwrap();
+    let config_path = tmp.path().join("config.toml");
+    let initial = "# keep comment\n[framework]\nhttp_addr = \"127.0.0.1:9000\"\n\n# apps comment\n[apps.notes]\nfolder = \"docs\"\n";
+    std::fs::write(&config_path, initial).unwrap();
+
+    let users = users_with_roles();
+    let (router, _state, _bus, _shares) = router_with(&tmp, users, "", |_| {});
+    let (bob_cookie, _, _) = login(&router, "bob", "bobpass123").await;
+    let (admin_cookie, _, _) = login(&router, "admin", "adminpass123").await;
+
+    let base_str = base.to_string_lossy().into_owned();
+    let nested_str = nested.to_string_lossy().into_owned();
+    let payload = json!({
+        "base_dirs": [format!(" {base_str}/ "), nested_str.clone(), base_str.clone()],
+    });
+
+    // Unauthenticated / non-admin requests are rejected by admin middleware.
+    let resp = send(&router, request(Method::GET, "/api/core/spaces")).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/spaces"), &bob_cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = send(
+        &router,
+        json_request(Method::PUT, "/api/core/spaces", payload.clone()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let resp = send(
+        &router,
+        with_cookie(
+            json_request(Method::PUT, "/api/core/spaces", payload.clone()),
+            &bob_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/spaces"), &admin_cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(response_json(resp).await, json!({"base_dirs": []}));
+
+    // PUT normalises/dedups, creates the missing nested base dir, and persists.
+    let resp = send(
+        &router,
+        with_cookie(
+            json_request(Method::PUT, "/api/core/spaces", payload.clone()),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(resp).await,
+        json!({"ok": true, "base_dirs": [&base_str, &nested_str]})
+    );
+    assert!(nested.is_dir(), "missing nested base dir created");
+
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/spaces"), &admin_cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(resp).await,
+        json!({"base_dirs": [&base_str, &nested_str]})
+    );
+
+    let raw = std::fs::read_to_string(&config_path).unwrap();
+    assert!(raw.contains("# keep comment"), "{raw}");
+    assert!(raw.contains("# apps comment"), "{raw}");
+    assert!(raw.contains("[apps.notes]"), "{raw}");
+    assert!(raw.contains("[spaces]"), "{raw}");
+    assert!(raw.contains(&base_str), "{raw}");
+    assert!(raw.contains(&nested_str), "{raw}");
+    let cfg = FrameworkConfig::load(&config_path).unwrap();
+    assert_eq!(
+        cfg.spaces.base_dirs,
+        vec![base_str.clone(), nested_str.clone()]
+    );
+
+    // Invalid path -> 400 JSON error, state unchanged.
+    let resp = send(
+        &router,
+        with_cookie(
+            json_request(
+                Method::PUT,
+                "/api/core/spaces",
+                json!({"base_dirs": ["relative/path"]}),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(response_json(resp).await["error"].is_string());
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/spaces"), &admin_cookie),
+    )
+    .await;
+    assert_eq!(
+        response_json(resp).await,
+        json!({"base_dirs": [&base_str, &nested_str]})
+    );
+
+    // Empty list clears [spaces] while preserving other sections/comments.
+    let resp = send(
+        &router,
+        with_cookie(
+            json_request(Method::PUT, "/api/core/spaces", json!({"base_dirs": []})),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(resp).await,
+        json!({"ok": true, "base_dirs": []})
+    );
+    let raw = std::fs::read_to_string(&config_path).unwrap();
+    assert!(raw.contains("# keep comment"), "{raw}");
+    assert!(raw.contains("[apps.notes]"), "{raw}");
+    assert!(!raw.contains("[spaces]"), "{raw}");
+}
+
+#[tokio::test]
+async fn core_shares_routes_create_adopt_delete_persist_and_publish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("base");
+    std::fs::create_dir_all(&base).unwrap();
+    let outside = tmp.path().join("outside");
+    let config_path = tmp.path().join("config.toml");
+    let initial = "# top comment\n[framework]\nhttp_addr = \"127.0.0.1:9000\"\n";
+    std::fs::write(&config_path, initial).unwrap();
+
+    let users = users_with_roles();
+    let (router, _state, bus, _shares) = router_with(&tmp, users, "", |_| {});
+    let (bob_cookie, _, _) = login(&router, "bob", "bobpass123").await;
+    let (admin_cookie, _, _) = login(&router, "admin", "adminpass123").await;
+
+    let base_str = base.to_string_lossy().into_owned();
+    let share_path = base.join("team-docs");
+    let payload = json!({
+        "name": "Team Docs",
+        "path": share_path.to_string_lossy(),
+        "adopt_id": "",
+    });
+
+    // Auth checks on create/delete routes.
+    let resp = send(
+        &router,
+        json_request(Method::POST, "/api/core/shares", payload.clone()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let resp = send(
+        &router,
+        with_cookie(
+            json_request(Method::POST, "/api/core/shares", payload.clone()),
+            &bob_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = send(&router, request(Method::DELETE, "/api/core/shares/any-id")).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::DELETE, "/api/core/shares/any-id"),
+            &bob_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Configure base dir, then create a share.
+    let resp = send(
+        &router,
+        with_cookie(
+            json_request(
+                Method::PUT,
+                "/api/core/spaces",
+                json!({"base_dirs": [base_str]}),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let created_rx = bus.sub("share.created");
+    let deleted_rx = bus.sub("share.deleted");
+
+    let resp = send(
+        &router,
+        with_cookie(
+            json_request(Method::POST, "/api/core/shares", payload.clone()),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["share"]["name"], "Team Docs");
+    assert_eq!(body["share"]["owner"], "admin");
+    assert_eq!(
+        body["share"]["path"].as_str(),
+        Some(share_path.to_string_lossy().as_ref())
+    );
+    let id = body["share"]["id"].as_str().unwrap().to_string();
+    assert!(share_path.is_dir(), "share dir created");
+    let marker = crate::safefs::read_marker(&share_path)
+        .unwrap()
+        .expect("share marker written");
+    assert_eq!(marker.share_id, id);
+    assert_eq!(marker.state, crate::safefs::MarkerState::Bound);
+
+    let msg = created_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("share.created event");
+    assert_eq!(msg.source, "core");
+    assert_eq!(msg.topic, "share.created");
+    assert_eq!(msg.payload["share_id"], id);
+    assert_eq!(msg.payload["id"], id);
+    assert_eq!(msg.payload["name"], "Team Docs");
+    assert_eq!(
+        msg.payload["path"].as_str(),
+        Some(share_path.to_string_lossy().as_ref())
+    );
+    assert_eq!(msg.payload["owner"], "admin");
+
+    let raw = std::fs::read_to_string(&config_path).unwrap();
+    assert!(raw.contains("# top comment"), "{raw}");
+    assert!(raw.contains("[[shares]]"), "{raw}");
+    assert!(raw.contains("Team Docs"), "{raw}");
+    let cfg = FrameworkConfig::load(&config_path).unwrap();
+    assert_eq!(cfg.shares.len(), 1);
+    assert_eq!(cfg.shares[0].id, id);
+
+    // Existing GET /shares shape remains {"shares":[...]}.
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/shares"), &admin_cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body.as_object().unwrap().len(), 1);
+    assert_eq!(body["shares"].as_array().unwrap().len(), 1);
+    assert_eq!(body["shares"][0]["id"], id);
+
+    // Duplicate name -> 409 conflict.
+    let resp = send(
+        &router,
+        with_cookie(
+            json_request(
+                Method::POST,
+                "/api/core/shares",
+                json!({"name": "team docs", "path": base.join("team-docs-2").to_string_lossy()}),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(response_json(resp).await["error"].is_string());
+
+    // Outside configured base_dirs -> 400 invalid.
+    let resp = send(
+        &router,
+        with_cookie(
+            json_request(
+                Method::POST,
+                "/api/core/shares",
+                json!({"name": "Outside", "path": outside.to_string_lossy()}),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(response_json(resp).await["error"]
+        .as_str()
+        .unwrap()
+        .contains("base_dirs"));
+    assert!(!outside.exists());
+
+    // DELETE by id removes state/config/marker but keeps data, publishes event.
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::DELETE, &format!("/api/core/shares/{id}")),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["share"]["id"], id);
+    assert!(share_path.is_dir(), "data directory kept");
+    assert!(crate::safefs::read_marker(&share_path).unwrap().is_none());
+    let msg = deleted_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("share.deleted event");
+    assert_eq!(msg.source, "core");
+    assert_eq!(msg.topic, "share.deleted");
+    assert_eq!(msg.payload["share_id"], id);
+    assert_eq!(msg.payload["id"], id);
+    assert_eq!(msg.payload["name"], "Team Docs");
+    let cfg = FrameworkConfig::load(&config_path).unwrap();
+    assert!(cfg.shares.is_empty());
+    let raw = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!raw.contains("[[shares]]"), "{raw}");
+    assert!(raw.contains("# top comment"), "{raw}");
+
+    // Adopt existing marker via POST adopt_id, then DELETE by share name.
+    let adopt_path = base.join("adopted");
+    std::fs::create_dir_all(&adopt_path).unwrap();
+    crate::safefs::write_marker(
+        &adopt_path,
+        &crate::safefs::ShareMarker {
+            share_id: "adopt-http-1".into(),
+            state: crate::safefs::MarkerState::Binding,
+        },
+    )
+    .unwrap();
+    let resp = send(
+        &router,
+        with_cookie(
+            json_request(
+                Method::POST,
+                "/api/core/shares",
+                json!({
+                    "name": "Adopted",
+                    "path": adopt_path.to_string_lossy(),
+                    "adopt_id": "adopt-http-1",
+                }),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body["share"]["id"], "adopt-http-1");
+    assert_eq!(body["share"]["name"], "Adopted");
+    assert_eq!(body["share"]["owner"], "admin");
+    assert_eq!(
+        crate::safefs::read_marker(&adopt_path)
+            .unwrap()
+            .unwrap()
+            .state,
+        crate::safefs::MarkerState::Bound
+    );
+    let msg = created_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("adopt share.created event");
+    assert_eq!(msg.payload["id"], "adopt-http-1");
+
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::DELETE, "/api/core/shares/Adopted"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body["share"]["id"], "adopt-http-1");
+    assert!(crate::safefs::read_marker(&adopt_path).unwrap().is_none());
+    let msg = deleted_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("adopt share.deleted event");
+    assert_eq!(msg.payload["share_id"], "adopt-http-1");
+    assert_eq!(msg.payload["name"], "Adopted");
+    let cfg = FrameworkConfig::load(&config_path).unwrap();
+    assert!(cfg.shares.is_empty());
+
+    // Unknown share -> 404 JSON error.
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::DELETE, "/api/core/shares/missing-share"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response_json(resp).await,
+        json!({"error": "share not found"})
+    );
+}
+
+#[tokio::test]
+async fn delete_app_config_route_admin_only_stops_slot_and_preserves_other_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config_path = tmp.path().join("config.toml");
+    let initial = "# top comment\n[framework]\nhttp_addr = \"127.0.0.1:9000\"\n\n# keep other\n[apps.other]\nroot = \"/tmp/other\"\n";
+    std::fs::write(&config_path, initial).unwrap();
+    let mock = EchoApp::new("mock", "/api/mock", "/apps/mock");
+    let users = users_with_roles();
+    let (router, state, _bus, _shares) = router_with(&tmp, users, "", |reg| {
+        reg.register(mock.clone()).unwrap();
+    });
+    let (bob_cookie, _, _) = login(&router, "bob", "bobpass123").await;
+    let (admin_cookie, _, _) = login(&router, "admin", "adminpass123").await;
+
+    let resp = send(
+        &router,
+        request(Method::DELETE, "/api/core/apps/mock/config"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::DELETE, "/api/core/apps/mock/config"),
+            &bob_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = send(
+        &router,
+        with_cookie(
+            json_request(
+                Method::PUT,
+                "/api/core/apps/mock/config",
+                json!({"toml": "theme = \"dark\""}),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = std::fs::read_to_string(&config_path).unwrap();
+    assert!(raw.contains("[apps.mock]"), "{raw}");
+    assert!(raw.contains("# top comment"), "{raw}");
+    assert!(raw.contains("[apps.other]"), "{raw}");
+
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::DELETE, "/api/core/apps/mock/config"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(response_json(resp).await, json!({"ok": true}));
+    assert!(mock.stop_count.load(Ordering::SeqCst) >= 1);
+    assert!(state.registry.all_app_infos().is_empty());
+    assert!(state.registry.app_info("mock").is_none());
+
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/apps/mock"), &admin_cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let raw = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!raw.contains("[apps.mock]"), "{raw}");
+    assert!(!raw.contains("theme = \"dark\""), "{raw}");
+    assert!(raw.contains("# top comment"), "{raw}");
+    assert!(raw.contains("# keep other"), "{raw}");
+    assert!(raw.contains("[apps.other]"), "{raw}");
+    assert!(raw.contains("root = \"/tmp/other\""), "{raw}");
+    let cfg = FrameworkConfig::load(&config_path).unwrap();
+    assert!(!cfg.apps.contains_key("mock"));
+    assert_eq!(cfg.apps["other"]["root"].as_str(), Some("/tmp/other"));
+
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::DELETE, "/api/core/apps/nope/config"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(response_json(resp).await["error"]
+        .as_str()
+        .unwrap()
+        .contains("not found"));
 }
 
 #[tokio::test]

@@ -55,17 +55,22 @@ All configuration lives under the `[apps.filebrowser]` table:
 
 ```toml
 [apps.filebrowser]
-root          = "/optional/custom/path"   # defaults to filesync root
+root          = "/optional/custom/path"   # optional when shares exist
 max_upload_mb = 200                       # default 200
 allow_delete  = true                      # default true
 ```
 
 ### Root directory resolution
 
-1. If `apps.filebrowser.root` is set, that path is used.
-2. Otherwise the app falls back to `apps.filesync.root` from the framework
-   config.
-3. If **neither** value is set the app **fails to start**.
+1. If `apps.filebrowser.root` is non-empty, that path is used.
+2. Otherwise the app falls back to legacy `apps.filesync.root` from the
+   framework config.
+3. Otherwise the app uses the first configured ShareStore `[[shares]]` path.
+4. If **none** of the above exists the app **fails to start**.
+
+When ShareStore shares are configured, File Browser serves those shares (the
+same shares served by a server-mode Filesync server and selectable by Notes).
+`root` is only the legacy/single-root fallback.
 
 ---
 
