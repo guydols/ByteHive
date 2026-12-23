@@ -202,6 +202,7 @@
     '.h-app[disabled]:hover .h-app-ic{color:var(--t2);border-color:var(--line);background:var(--panel)}' +
     '.h-app[disabled] .h-open{color:var(--t3)}' +
     '.tdot.t-notes{background:var(--ok)}.tdot.t-share{background:var(--accent)}' +
+    '.tdot.t-grant,.tdot.t-grant_added,.tdot.t-grant_revoked{background:var(--blue)}' +
     '@media (max-width:720px){.login-card{padding:22px 18px 18px}}';
 
   function addStyle(css, id) {
@@ -215,7 +216,7 @@
   /* ==========================================================================
      Shared state, identity and view registry
      ========================================================================== */
-  const OPS_TABS = ['overview', 'events', 'security', 'settings'];
+  const OPS_TABS = ['overview', 'events', 'security', 'users', 'settings'];
   const NAV = [
     { id: 'home', label: 'Home', icon: 'home', key: 'h', folio: '01' },
     { id: 'files', label: 'Files', icon: 'files', key: 'f', folio: '02' },
@@ -227,7 +228,10 @@
     notes: { title: 'Notes', folio: '03', label: 'Notes' },
     ops: { title: 'Operations', folio: 'OPS', label: 'Operations' }
   };
-  const MAX_EVENTS = 500;
+  const MAX_EVENTS = 5000;
+  const EVENT_HISTORY_WINDOW_MS = 24 * 60 * 60 * 1000;
+  const EVENT_HISTORY_LIMIT = 1000;
+  const EVENT_OLDER_LIMIT = 500;
 
   const state = {
     density: 'compact',
@@ -282,14 +286,65 @@
      ========================================================================== */
   const hiddenIds = new Set();
   const subscribers = new Set();
+  const eventMap = new Map();
   let localEventSeq = 0;
   let eventSource = null;
+  let eventsEpoch = 0;
+
+  function eventIdKey(id) { return String(id == null ? '' : id); }
+
+  function indexEvent(ev) {
+    if (!ev) return;
+    const id = eventIdKey(ev.id);
+    eventMap.set(id, ev);
+  }
+
+  function unindexEvent(ev) {
+    if (!ev) return;
+    eventMap.delete(eventIdKey(ev.id));
+  }
+
+  function compareEventIds(a, b) {
+    const as = eventIdKey(a);
+    const bs = eventIdKey(b);
+    if (/^\d+$/.test(as) && /^\d+$/.test(bs)) {
+      if (as.length !== bs.length) return as.length < bs.length ? -1 : 1;
+    }
+    return as < bs ? -1 : (as > bs ? 1 : 0);
+  }
+
+  function sortEventList() {
+    eventStore.list.sort(function (a, b) {
+      const byId = compareEventIds(b.id, a.id);
+      if (byId !== 0) return byId;
+      return (Number(b.ts) || 0) - (Number(a.ts) || 0);
+    });
+  }
+
+  function oldestIdOf(events) {
+    let oldest = null;
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if (!ev || ev.id === null || ev.id === undefined || ev.id === '') continue;
+      if (oldest === null || compareEventIds(ev.id, oldest) < 0) oldest = eventIdKey(ev.id);
+    }
+    return oldest;
+  }
 
   const eventStore = {
     list: [],
     buffer: [],
     live: true,
     connected: false,
+    historyLoaded: false,
+    historyLoading: false,
+    historyError: '',
+    historyAttempted: false,
+    hasMoreOlder: false,
+    reachedBeginning: false,
+    nextBeforeId: null,
+    loadingOlder: false,
+    olderError: '',
     subscribe: function (fn) {
       if (typeof fn !== 'function') return function () {};
       subscribers.add(fn);
@@ -297,7 +352,9 @@
     },
     setLive: function (v) { setLiveInternal(v, {}); },
     clearConsole: function () { clearConsoleStore(); },
-    restoreConsole: function () { restoreConsoleStore(); }
+    restoreConsole: function () { restoreConsoleStore(); },
+    loadHistory: function () { return loadEventHistory(); },
+    loadOlder: function () { return loadOlderEvents(); }
   };
   Object.defineProperty(eventStore, 'consoleClearedHiddenCount', {
     enumerable: true,
@@ -340,29 +397,64 @@
   }
 
   function findEventById(id) {
-    const key = String(id);
-    for (let i = 0; i < eventStore.list.length; i++) {
-      if (eventStore.list[i].id === key) return eventStore.list[i];
-    }
-    for (let j = 0; j < eventStore.buffer.length; j++) {
-      if (eventStore.buffer[j].id === key) return eventStore.buffer[j];
-    }
-    return null;
+    const key = eventIdKey(id);
+    return eventMap.get(key) || null;
   }
 
   function trimEvents() {
     if (eventStore.list.length > MAX_EVENTS) {
       const removed = eventStore.list.splice(MAX_EVENTS);
-      for (let i = 0; i < removed.length; i++) hiddenIds.delete(removed[i].id);
+      for (let i = 0; i < removed.length; i++) {
+        const id = eventIdKey(removed[i].id);
+        unindexEvent(removed[i]);
+        hiddenIds.delete(id);
+        state.console.openEvents.delete(id);
+      }
     }
+  }
+
+  function trimBuffer() {
+    if (eventStore.buffer.length > MAX_EVENTS) {
+      const removed = eventStore.buffer.splice(MAX_EVENTS);
+      for (let i = 0; i < removed.length; i++) unindexEvent(removed[i]);
+    }
+  }
+
+  function mergeHistoryEvents(events) {
+    let added = 0;
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if (!ev) continue;
+      const id = eventIdKey(ev.id);
+      if (!id || eventMap.has(id)) continue;
+      eventStore.list.push(ev);
+      indexEvent(ev);
+      added++;
+    }
+    if (added) {
+      sortEventList();
+      trimEvents();
+    }
+    return added;
   }
 
   function resetEventsForSession() {
     stopEventSource();
+    eventsEpoch++;
     eventStore.list.length = 0;
     eventStore.buffer.length = 0;
     eventStore.live = true;
     eventStore.connected = false;
+    eventStore.historyLoaded = false;
+    eventStore.historyLoading = false;
+    eventStore.historyError = '';
+    eventStore.historyAttempted = false;
+    eventStore.hasMoreOlder = false;
+    eventStore.reachedBeginning = false;
+    eventStore.nextBeforeId = null;
+    eventStore.loadingOlder = false;
+    eventStore.olderError = '';
+    eventMap.clear();
     hiddenIds.clear();
     subscribers.clear();
     sseFailed = false;
@@ -374,18 +466,124 @@
     try { raw = JSON.parse(e.data); } catch (err) { return; }
     const ev = normalizeEvent(raw, e.lastEventId || null);
     if (!ev) return;
-    if (findEventById(ev.id) || hiddenIds.has(ev.id)) return;
+    const id = eventIdKey(ev.id);
+    if (findEventById(id) || hiddenIds.has(id)) return;
     if (eventStore.live) {
       eventStore.list.unshift(ev);
+      indexEvent(ev);
       trimEvents();
       state.flashConsole = consoleIsVisible() ? ev.id : null;
     } else {
       eventStore.buffer.unshift(ev);
-      if (eventStore.buffer.length > MAX_EVENTS) eventStore.buffer.length = MAX_EVENTS;
+      indexEvent(ev);
+      trimBuffer();
     }
     notifyEvents();
     updateChrome();
     if (consoleIsVisible()) renderConsole();
+  }
+
+  function eventsStoreChanged(includeConsole) {
+    notifyEvents();
+    updateChrome();
+    if (includeConsole && consoleIsVisible()) renderConsole();
+  }
+
+  async function loadEventHistory() {
+    if (!isAdmin()) return { ok: false, skipped: true };
+    if (eventStore.historyLoading || eventStore.historyLoaded) {
+      return { ok: eventStore.historyLoaded, skipped: true };
+    }
+    const epoch = eventsEpoch;
+    eventStore.historyAttempted = true;
+    eventStore.historyLoading = true;
+    eventStore.historyError = '';
+    notifyEvents();
+    const since = Date.now() - EVENT_HISTORY_WINDOW_MS;
+    let res;
+    try {
+      res = await api('GET', '/api/core/logs/events?since=' + encodeURIComponent(String(since)) + '&limit=' + EVENT_HISTORY_LIMIT);
+    } catch (err) {
+      res = { ok: false, status: 0, data: null, error: err && err.message ? err.message : 'Could not load event history.' };
+    }
+    if (epoch !== eventsEpoch) return { ok: false, cancelled: true };
+    eventStore.historyLoading = false;
+    if (!res || !res.ok) {
+      eventStore.historyError = (res && res.error) ? String(res.error) : 'Could not load event history.';
+      notifyEvents();
+      if (consoleIsVisible()) renderConsole();
+      return { ok: false, error: eventStore.historyError };
+    }
+    const data = (res.data && typeof res.data === 'object') ? res.data : {};
+    const rawEvents = Array.isArray(data.events) ? data.events : [];
+    const fresh = [];
+    for (let i = 0; i < rawEvents.length; i++) {
+      const ev = normalizeEvent(rawEvents[i], null);
+      if (ev) fresh.push(ev);
+    }
+    mergeHistoryEvents(fresh);
+    eventStore.historyLoaded = true;
+    eventStore.historyError = '';
+    eventStore.hasMoreOlder = !!data.has_more;
+    eventStore.reachedBeginning = false;
+    const nextId = data.next_before_id !== undefined && data.next_before_id !== null && data.next_before_id !== ''
+      ? eventIdKey(data.next_before_id)
+      : oldestIdOf(fresh);
+    eventStore.nextBeforeId = nextId || null;
+    if (eventStore.hasMoreOlder && !eventStore.nextBeforeId) eventStore.hasMoreOlder = false;
+    eventsStoreChanged(true);
+    return { ok: true, count: fresh.length, hasMore: eventStore.hasMoreOlder };
+  }
+
+  async function loadOlderEvents() {
+    if (!isAdmin()) return { ok: false, skipped: true };
+    if (eventStore.loadingOlder) return { ok: false, skipped: true };
+    if (!eventStore.historyLoaded) {
+      return { ok: false, error: eventStore.historyError || 'Event history has not loaded yet.' };
+    }
+    if (eventStore.reachedBeginning) return { ok: true, done: true, added: 0 };
+    const epoch = eventsEpoch;
+    eventStore.loadingOlder = true;
+    eventStore.olderError = '';
+    notifyEvents();
+    let before = eventStore.nextBeforeId;
+    if (before === null || before === undefined || before === '') before = oldestIdOf(eventStore.list);
+    let url = '/api/core/logs/events?limit=' + EVENT_OLDER_LIMIT;
+    if (before !== null && before !== undefined && before !== '') {
+      url += '&before_id=' + encodeURIComponent(String(before));
+    }
+    let res;
+    try {
+      res = await api('GET', url);
+    } catch (err) {
+      res = { ok: false, status: 0, data: null, error: err && err.message ? err.message : 'Could not load older events.' };
+    }
+    if (epoch !== eventsEpoch) return { ok: false, cancelled: true };
+    eventStore.loadingOlder = false;
+    if (!res || !res.ok) {
+      eventStore.olderError = (res && res.error) ? String(res.error) : 'Could not load older events.';
+      notifyEvents();
+      return { ok: false, error: eventStore.olderError };
+    }
+    const data = (res.data && typeof res.data === 'object') ? res.data : {};
+    const rawEvents = Array.isArray(data.events) ? data.events : [];
+    const fresh = [];
+    for (let i = 0; i < rawEvents.length; i++) {
+      const ev = normalizeEvent(rawEvents[i], null);
+      if (ev) fresh.push(ev);
+    }
+    const added = mergeHistoryEvents(fresh);
+    const hasMore = !!data.has_more;
+    eventStore.hasMoreOlder = hasMore;
+    if (data.next_before_id !== undefined && data.next_before_id !== null && data.next_before_id !== '') {
+      eventStore.nextBeforeId = eventIdKey(data.next_before_id);
+    } else {
+      const oldestNew = oldestIdOf(fresh);
+      if (oldestNew) eventStore.nextBeforeId = oldestNew;
+    }
+    if (!hasMore) eventStore.reachedBeginning = true;
+    eventsStoreChanged(true);
+    return { ok: true, added: added, count: fresh.length, hasMore: hasMore, reachedBeginning: eventStore.reachedBeginning };
   }
 
   function startEventSource() {
@@ -901,6 +1099,7 @@
       items.push({ group: 'Operations', label: 'Ops › Overview', icon: 'overview', hint: 'ledger', kbd: 'g o', run: function () { goView('ops', { tab: 'overview' }); } });
       items.push({ group: 'Operations', label: 'Ops › Events', icon: 'events', hint: 'ledger', kbd: 'g e', run: function () { goView('ops', { tab: 'events' }); } });
       items.push({ group: 'Operations', label: 'Ops › Security', icon: 'shield', hint: 'ledger', kbd: 'g s', run: function () { goView('ops', { tab: 'security' }); } });
+      items.push({ group: 'Operations', label: 'Ops › Users & Groups', icon: 'users', hint: 'access', kbd: 'g u', run: function () { goView('ops', { tab: 'users' }); } });
       items.push({ group: 'Operations', label: 'Ops › Settings', icon: 'settings', hint: 'config', kbd: 'g t', run: function () { goView('ops', { tab: 'settings' }); } });
       [
         { id: 'framework', label: 'Framework', icon: 'ops' },
@@ -1014,7 +1213,7 @@
     rows.push(['Open the command palette', '<kbd>Ctrl</kbd><kbd>K</kbd> <i>or</i> <kbd>⌘</kbd><kbd>K</kbd>']);
     rows.push(['Show this shortcut sheet', '<kbd>?</kbd>']);
     rows.push(['Go to Home, Files or Notes', '<kbd>g</kbd> <i>then</i> <kbd>h</kbd> <kbd>f</kbd> <kbd>n</kbd>']);
-    if (admin) rows.push(['Go to Operations or a tab', '<kbd>g</kbd> <i>then</i> <kbd>o</kbd> <kbd>e</kbd> <kbd>s</kbd> <kbd>t</kbd>']);
+    if (admin) rows.push(['Go to Operations or a tab', '<kbd>g</kbd> <i>then</i> <kbd>o</kbd> <kbd>e</kbd> <kbd>s</kbd> <kbd>u</kbd> <kbd>t</kbd>']);
     rows.push(['Focus the active search or open the palette', '<kbd>/</kbd>']);
     if (admin) rows.push(['Toggle the events console', '<kbd>c</kbd>']);
     rows.push(['Toggle row density (Compact / Comfy)', '<kbd>d</kbd>']);
@@ -1046,6 +1245,11 @@
     return '<i class="tdot t-' + topicClass(topic) + '"></i>';
   }
 
+  function shortIdText(v) {
+    const s = String(v == null ? '' : v);
+    return s.length > 16 ? s.slice(0, 16) + '…' : s;
+  }
+
   function summarize(name, p) {
     const n = String(name == null ? '' : name);
     if (p === null || p === undefined) return '';
@@ -1056,6 +1260,9 @@
     const get = function (k) {
       const v = p[k];
       return v === undefined || v === null ? '' : v;
+    };
+    const hasKey = function (k) {
+      return Object.prototype.hasOwnProperty.call(p, k) && p[k] !== undefined && p[k] !== null;
     };
     const bytes = function (v) {
       const num = Number(v);
@@ -1077,42 +1284,245 @@
       const ms = get('ms');
       return ms === '' ? '' : ms + ' ms';
     };
+    const actor = get('actor') || get('by');
+    const clientRef = function () {
+      const label = get('label') || get('client');
+      if (label) return String(label);
+      const node = get('node_id');
+      if (node) return String(node);
+      const fp = get('fingerprint');
+      return fp ? shortIdText(fp) : '';
+    };
+    const expiryText = function (ms) {
+      if (ms === '' || ms === null || ms === undefined) return '';
+      const t = Number(ms);
+      if (!isFinite(t)) return '';
+      return 'expires ' + fmtDate(t);
+    };
     switch (n) {
       case 'filesync.sync.complete':
+      case 'filesync.sync_complete':
         return join(get('share'), filesPart(), get('bytes') !== '' ? bytes(get('bytes')) : '', msPart());
-      case 'filebrowser.upload':
-      case 'filebrowser.download':
-        return join(get('path'), get('bytes') !== '' ? bytes(get('bytes')) : '', get('user') !== '' ? 'by ' + get('user') : '');
       case 'filesync.client.connected':
-        return join(get('client'), get('addr') !== '' ? 'at ' + get('addr') : '');
+        return join(get('client') || get('node_id'), get('addr') !== '' ? 'at ' + get('addr') : '');
       case 'filesync.client.heartbeat':
-        return join(get('client'), get('rtt_ms') !== '' ? 'rtt ' + get('rtt_ms') + ' ms' : '');
-      case 'security.known_client.pending':
-        return join(get('client'), get('addr') !== '' ? 'from ' + get('addr') : '', 'awaiting approval');
-      case 'security.known_client.approved':
-      case 'security.known_client.rejected':
-      case 'security.known_client.revoked':
-        return join(get('client'), get('by') !== '' ? 'by ' + get('by') : '');
+        return join(get('client') || get('node_id'), get('rtt_ms') !== '' ? 'rtt ' + get('rtt_ms') + ' ms' : '');
+      case 'filesync.client.joined':
+      case 'filesync.client_joined':
+        return join(get('client') || get('node_id'), get('addr') !== '' ? 'at ' + get('addr') : '');
+      case 'filesync.client_approval_needed':
+      case 'filesync.client_approved':
+      case 'filesync.client_rejected': {
+        const out = [];
+        const ref = get('client') || get('node_id') || (get('fingerprint') ? shortIdText(get('fingerprint')) : '');
+        if (ref) out.push(ref);
+        if (get('addr')) out.push('from ' + get('addr'));
+        if (get('bound_user')) out.push('bound to ' + get('bound_user'));
+        if (get('by') || get('actor')) out.push('by ' + (get('by') || get('actor')));
+        if (n === 'filesync.client_approval_needed') out.push('awaiting approval');
+        if (out.length) return out.join(' · ');
+        break;
+      }
+      case 'filesync.trash.purge':
+      case 'filesync.trash_purge':
+        return join(get('entries') !== '' ? get('entries') + ' entries' : '', get('bytes') !== '' ? bytes(get('bytes')) + ' reclaimed' : '');
+      case 'filebrowser.upload':
+      case 'filebrowser.download': {
+        const fb = [];
+        if (hasKey('path')) fb.push(String(get('path')));
+        if (hasKey('bytes')) fb.push(bytes(get('bytes')));
+        if (hasKey('count') && Number(get('count')) > 1) fb.push(get('count') + ' items');
+        if (get('user') || get('actor') || get('by')) fb.push('by ' + (get('user') || get('actor') || get('by')));
+        if (fb.length) return fb.join(' · ');
+        break;
+      }
+      case 'filebrowser.mkdir':
+        return join(get('path'), actor ? 'by ' + actor : '');
+      case 'filebrowser.rename':
+        if (get('from') !== '' || get('to') !== '') return join(get('from') + ' → ' + get('to'), actor ? 'by ' + actor : '');
+        return join(get('path'), actor ? 'by ' + actor : '');
+      case 'filebrowser.delete': {
+        const fd = [];
+        if (get('count') !== '') fd.push(get('count') + ' item' + (Number(get('count')) === 1 ? '' : 's'));
+        if (hasKey('path')) fd.push(String(get('path')));
+        if (actor) fd.push('by ' + actor);
+        if (fd.length) return fd.join(' · ');
+        break;
+      }
+      case 'filebrowser.trash.purge':
+      case 'filebrowser.trash.extended': {
+        const ft = [];
+        if (hasKey('path')) ft.push(String(get('path')));
+        if (hasKey('expires_in_h')) ft.push('hold expires in ' + get('expires_in_h') + 'h');
+        if (hasKey('bytes')) ft.push(bytes(get('bytes')) + ' freed');
+        if (actor) ft.push('by ' + actor);
+        if (ft.length) return ft.join(' · ');
+        break;
+      }
+      case 'share.created':
+      case 'share.deleted': {
+        const sp = [];
+        if (get('name')) sp.push(String(get('name')));
+        if (get('path')) sp.push(String(get('path')));
+        if (get('owner')) sp.push('owner ' + get('owner'));
+        if (get('share_id') || get('id')) sp.push('share ' + (get('share_id') || get('id')));
+        if (sp.length) return sp.join(' · ');
+        break;
+      }
+      case 'grant_added':
+      case 'grant_revoked':
+      case 'filebrowser.grant_added':
+      case 'filebrowser.grant_revoked': {
+        const gr = [];
+        if (get('principal_type') || get('principal')) {
+          gr.push((get('principal_type') ? String(get('principal_type')) + ' ' : '') + (get('principal') ? String(get('principal')) : ''));
+        }
+        if (get('role')) gr.push(String(get('role')));
+        const prefix = get('prefix');
+        gr.push(prefix ? 'on ' + prefix : 'whole share');
+        if (get('share_id')) gr.push('share ' + get('share_id'));
+        if (actor) gr.push('by ' + actor);
+        if (gr.length) return gr.join(' · ');
+        break;
+      }
+      case 'auth.login':
+        return join(get('username') || get('user'), get('method') ? 'via ' + get('method') : '', get('ip') ? 'from ' + get('ip') : '');
+      case 'auth.login_failed':
+        return join(get('username') || get('user'), get('reason') ? String(get('reason')).replace(/_/g, ' ') : '', get('ip') ? 'from ' + get('ip') : '');
+      case 'auth.logout':
+        return join(get('username') || get('user'));
+      case 'auth.setup_completed':
+        return join(get('username') || get('user') || 'admin', 'setup complete');
       case 'core.app.started':
       case 'core.app.stopped':
       case 'core.app.restarted':
         return join(get('app'), get('version'));
-      case 'auth.login':
-        return join(get('user'), get('ip') !== '' ? 'from ' + get('ip') : '');
-      case 'filesync.trash.purge':
-        return join(get('entries') !== '' ? get('entries') + ' entries' : '', get('bytes') !== '' ? bytes(get('bytes')) + ' reclaimed' : '');
-      case 'filebrowser.trash.purge':
-        return join(get('path'), get('bytes') !== '' ? bytes(get('bytes')) + ' freed' : '', get('by') !== '' ? 'by ' + get('by') : '');
-      case 'filebrowser.trash.extended':
-        return join(get('path'), get('expires_in_h') !== '' ? 'hold expires in ' + get('expires_in_h') + 'h' : '', get('by') !== '' ? 'by ' + get('by') : '');
-      case 'filebrowser.mkdir':
-        return join(get('path'), get('by') !== '' ? 'by ' + get('by') : '');
-      case 'filebrowser.delete':
-        return join(get('count') !== '' ? get('count') + ' item' + (Number(get('count')) === 1 ? '' : 's') : '', get('by') !== '' ? 'by ' + get('by') : '');
-      case 'security.apikey.revoked':
-        return join(get('key') !== '' ? 'API key ' + get('key') : '', get('by') !== '' ? 'by ' + get('by') : '');
+      case 'core.app.failed':
+        return join(get('app'), get('error') ? String(get('error')) : '', get('version'));
+      case 'core.app.config_updated':
+      case 'core.app.config_removed':
+        return join(get('app'), n === 'core.app.config_removed' ? 'configuration removed' : 'configuration saved');
+      case 'core.framework.config_updated': {
+        const fw = [];
+        if (get('http_addr')) fw.push(get('http_addr'));
+        if (get('web_root')) fw.push('web ' + get('web_root'));
+        if (get('log_level')) fw.push('log ' + get('log_level'));
+        if (p.http_token_changed === true) fw.push('token changed');
+        if (fw.length) return fw.join(' · ');
+        break;
+      }
+      case 'core.onboarding.completed':
+        return 'onboarding complete';
+      case 'core.settings.updated':
+        if (Array.isArray(p.keys)) return p.keys.length ? 'updated ' + p.keys.join(', ') : 'settings updated';
+        return 'settings updated';
+      case 'core.user.created': {
+        const uc = [];
+        if (get('username')) uc.push(String(get('username')));
+        if (get('display_name')) uc.push('(' + get('display_name') + ')');
+        if (Array.isArray(p.groups) && p.groups.length) uc.push('groups ' + p.groups.join(', '));
+        if (uc.length) return uc.join(' ');
+        break;
+      }
+      case 'core.user.updated': {
+        const uu = [];
+        if (get('username') || get('user')) uu.push(get('username') || get('user'));
+        if (p.display_name_changed === true) uu.push('display name changed');
+        if (p.password_changed === true) uu.push('password changed');
+        if (uu.length) return uu.join(' · ');
+        break;
+      }
+      case 'core.user.deleted':
+        return join(get('username') || get('user'));
+      case 'core.group.created': {
+        const gc = [];
+        if (get('name')) gc.push(String(get('name')));
+        if (get('description')) gc.push(String(get('description')));
+        if (Array.isArray(p.members) && p.members.length) gc.push(p.members.length + ' member' + (p.members.length === 1 ? '' : 's'));
+        if (gc.length) return gc.join(' · ');
+        break;
+      }
+      case 'core.group.deleted':
+        return join(get('name') || get('group'));
+      case 'core.group.member_added':
+      case 'core.group.member_removed':
+        return join(get('username') || get('user'), (n === 'core.group.member_added' ? 'added to ' : 'removed from ') + (get('group') || get('name')));
+      case 'core.spaces.updated': {
+        if (Array.isArray(p.base_dirs)) {
+          const bd = p.base_dirs.map(String);
+          if (!bd.length) return 'no base directories';
+          return bd.length + ' base director' + (bd.length === 1 ? 'y' : 'ies') + ' · ' + bd.slice(0, 3).join(', ') + (bd.length > 3 ? ', …' : '');
+        }
+        break;
+      }
+      case 'security.apikey.created':
+        return join(get('name') || get('key') ? 'API key ' + (get('name') || get('key')) : '', get('as_user') ? 'as ' + get('as_user') : '', expiryText(get('expires_ms')));
+      case 'security.apikey.revoked': {
+        const ak = [];
+        if (get('name') || get('key')) ak.push('API key ' + (get('name') || get('key')));
+        if (get('as_user')) ak.push('as ' + get('as_user'));
+        if (actor) ak.push('by ' + actor);
+        if (ak.length) return ak.join(' · ');
+        break;
+      }
+      case 'security.known_client.pending':
+      case 'security.known_client.approved':
+      case 'security.known_client.rejected':
+      case 'security.known_client.revoked':
+      case 'security.known_client.updated': {
+        const kc = [];
+        const ref = clientRef();
+        if (ref) kc.push(ref);
+        if (n === 'security.known_client.pending') {
+          if (get('requested_user')) kc.push('requested ' + get('requested_user'));
+          if (get('addr')) kc.push('from ' + get('addr'));
+          kc.push('awaiting approval');
+        } else if (n === 'security.known_client.approved') {
+          if (get('bound_user')) kc.push('bound to ' + get('bound_user'));
+          if (get('requested_user') && get('requested_user') !== get('bound_user')) kc.push('requested ' + get('requested_user'));
+          if (actor) kc.push('by ' + actor);
+        } else if (n === 'security.known_client.updated') {
+          if (hasKey('label')) kc.push(get('label') ? 'label "' + get('label') + '"' : 'label cleared');
+          if (actor) kc.push('by ' + actor);
+        } else {
+          if (actor) kc.push('by ' + actor);
+          if (get('reason')) kc.push(String(get('reason')));
+        }
+        if (kc.length) return kc.join(' · ');
+        break;
+      }
+      case 'security.share.created': {
+        const sc = [];
+        if (get('path')) sc.push(String(get('path')));
+        else if (get('name')) sc.push(String(get('name')));
+        else if (get('prefix')) sc.push(String(get('prefix')));
+        if (p.is_dir === true) sc.push('folder');
+        if (p.password_protected === true) sc.push('password');
+        else sc.push('public');
+        if (get('expires_ms') !== '') sc.push(expiryText(get('expires_ms')));
+        if (get('actor')) sc.push('by ' + get('actor'));
+        if (sc.length) return sc.join(' · ');
+        break;
+      }
       case 'security.share.revoked':
-        return join(get('share') !== '' ? 'share ' + get('share') : '', get('path'), get('by') !== '' ? 'by ' + get('by') : '');
+      case 'share.revoked': {
+        const sr = [];
+        if (get('path')) sr.push(String(get('path')));
+        else if (get('prefix')) sr.push(String(get('prefix')));
+        else if (get('share')) sr.push('share ' + get('share'));
+        if (get('share_id')) sr.push('share ' + get('share_id'));
+        if (get('token_prefix')) sr.push('token ' + get('token_prefix') + '…');
+        if (get('actor') || get('by')) sr.push('by ' + (get('actor') || get('by')));
+        if (sr.length) return sr.join(' · ');
+        break;
+      }
+      case 'notes.created':
+      case 'notes.updated':
+        return join(get('path'), hasKey('size') ? bytes(get('size')) : '', (get('user') || get('actor')) ? 'by ' + (get('user') || get('actor')) : '');
+      case 'notes.deleted':
+        return join(get('path'), (get('user') || get('actor')) ? 'by ' + (get('user') || get('actor')) : '');
+      case 'notes.renamed':
+        return join((get('old_path') ? get('old_path') + ' → ' : '') + get('path'), (get('user') || get('actor')) ? 'by ' + (get('user') || get('actor')) : '');
       default:
         break;
     }
@@ -1247,9 +1657,20 @@
       return '<div class="console-empty">' + icon('terminal') + '<span>Console cleared — waiting for new events…</span>' +
         '<button class="tt" type="button" data-action="console-restore">Restore ' + hiddenCount + ' hidden</button></div>';
     }
-    const msg = (!eventStore.connected && eventStore.live)
-      ? 'Connecting to event stream…'
-      : (eventStore.live ? 'Waiting for events…' : 'Stream paused — resume to deliver buffered events.');
+    let msg;
+    if (eventStore.historyLoading && !eventStore.list.length) {
+      msg = 'Loading recent events…';
+    } else if (!eventStore.connected && eventStore.live) {
+      msg = 'Connecting to event stream…';
+    } else if (eventStore.historyError && !eventStore.list.length) {
+      msg = 'Could not load event history — ' + eventStore.historyError;
+    } else if (eventStore.live) {
+      msg = (eventStore.historyLoaded && !eventStore.list.length)
+        ? 'No events in the last 24 hours — waiting for new events…'
+        : 'Waiting for events…';
+    } else {
+      msg = 'Stream paused — resume to deliver buffered events.';
+    }
     return '<div class="console-empty">' + icon('terminal') + '<span>' + esc(msg) + '</span></div>';
   }
 
@@ -1471,6 +1892,7 @@
       }
       if (v.querySelector('.ops-events, #opsEvList, .ev-full')) return 'events';
       if (v.querySelector('.settings-wrap, .settings-view')) return 'settings';
+      if (v.querySelector('.ug-panel, #ugPanel, .ug-view')) return 'users';
       if (v.querySelector('.sec-panel')) return 'security';
       if (v.querySelector('.summary')) return 'overview';
     }
@@ -1886,7 +2308,7 @@
   function navigate(view, opts, navOpts) {
     navOpts = navOpts || {};
     opts = opts && typeof opts === 'object' ? opts : {};
-    if (view === 'overview' || view === 'events' || view === 'security' || view === 'settings') {
+    if (view === 'overview' || view === 'events' || view === 'security' || view === 'users' || view === 'settings') {
       opts = Object.assign({}, opts, { tab: view });
       view = 'ops';
     }
@@ -2131,6 +2553,7 @@
       loadAdminStatus();
       refreshAttentionBadge();
       startEventSource();
+      eventStore.loadHistory();
     } else {
       attentionCount = 0;
       frameworkVersion = null;
@@ -2563,7 +2986,7 @@
       if (chordKey === 'g' && Date.now() - chordAt < 1600) {
         chordKey = '';
         const k = e.key.toLowerCase();
-        const map = { h: 'home', f: 'files', n: 'notes', o: 'overview', e: 'events', s: 'security', t: 'settings' };
+        const map = { h: 'home', f: 'files', n: 'notes', o: 'overview', e: 'events', s: 'security', u: 'users', t: 'settings' };
         const target = map[k];
         if (target) {
           e.preventDefault();
@@ -2643,6 +3066,7 @@
   BH.fmtUptime = fmtUptime;
   BH.fmtTime = fmtTime;
   BH.fmtDate = fmtDate;
+  BH.summarizeEvent = function (name, payload) { return summarize(name, payload); };
   BH.fmtDuration = fmtDuration;
   BH.toast = toast;
   BH.copyText = copyText;

@@ -34,6 +34,16 @@
     '.bhf-share-url-row .inp{flex:1;min-width:0;font-family:var(--mono);font-size:11.5px}',
     '.bhf-share-url-row .btn{flex:none}',
     '.bhf-modal-loading{padding:22px 14px}',
+    '.bhf-share-tabs{margin:0;gap:18px}',
+    '.bhf-share-tabs .tab{padding:5px 0 6px;font-size:12px;margin-bottom:-1px}',
+    '.bhf-share-panel{display:flex;flex-direction:column;gap:11px}',
+    '.bhf-share-panel[hidden]{display:none!important}',
+    '.bhf-grant-form{border-top:1px solid var(--line-soft);padding-top:11px;gap:9px}',
+    '#bhf-share-grants{max-height:200px;overflow:auto;padding-right:2px}',
+    '.bhf-grant-grid{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,.9fr);gap:9px;align-items:start}',
+    '.bhf-grant-grid .lbl span{font-weight:400;letter-spacing:0;text-transform:none;color:var(--t3)}',
+    '.bhf-grant-actions{display:flex;justify-content:flex-end;gap:8px}',
+    '@media (max-width:520px){.bhf-grant-grid{grid-template-columns:minmax(0,1fr)}}',
     '@media (min-width:901px){.files-layout.tree-collapsed .tree{display:none!important}.files-layout.tree-collapsed .tree-scrim{display:none!important}}',
     '@media (max-width:720px){.files-main .toolbar .search{order:-1;flex:1 1 100%;width:100%}.bhf-sort .arr{display:none}.bhf-editor{min-height:150px}}'
   ].join('\n');
@@ -49,7 +59,6 @@
     spacesLoaded: false,
     fatalError: null,
     spaces: [],
-    legacy: false,
     shareId: '',
     path: '',
     entries: [],
@@ -142,8 +151,14 @@
     }
     return best;
   }
+  function canManageAccess(sh) { return !!sh && (isAdmin() || isOwner(sh)); }
+  function canShareTarget(path) {
+    if (!S.spacesLoaded || !S.spaces.length) return false;
+    var rel = normRel(path);
+    if (!rel) return canManageAccess(currentSpace());
+    return canWritePath(rel) || canManageAccess(currentSpace());
+  }
   function canWritePath(path) {
-    if (S.legacy) return true;
     if (isAdmin()) return true;
     var sh = currentSpace();
     if (!sh) return false;
@@ -151,7 +166,6 @@
     return roleWritable(roleAt(sh, path));
   }
   function canWriteAnywhere() {
-    if (S.legacy) return true;
     if (isAdmin()) return true;
     var sh = currentSpace();
     if (!sh) return false;
@@ -246,10 +260,8 @@
     return n + ' file' + (n === 1 ? '' : 's');
   }
   function rootLabel() {
-    if (!S.legacy) {
-      var sh = currentSpace();
-      if (sh) return sh.name || spaceId(sh) || 'Files';
-    }
+    var sh = currentSpace();
+    if (sh) return sh.name || spaceId(sh) || 'Files';
     return 'Files';
   }
   function displayPath(p) {
@@ -360,6 +372,11 @@
       case 'sel-clear': clearSelection(); break;
       case 'retry-init': bootstrap(); break;
       case 'retry-listing': loadListing(); break;
+      case 'open-setup': {
+        if (isAdmin() && typeof BH.go === 'function') BH.go('ops', { tab: 'settings', scope: 'filesync' });
+        break;
+      }
+      case 'share-current': openShareModal(S.path); break;
       case 'close-insp': closeInspector(); break;
       case 'preview-open': {
         var pEntry = findEntry(path);
@@ -367,7 +384,7 @@
         break;
       }
       case 'download-one': downloadPaths([path]); break;
-      case 'share-one': openCreateShareModal(path); break;
+      case 'share-one': openShareModal(path); break;
       case 'rename-one': {
         var rEntry = findEntry(path);
         if (rEntry) renameEntry(rEntry);
@@ -490,19 +507,35 @@
         return;
       }
       toast('Could not refresh spaces: ' + errText(r), 'warn');
+      if (!S.spaces.length) { paint(); return; }
     } else {
       var shares = (r.data && Array.isArray(r.data.shares)) ? r.data.shares : [];
       S.spaces = shares;
-      S.legacy = shares.length === 0;
       S.spacesLoaded = true;
       S.fatalError = null;
-      if (S.legacy) {
-        if (S.shareId) resetLocation('', '');
-      } else {
-        var exists = false;
-        for (var i = 0; i < shares.length; i++) if (spaceId(shares[i]) === S.shareId) { exists = true; break; }
-        if (!exists) resetLocation(spaceId(shares[0]), '');
+      if (!shares.length) {
+        S.shareId = '';
+        S.path = '';
+        S.entries = [];
+        S.entriesPath = '';
+        S.listing = false;
+        S.listingError = null;
+        S.selected.clear();
+        S.inspector = null;
+        S.viewer = null;
+        S.sheetOpen = false;
+        S.search = '';
+        S.uploading = false;
+        S.upload = null;
+        S.uploadDir = '';
+        S.uploadShare = '';
+        paint();
+        loadActiveShares();
+        return;
       }
+      var exists = false;
+      for (var i = 0; i < shares.length; i++) if (spaceId(shares[i]) === S.shareId) { exists = true; break; }
+      if (!exists) resetLocation(spaceId(shares[0]), '');
     }
     S.treeOpen[treeKey(S.shareId, '')] = true;
     markAncestorsOpen(S.shareId, S.path);
@@ -756,6 +789,12 @@
       if (pr0) pr0.innerHTML = '';
       return;
     }
+    if (!S.spaces.length) {
+      host.innerHTML = noSharesStateHtml();
+      var pr1 = document.getElementById('previewRoot');
+      if (pr1) pr1.innerHTML = '';
+      return;
+    }
 
     var wrapClass = 'files-wrap' + (S.animated ? '' : ' view-enter');
     host.innerHTML = '<div class="' + wrapClass + '"><div class="files-layout' +
@@ -790,8 +829,19 @@
       '<span>' + esc(S.fatalError || 'The file browser is unavailable.') + '</span>' +
       '<div class="row">' +
         '<button class="btn btn-primary sm" type="button" data-bhf="retry-init">' + icon('refresh') + 'Retry</button>' +
-        '<a class="btn btn-ghost sm" href="/apps/filebrowser">' + icon('external') + 'Open legacy File Browser</a>' +
       '</div>' +
+      '</div></div></div>';
+  }
+  function noSharesStateHtml() {
+    var acts = '<button class="btn btn-secondary sm" type="button" data-bhf="retry-init">' + icon('refresh') + 'Refresh</button>';
+    if (isAdmin()) {
+      acts += '<button class="btn btn-primary sm" type="button" data-bhf="open-setup">' + icon('settings') + 'Open Setup</button>';
+    }
+    return '<div class="files-wrap"><div class="files-main"><div class="empty" style="padding:70px 14px">' +
+      icon('files') +
+      '<b>No shares configured.</b>' +
+      '<span>Create or adopt a share in Setup/Settings.</span>' +
+      '<div class="row">' + acts + '</div>' +
       '</div></div></div>';
   }
   function treePaneHtml() {
@@ -808,17 +858,13 @@
       '</aside>' + scrim;
   }
   function treeHtml() {
-    var id = S.shareId;
-    if (S.spaces.length) {
-      var html = '';
-      for (var i = 0; i < S.spaces.length; i++) {
-        var sh = S.spaces[i];
-        var sid = spaceId(sh);
-        html += treeRootRow(sid, sh.name || sid || 'Space');
-      }
-      return html || '<div class="tree-empty">No spaces available.</div>';
+    var html = '';
+    for (var i = 0; i < S.spaces.length; i++) {
+      var sh = S.spaces[i];
+      var sid = spaceId(sh);
+      html += treeRootRow(sid, sh.name || sid || 'Space');
     }
-    return treeRootRow('', 'Files');
+    return html || '<div class="tree-empty">No shares available.</div>';
   }
   function treeRootRow(share, label) {
     var key = treeKey(share, '');
@@ -981,6 +1027,9 @@
       if (canWritePath(S.path)) {
         actions += '<button class="btn btn-primary" type="button" data-bhf="upload"' + (S.uploading ? ' disabled' : '') + '>' + icon('upload') + 'Upload</button>';
         actions += '<button class="btn btn-secondary" type="button" data-bhf="new-folder">' + icon('plus') + 'New folder</button>';
+      }
+      if (canShareTarget(S.path)) {
+        actions += '<button class="btn btn-secondary" type="button" data-bhf="share-current" title="' + esc(S.path ? 'Share or manage local access for this folder' : 'Share or manage local access for this share') + '">' + icon('share') + 'Share</button>';
       }
       actions += '<button class="icon-btn" type="button" id="bhf-dotfiles" data-bhf="toggle-dotfiles" aria-pressed="' + (S.dotfiles ? 'true' : 'false') + '" aria-label="' + (S.dotfiles ? 'Hide dotfiles' : 'Show dotfiles') + '" title="' + (S.dotfiles ? 'Hide dotfiles' : 'Show dotfiles') + '">' + icon(S.dotfiles ? 'eye' : 'eyeOff') + '</button>';
       actions += '<button class="icon-btn" type="button" data-bhf="files-menu" aria-haspopup="menu" aria-label="More file actions" title="More actions">' + icon('more') + '</button>';
@@ -1740,10 +1789,13 @@
     var items = [
       { label: 'Refresh', icon: 'refresh', run: function () { bootstrap(); } },
       { label: 'Shares', icon: 'share', run: function () { openSharesModal(); } },
-      { label: 'Trash', icon: 'trash', disabled: !canWriteAnywhere(), run: function () { openTrashModal(); } },
-      { label: S.dotfiles ? 'Hide dotfiles' : 'Show dotfiles', icon: S.dotfiles ? 'eyeOff' : 'eye', run: function () { toggleDotfiles(); } },
-      { label: 'Open legacy File Browser', icon: 'external', run: function () { window.location.href = '/apps/filebrowser'; } }
+      { label: S.path ? 'Share / access this folder' : 'Share / access whole share', icon: 'users', disabled: !canShareTarget(S.path), run: function () { openShareModal(S.path); } }
     ];
+    if (S.path) {
+      items.push({ label: 'Share / access whole share', icon: 'users', disabled: !canManageAccess(currentSpace()), run: function () { openShareModal('', { tab: 'local' }); } });
+    }
+    items.push({ label: 'Trash', icon: 'trash', disabled: !canWriteAnywhere(), run: function () { openTrashModal(); } });
+    items.push({ label: S.dotfiles ? 'Hide dotfiles' : 'Show dotfiles', icon: S.dotfiles ? 'eyeOff' : 'eye', run: function () { toggleDotfiles(); } });
     try { BH.openMenu(trigger, items); } catch (_) {}
   }
   function openRowMenu(trigger, entry) {
@@ -1757,7 +1809,7 @@
     }
     items.push({ label: 'Download', icon: 'download', run: function () { downloadPaths([entry.path]); } });
     if (writable) {
-      items.push({ label: 'Share', icon: 'share', run: function () { openCreateShareModal(entry.path); } });
+      items.push({ label: 'Share', icon: 'share', run: function () { openShareModal(entry.path); } });
       items.push({ label: 'Rename', icon: 'edit', run: function () { renameEntry(entry); } });
       items.push({ label: 'Delete', icon: 'trash', danger: true, run: function () { deleteEntries([entry.path]); } });
     }
@@ -1882,50 +1934,479 @@
     await loadActiveShares();
     if (S.modalCtx && S.modalCtx.type === 'shares') await openSharesModal();
   }
-  function openCreateShareModal(targetPath) {
-    if (!targetPath) { toast('Select a file or folder to share.', 'warn'); return; }
-    if (!canWritePath(targetPath)) { toast('You need write access to share this item.', 'err'); return; }
-    S.modalCtx = { type: 'create', target: targetPath, busy: false, created: null };
-    var html = modalHead('New share link') +
-      '<div class="modal-body" data-bhf-modal="create-share">' +
-        '<p>Create a public link to <code>' + esc(displayPath(targetPath)) + '</code>.</p>' +
-        '<div class="set-err" id="bhf-share-err" role="alert" hidden></div>' +
-        '<form id="bhf-share-form" class="bhf-form" novalidate>' +
-          '<div id="bhf-share-fields">' +
-            '<label class="lbl" for="bhf-share-pass">Password <span>optional</span></label>' +
-            '<input class="inp" id="bhf-share-pass" type="password" autocomplete="new-password" placeholder="Leave empty for a public link">' +
-            '<label class="lbl" for="bhf-share-exp" style="margin-top:10px">Expires in hours <span>optional</span></label>' +
-            '<input class="inp" id="bhf-share-exp" type="number" min="1" step="1" inputmode="numeric" placeholder="Never expires">' +
-          '</div>' +
-          '<div id="bhf-share-result" class="bhf-share-result" hidden>' +
-            '<label class="lbl" for="bhf-share-url">Share link</label>' +
-            '<div class="bhf-share-url-row">' +
-              '<input class="inp mono" id="bhf-share-url" type="text" readonly>' +
-              '<button class="btn btn-secondary" type="button" data-bhf="share-copy-result">' + icon('copy') + 'Copy</button>' +
-            '</div>' +
-            '<p class="hint">Anyone with this link can access the item. Store it somewhere safe.</p>' +
-          '</div>' +
-        '</form>' +
-      '</div>' +
-      '<div class="modal-foot">' +
-        '<button class="btn btn-secondary" type="button" data-bhf="modal-close">Cancel</button>' +
-        '<button class="btn btn-primary" type="submit" form="bhf-share-form" id="bhf-share-submit">' + icon('share') + 'Create link</button>' +
-      '</div>';
-    openModalHtml(html, {});
-    setTimeout(function () {
-      var p = document.getElementById('bhf-share-pass');
-      if (p) { try { p.focus(); } catch (_) {} }
-    }, 0);
+  function isFolderPath(path) {
+    var rel = normRel(path);
+    if (!rel) return true;
+    if (rel === normRel(S.path)) return true;
+    var e = findEntry(rel);
+    return !!(e && e.is_dir);
   }
+
+  function shareTargetLabel(ctx) {
+    if (!ctx) return '';
+    return ctx.isRoot ? (rootLabel() + ' (whole share)') : displayPath(ctx.target);
+  }
+
+  function sharePrincipalOptionsHtml(ctx) {
+    var users = (ctx.principals && Array.isArray(ctx.principals.users)) ? ctx.principals.users : [];
+    var groups = (ctx.principals && Array.isArray(ctx.principals.groups)) ? ctx.principals.groups : [];
+    var html = '';
+    if (users.length) {
+      html += '<optgroup label="Users">';
+      users.forEach(function (u) {
+        if (!u || typeof u !== 'object') return;
+        var uname = String(u.username == null ? '' : u.username);
+        if (!uname) return;
+        var disp = String(u.display_name == null ? '' : u.display_name);
+        var label = disp && disp !== uname ? disp + ' (' + uname + ')' : (disp || uname);
+        html += '<option value="user:' + esc(uname) + '" data-ptype="user" data-principal="' + esc(uname) + '">' + esc(label) + '</option>';
+      });
+      html += '</optgroup>';
+    }
+    if (groups.length) {
+      html += '<optgroup label="Groups">';
+      groups.forEach(function (g) {
+        if (!g || typeof g !== 'object') return;
+        var name = String(g.name == null ? '' : g.name);
+        if (!name) return;
+        var desc = String(g.description == null ? '' : g.description);
+        if (desc.length > 42) desc = desc.slice(0, 41) + '…';
+        var label = name + (desc ? ' — ' + desc : '');
+        html += '<option value="group:' + esc(name) + '" data-ptype="group" data-principal="' + esc(name) + '">' + esc(label) + '</option>';
+      });
+      html += '</optgroup>';
+    }
+    if (!html) html = '<option value="">No users or groups available</option>';
+    return html;
+  }
+
+  function shareGrantsHtml(ctx) {
+    if (!ctx.grantsLoaded) {
+      if (ctx.grantsError) return inlineError('Could not load local access: ' + ctx.grantsError, 'grant-retry');
+      return inlineLoader('Loading local access…');
+    }
+    var prefix = normRel(ctx.target);
+    var list = (Array.isArray(ctx.grants) ? ctx.grants : []).filter(function (g) {
+      return normRel(g && g.prefix) === prefix;
+    });
+    var err = ctx.grantsError
+      ? '<div class="set-err" role="alert" style="margin:0;display:flex;align-items:center;justify-content:space-between;gap:8px"><span>' + esc('Could not refresh local access: ' + ctx.grantsError) + '</span><button class="tt" type="button" data-bhf="grant-retry">Retry</button></div>'
+      : '';
+    if (!list.length) {
+      return err + '<div class="empty" style="padding:12px 8px">' + icon('users') +
+        '<b>' + esc(ctx.isRoot ? 'No local access granted on this share.' : 'No local access granted for this folder.') + '</b>' +
+        '<span>' + esc(ctx.isRoot ? 'Only the share owner and admins can open this share.' : 'Only the share owner and admins can open this folder.') + '</span>' +
+        '</div>';
+    }
+    var rows = list.map(function (g) {
+      var pt = String(g.principal_type || '').toLowerCase() === 'group' ? 'group' : 'user';
+      var principal = String(g.principal == null ? '' : g.principal) || '—';
+      var role = String(g.role || '').toLowerCase();
+      var roleName = role === 'editor' ? 'Editor' : (role === 'viewer' ? 'Viewer' : (role || '—'));
+      var busyKey = 'grant:' + pt + ':' + principal + ':' + prefix;
+      var busy = !!(ctx.busyGrants && ctx.busyGrants[busyKey]);
+      return '<div class="sm-row">' +
+        '<span class="sm-ic">' + icon(pt === 'group' ? 'users' : 'user') + '</span>' +
+        '<div class="sm-main">' +
+          '<div class="sm-name">' + esc(principal) +
+            '<span class="pill">' + esc(pt) + '</span>' +
+            '<span class="pill' + (role === 'editor' ? ' share' : '') + '">' + esc(roleName) + '</span>' +
+          '</div>' +
+          '<div class="sm-meta">' + esc((prefix ? 'Folder ' + prefix : 'Whole share') + ' · ' + (role === 'editor' ? 'read & write' : (role === 'viewer' ? 'read only' : roleName))) + '</div>' +
+          '<div class="sm-acts">' +
+            '<button class="btn btn-danger sm" type="button" data-bhf="grant-remove" data-ptype="' + esc(pt) + '" data-principal="' + esc(principal) + '" data-prefix="' + esc(prefix) + '"' + (busy ? ' disabled' : '') + '>' + icon('trash') + 'Remove</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+    return err + '<div class="share-m">' + rows + '</div>';
+  }
+
+  function sharePublicPanelHtml(ctx) {
+    var hidden = ctx.tab !== 'public';
+    var hint = !ctx.isFolder ? '<p class="hint">Local access grants apply to folders and the share root.</p>' : '';
+    return '<div class="bhf-share-panel" id="bhf-share-public" role="tabpanel" aria-labelledby="bhf-share-tab-public"' + (hidden ? ' hidden' : '') + '>' +
+      '<p>Create a public link to <code>' + esc(displayPath(ctx.target)) + '</code>.</p>' +
+      '<div class="set-err" id="bhf-share-err" role="alert" hidden></div>' +
+      '<form id="bhf-share-form" class="bhf-form" novalidate>' +
+        '<div id="bhf-share-fields">' +
+          '<label class="lbl" for="bhf-share-pass">Password <span>optional</span></label>' +
+          '<input class="inp" id="bhf-share-pass" type="password" autocomplete="new-password" placeholder="Leave empty for a public link">' +
+          '<label class="lbl" for="bhf-share-exp" style="margin-top:10px">Expires in hours <span>optional</span></label>' +
+          '<input class="inp" id="bhf-share-exp" type="number" min="1" step="1" inputmode="numeric" placeholder="Never expires">' +
+        '</div>' +
+        '<div id="bhf-share-result" class="bhf-share-result" hidden>' +
+          '<label class="lbl" for="bhf-share-url">Share link</label>' +
+          '<div class="bhf-share-url-row">' +
+            '<input class="inp mono" id="bhf-share-url" type="text" readonly>' +
+            '<button class="btn btn-secondary" type="button" data-bhf="share-copy-result">' + icon('copy') + 'Copy</button>' +
+          '</div>' +
+          '<p class="hint">Anyone with this link can access the item. Store it somewhere safe.</p>' +
+        '</div>' +
+      '</form>' +
+      hint +
+    '</div>';
+  }
+
+  function shareLocalPanelHtml(ctx) {
+    if (!ctx.canLocal) return '';
+    var hidden = ctx.tab !== 'local';
+    var targetIntro = ctx.isRoot
+      ? 'the whole share <code>' + esc(rootLabel()) + '</code>'
+      : 'folder <code>' + esc(displayPath(ctx.target)) + '</code>';
+    return '<div class="bhf-share-panel" id="bhf-share-local" role="tabpanel" aria-labelledby="bhf-share-tab-local"' + (hidden ? ' hidden' : '') + '>' +
+      '<div>' +
+        '<p>Manage local access for ' + targetIntro + '.</p>' +
+        '<p class="hint">Viewer can read; Editor can read and write. Grants apply to this ' + (ctx.isRoot ? 'share' : 'folder') + ' only and do not create public links.</p>' +
+      '</div>' +
+      '<div id="bhf-share-grants" aria-live="polite">' + shareGrantsHtml(ctx) + '</div>' +
+      '<form id="bhf-grant-form" class="bhf-form bhf-grant-form" novalidate>' +
+        '<div class="bhf-grant-grid">' +
+          '<label class="lbl" for="bhf-grant-principal">User or group<select class="inp" id="bhf-grant-principal" disabled><option value="">Loading users and groups…</option></select></label>' +
+          '<label class="lbl" for="bhf-grant-role">Role<select class="inp" id="bhf-grant-role"><option value="viewer">Viewer — read only</option><option value="editor">Editor — read &amp; write</option></select></label>' +
+        '</div>' +
+        '<p class="hint" id="bhf-grant-principals-msg" role="status"></p>' +
+        '<p class="set-err" id="bhf-grant-err" role="alert" hidden></p>' +
+        '<div class="bhf-grant-actions"><button class="btn btn-primary sm" type="submit" id="bhf-grant-submit" disabled>' + icon('plus') + 'Grant access</button></div>' +
+      '</form>' +
+    '</div>';
+  }
+
+  function shareTabsHtml(ctx) {
+    if (!ctx.isFolder || ctx.isRoot || !ctx.canLocal) return '';
+    return '<div class="tabs bhf-share-tabs" id="bhf-share-tabs" role="tablist" aria-label="Share options">' +
+      '<button class="tab" type="button" role="tab" id="bhf-share-tab-public" data-bhf="share-tab" data-tab="public" aria-selected="' + (ctx.tab === 'public') + '" aria-controls="bhf-share-public" tabindex="' + (ctx.tab === 'public' ? '0' : '-1') + '">Public link</button>' +
+      '<button class="tab" type="button" role="tab" id="bhf-share-tab-local" data-bhf="share-tab" data-tab="local" aria-selected="' + (ctx.tab === 'local') + '" aria-controls="bhf-share-local" tabindex="' + (ctx.tab === 'local' ? '0' : '-1') + '">Local access</button>' +
+    '</div>';
+  }
+
+  function shareFootHtml() {
+    var ctx = S.modalCtx;
+    if (!ctx || ctx.type !== 'share') return '';
+    var closeLabel = (ctx.tab === 'local' || (ctx.tab === 'public' && ctx.created)) ? 'Done' : 'Cancel';
+    var submit = '';
+    if (ctx.tab === 'public' && !ctx.isRoot && !ctx.created) {
+      submit = '<button class="btn btn-primary" type="submit" form="bhf-share-form" id="bhf-share-submit">' + icon('share') + 'Create link</button>';
+    }
+    return '<button class="btn btn-secondary" type="button" data-bhf="modal-close" id="bhf-share-close">' + esc(closeLabel) + '</button>' + submit;
+  }
+
+  function renderShareFoot() {
+    var foot = document.getElementById('bhf-share-foot');
+    if (foot) foot.innerHTML = shareFootHtml();
+  }
+
+  function switchShareTab(tab) {
+    var ctx = S.modalCtx;
+    if (!ctx || ctx.type !== 'share' || !ctx.isFolder) return;
+    if (tab === 'local' && !ctx.canLocal) tab = 'public';
+    if (tab !== 'local') tab = 'public';
+    if (ctx.isRoot) tab = ctx.canLocal ? 'local' : 'public';
+    ctx.tab = tab;
+    var tabsEl = document.getElementById('bhf-share-tabs');
+    if (tabsEl) {
+      var btns = tabsEl.querySelectorAll('[data-bhf="share-tab"]');
+      for (var i = 0; i < btns.length; i++) {
+        var on = btns[i].getAttribute('data-tab') === tab;
+        btns[i].setAttribute('aria-selected', String(on));
+        btns[i].setAttribute('tabindex', on ? '0' : '-1');
+      }
+    }
+    var pub = document.getElementById('bhf-share-public');
+    if (pub) pub.hidden = tab !== 'public';
+    var loc = document.getElementById('bhf-share-local');
+    if (loc) loc.hidden = tab !== 'local';
+    renderShareFoot();
+    if (tab === 'local') ensureShareLocalLoaded();
+  }
+
+  function updateShareGrantsDom() {
+    var ctx = S.modalCtx;
+    var el = document.getElementById('bhf-share-grants');
+    if (!el || !ctx || ctx.type !== 'share' || !ctx.canLocal) return;
+    el.innerHTML = shareGrantsHtml(ctx);
+  }
+
+  function updateSharePrincipalsDom() {
+    var ctx = S.modalCtx;
+    if (!ctx || ctx.type !== 'share' || !ctx.canLocal) return;
+    var sel = document.getElementById('bhf-grant-principal');
+    var msg = document.getElementById('bhf-grant-principals-msg');
+    var btn = document.getElementById('bhf-grant-submit');
+    var users = (ctx.principals && Array.isArray(ctx.principals.users)) ? ctx.principals.users : [];
+    var groups = (ctx.principals && Array.isArray(ctx.principals.groups)) ? ctx.principals.groups : [];
+    var hasAny = !ctx.principalsLoading && !ctx.principalsError && (users.length > 0 || groups.length > 0);
+    if (sel) {
+      if (ctx.principalsLoading) {
+        sel.innerHTML = '<option value="">Loading users and groups…</option>';
+        sel.disabled = true;
+      } else if (ctx.principalsError) {
+        sel.innerHTML = '<option value="">Users and groups unavailable</option>';
+        sel.disabled = true;
+      } else {
+        var prev = sel.value;
+        sel.innerHTML = sharePrincipalOptionsHtml(ctx);
+        sel.disabled = !hasAny;
+        if (prev) {
+          var opts = sel.options;
+          for (var i = 0; i < opts.length; i++) {
+            if (opts[i].value === prev) { sel.value = prev; break; }
+          }
+        }
+      }
+    }
+    if (msg) {
+      if (ctx.principalsLoading) msg.textContent = 'Loading users and groups…';
+      else if (ctx.principalsError) msg.innerHTML = '<span style="color:var(--red)">' + esc(ctx.principalsError) + '</span> <button class="tt" type="button" data-bhf="principals-retry">Retry</button>';
+      else if (!hasAny) msg.textContent = 'No users or groups are available to grant.';
+      else msg.textContent = '';
+    }
+    if (btn) btn.disabled = !hasAny || !!ctx.addBusy;
+  }
+
+  async function loadShareGrants() {
+    var ctx = S.modalCtx;
+    if (!ctx || ctx.type !== 'share' || !ctx.canLocal) return;
+    var sh = currentSpace();
+    var shareId = sh ? spaceId(sh) : '';
+    if (!shareId) return;
+    ctx.grantsLoading = true;
+    ctx.grantsError = '';
+    ctx.grantsSeq += 1;
+    var seq = ctx.grantsSeq;
+    updateShareGrantsDom();
+    var r = await api('GET', '/api/filebrowser/space-grants?share_id=' + encodeURIComponent(shareId));
+    if (!isMounted() || S.modalCtx !== ctx || ctx.grantsSeq !== seq) return;
+    ctx.grantsLoading = false;
+    if (!r.ok) {
+      ctx.grantsError = errText(r);
+      updateShareGrantsDom();
+      return;
+    }
+    var data = (r.data && typeof r.data === 'object') ? r.data : {};
+    ctx.grants = Array.isArray(data.grants) ? data.grants : [];
+    ctx.grantsLoaded = true;
+    ctx.grantsError = '';
+    updateShareGrantsDom();
+  }
+
+  async function loadSharePrincipals() {
+    var ctx = S.modalCtx;
+    if (!ctx || ctx.type !== 'share' || !ctx.canLocal) return;
+    ctx.principalsLoading = true;
+    ctx.principalsError = '';
+    ctx.principalsSeq += 1;
+    var seq = ctx.principalsSeq;
+    updateSharePrincipalsDom();
+    var r = await api('GET', '/api/filebrowser/principals');
+    if (!isMounted() || S.modalCtx !== ctx || ctx.principalsSeq !== seq) return;
+    ctx.principalsLoading = false;
+    if (!r.ok) {
+      ctx.principalsError = errText(r);
+      updateSharePrincipalsDom();
+      return;
+    }
+    var data = (r.data && typeof r.data === 'object') ? r.data : {};
+    ctx.principals = {
+      users: Array.isArray(data.users) ? data.users : [],
+      groups: Array.isArray(data.groups) ? data.groups : []
+    };
+    ctx.principalsLoaded = true;
+    ctx.principalsError = '';
+    updateSharePrincipalsDom();
+  }
+
+  function ensureShareLocalLoaded() {
+    var ctx = S.modalCtx;
+    if (!ctx || ctx.type !== 'share' || !ctx.canLocal) return;
+    if (!ctx.grantsLoaded && !ctx.grantsLoading && !ctx.grantsError) loadShareGrants();
+    if (!ctx.principalsLoaded && !ctx.principalsLoading && !ctx.principalsError) loadSharePrincipals();
+  }
+
+  function openShareModal(targetPath, opts) {
+    opts = opts || {};
+    if (!S.spacesLoaded || !S.spaces.length) { toast('No shares configured.', 'warn'); return; }
+    var target = normRel(targetPath);
+    if (target && target !== normRel(S.path) && !findEntry(target)) { toast('That item is no longer in this folder.', 'warn'); return; }
+    var sh = currentSpace();
+    if (!sh) { toast('Choose a share first.', 'warn'); return; }
+    var isFolder = isFolderPath(target);
+    var canLocal = isFolder && canManageAccess(sh);
+    if (target === '') {
+      if (!canLocal) { toast('Only an admin or the share owner can manage share access.', 'warn'); return; }
+    } else if (!canWritePath(target) && !canLocal) {
+      toast('You need write access to share this item.', 'err');
+      return;
+    }
+    if (!isFolder) canLocal = false;
+    var tab = 'public';
+    if (target === '') tab = canLocal ? 'local' : 'public';
+    else if (isFolder && canLocal && opts.tab === 'local') tab = 'local';
+    S.modalCtx = {
+      type: 'share',
+      target: target,
+      isRoot: target === '',
+      isFolder: isFolder,
+      canLocal: canLocal,
+      tab: tab,
+      busy: false,
+      created: null,
+      grants: [],
+      grantsLoaded: false,
+      grantsLoading: false,
+      grantsError: '',
+      grantsSeq: 0,
+      principals: { users: [], groups: [] },
+      principalsLoaded: false,
+      principalsLoading: false,
+      principalsError: '',
+      principalsSeq: 0,
+      addBusy: false,
+      busyGrants: {}
+    };
+    var ctx = S.modalCtx;
+    var title = ctx.isRoot ? 'Share access' : 'Share & access';
+    var html = modalHead(title) +
+      '<div class="modal-body" data-bhf-modal="share">' +
+        shareTabsHtml(ctx) +
+        (ctx.isRoot ? '' : sharePublicPanelHtml(ctx)) +
+        shareLocalPanelHtml(ctx) +
+      '</div>' +
+      '<div class="modal-foot" id="bhf-share-foot">' + shareFootHtml() + '</div>';
+    openModalHtml(html, { className: 'wide' });
+    if (ctx.tab === 'local') {
+      ensureShareLocalLoaded();
+    } else {
+      setTimeout(function () {
+        var p = document.getElementById('bhf-share-pass');
+        if (p) { try { p.focus(); } catch (_) {} }
+      }, 0);
+    }
+  }
+
   function shareFormError(msg) {
     var el = document.getElementById('bhf-share-err');
     if (!el) { toast(msg, 'err'); return; }
     el.hidden = false;
     el.textContent = msg;
   }
+
+  function shareGrantError(msg) {
+    var el = document.getElementById('bhf-grant-err');
+    if (!el) { toast(msg, 'err'); return; }
+    el.hidden = false;
+    el.textContent = msg;
+  }
+
+  async function submitShareGrant() {
+    var ctx = S.modalCtx;
+    if (!ctx || ctx.type !== 'share' || !ctx.canLocal || ctx.addBusy) return;
+    if (!ctx.isFolder) {
+      shareGrantError('Local access grants apply to folders and the share root.');
+      return;
+    }
+    var errEl = document.getElementById('bhf-grant-err');
+    if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+    var psel = document.getElementById('bhf-grant-principal');
+    var opt = (psel && psel.options && psel.selectedIndex >= 0) ? psel.options[psel.selectedIndex] : null;
+    var ptype = opt ? String(opt.getAttribute('data-ptype') || '') : '';
+    var principal = opt ? String(opt.getAttribute('data-principal') || '') : '';
+    var roleEl = document.getElementById('bhf-grant-role');
+    var role = roleEl ? String(roleEl.value || '').toLowerCase() : 'viewer';
+    if (!psel || psel.disabled || !ptype || !principal) {
+      shareGrantError('Choose a user or group to grant access.');
+      if (psel) { try { psel.focus(); } catch (_) {} }
+      return;
+    }
+    if (role !== 'viewer' && role !== 'editor') {
+      shareGrantError('Choose Viewer or Editor.');
+      return;
+    }
+    var sh = currentSpace();
+    var shareId = sh ? spaceId(sh) : '';
+    if (!shareId) { shareGrantError('No share selected.'); return; }
+    var prefix = normRel(ctx.target);
+    ctx.addBusy = true;
+    var btn = document.getElementById('bhf-grant-submit');
+    if (btn) { btn.disabled = true; btn.textContent = 'Granting…'; }
+    var r = await api('POST', '/api/filebrowser/space-grants', {
+      body: { share_id: shareId, principal_type: ptype, principal: principal, role: role, prefix: prefix }
+    });
+    if (!isMounted() || S.modalCtx !== ctx || !document.getElementById('bhf-grant-form')) return;
+    ctx.addBusy = false;
+    if (btn && btn.isConnected) btn.innerHTML = icon('plus') + 'Grant access';
+    updateSharePrincipalsDom();
+    if (!r.ok) {
+      shareGrantError('Could not grant access: ' + errText(r));
+      return;
+    }
+    toast('Local access granted to ' + principal + (prefix ? ' on ' + prefix : ''));
+    if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+    await loadShareGrants();
+  }
+
+  async function removeShareGrant(btn) {
+    var ctx = S.modalCtx;
+    if (!ctx || ctx.type !== 'share' || !ctx.canLocal || !btn) return;
+    var target = ctx.target;
+    var pt = String(btn.getAttribute('data-ptype') || 'user').toLowerCase() === 'group' ? 'group' : 'user';
+    var principal = String(btn.getAttribute('data-principal') || '');
+    var prefix = normRel(btn.getAttribute('data-prefix') || '');
+    if (!principal) return;
+    var sh = currentSpace();
+    var shareId = sh ? spaceId(sh) : '';
+    if (!shareId) return;
+    var key = 'grant:' + pt + ':' + principal + ':' + prefix;
+    if (ctx.busyGrants && ctx.busyGrants[key]) return;
+    var modalAlive = function () { return S.modalCtx === ctx && !!document.getElementById('bhf-grant-form'); };
+    var ok = true;
+    if (typeof BH.confirm === 'function') {
+      ok = await BH.confirm({
+        title: 'Remove local access?',
+        body: 'Remove access for <code>' + esc(principal) + '</code> on ' + (prefix ? 'folder <code>' + esc(prefix) + '</code>' : 'the whole share') + '?',
+        confirmLabel: 'Remove access',
+        cancelLabel: 'Cancel',
+        danger: true
+      });
+    }
+    if (!ok) {
+      if (!modalAlive() && isMounted() && S.modalCtx === ctx) openShareModal(target, { tab: 'local' });
+      return;
+    }
+    var alive = modalAlive();
+    if (alive) {
+      ctx.busyGrants = ctx.busyGrants || {};
+      ctx.busyGrants[key] = true;
+      updateShareGrantsDom();
+    }
+    var url = '/api/filebrowser/space-grants?share_id=' + encodeURIComponent(shareId) +
+      '&principal_type=' + encodeURIComponent(pt) +
+      '&principal=' + encodeURIComponent(principal) +
+      '&prefix=' + encodeURIComponent(prefix);
+    var r = await api('DELETE', url);
+    if (!isMounted()) return;
+    if (alive && modalAlive()) {
+      delete ctx.busyGrants[key];
+      if (!r.ok) {
+        toast('Could not remove access: ' + errText(r), 'err');
+        updateShareGrantsDom();
+        return;
+      }
+      toast('Local access removed for ' + principal);
+      await loadShareGrants();
+      return;
+    }
+    if (S.modalCtx === ctx && !document.querySelector('[data-bhf-modal="share"]')) {
+      openShareModal(target, { tab: 'local' });
+    }
+    if (!r.ok) toast('Could not remove access: ' + errText(r), 'err');
+    else toast('Local access removed for ' + principal);
+  }
+
   async function submitCreateShare() {
-    if (!S.modalCtx || S.modalCtx.type !== 'create' || S.modalCtx.busy) return;
-    var target = S.modalCtx.target;
+    if (!S.modalCtx || S.modalCtx.type !== 'share' || S.modalCtx.busy) return;
+    var ctx = S.modalCtx;
+    var target = ctx.target;
     if (!target) return;
     var errEl = document.getElementById('bhf-share-err');
     if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
@@ -1946,32 +2427,30 @@
     var body = { path: target, prefix: target };
     if (password) body.password = password;
     if (expires !== null) body.expires_hours = expires;
-    S.modalCtx.busy = true;
+    ctx.busy = true;
     var btn = document.getElementById('bhf-share-submit');
     if (btn) { btn.disabled = true; btn.textContent = 'Creating…'; }
     var r = await api('POST', apiUrl('/api/filebrowser/share', S.shareId), { body: body });
     if (!isMounted()) return;
-    if (S.modalCtx && S.modalCtx.type === 'create') S.modalCtx.busy = false;
+    if (S.modalCtx === ctx) ctx.busy = false;
     if (!r.ok) {
       var msg = 'Could not create share link: ' + errText(r);
       shareFormError(msg);
       toast(msg, 'err');
-      if (btn) { btn.disabled = false; btn.innerHTML = icon('share') + 'Create link'; }
+      if (btn && btn.isConnected) { btn.disabled = false; btn.innerHTML = icon('share') + 'Create link'; }
       return;
     }
     var data = r.data || {};
     var token = data.token || (data.share && data.share.token) || '';
     var url = data.url && String(data.url).charAt(0) === '/' ? location.origin + data.url : (token ? shareLinkUrl(token) : '');
-    if (S.modalCtx && S.modalCtx.type === 'create') S.modalCtx.created = { token: token, url: url };
+    if (S.modalCtx === ctx) ctx.created = { token: token, url: url };
     var fields = document.getElementById('bhf-share-fields');
     var result = document.getElementById('bhf-share-result');
     var input = document.getElementById('bhf-share-url');
     if (fields) fields.hidden = true;
     if (result) result.hidden = false;
     if (input) { input.value = url; try { input.focus(); input.select(); } catch (_) {} }
-    if (btn) { btn.hidden = true; }
-    var footClose = document.querySelector('#modalRoot .modal-foot [data-bhf="modal-close"]');
-    if (footClose) footClose.textContent = 'Done';
+    renderShareFoot();
     toast('Share link created');
     loadActiveShares();
   }
@@ -2140,6 +2619,22 @@
         else if (S.modalCtx && S.modalCtx.created) copyText(S.modalCtx.created.url);
         break;
       }
+      case 'share-tab':
+        e.preventDefault();
+        switchShareTab(t.getAttribute('data-tab') || 'public');
+        break;
+      case 'grant-retry':
+        e.preventDefault();
+        loadShareGrants();
+        break;
+      case 'principals-retry':
+        e.preventDefault();
+        loadSharePrincipals();
+        break;
+      case 'grant-remove':
+        e.preventDefault();
+        removeShareGrant(t);
+        break;
       case 'trash-retry':
         if (S.modalCtx && S.modalCtx.type === 'trash') loadTrashModal();
         break;
@@ -2159,10 +2654,17 @@
     }
   }
   function onModalSubmit(e) {
-    var form = e.target && e.target.closest ? e.target.closest('form#bhf-share-form') : null;
+    var form = e.target && e.target.closest ? e.target.closest('form') : null;
     if (!form) return;
-    e.preventDefault();
-    submitCreateShare();
+    if (form.id === 'bhf-share-form') {
+      e.preventDefault();
+      submitCreateShare();
+      return;
+    }
+    if (form.id === 'bhf-grant-form') {
+      e.preventDefault();
+      submitShareGrant();
+    }
   }
 
   /* ---------- View lifecycle ---------- */

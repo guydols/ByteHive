@@ -12,23 +12,28 @@
     { id: 'overview', label: 'Overview' },
     { id: 'events', label: 'Events' },
     { id: 'security', label: 'Security' },
+    { id: 'users', label: 'Users & Groups' },
     { id: 'settings', label: 'Settings' }
   ];
   var TAB_IDS = TAB_DEFS.map(function (t) { return t.id; });
 
   var SEC_TAB_DEFS = [
     { id: 'clients', label: 'Known Clients' },
-    { id: 'users', label: 'Users' },
-    { id: 'groups', label: 'Groups' },
     { id: 'keys', label: 'API Keys' },
     { id: 'holds', label: 'Delete Holds' }
   ];
   var SEC_TAB_IDS = SEC_TAB_DEFS.map(function (t) { return t.id; });
 
+  var USERS_TAB_DEFS = [
+    { id: 'users', label: 'Users' },
+    { id: 'groups', label: 'Groups' }
+  ];
+  var USERS_TAB_IDS = USERS_TAB_DEFS.map(function (t) { return t.id; });
+
   var SCOPE_DEFS = [
     { id: 'framework', label: 'Framework', tag: '[framework]', icon: 'ops', web: false, desc: 'Core HTTP server, portal, and runtime configuration.' },
     { id: 'filesync', label: 'FileSync', tag: '[apps.filesync]', icon: 'refresh', web: false, desc: 'Bidirectional filesystem sync over TLS 1.3.' },
-    { id: 'filebrowser', label: 'File Browser', tag: '[apps.filebrowser]', icon: 'files', web: true, desc: 'Web file manager — browse, upload, download, share.' },
+    { id: 'filebrowser', label: 'File Browser', tag: '[apps.filebrowser]', icon: 'files', web: true, desc: 'Web file manager — browse, upload, download, share configured shares.' },
     { id: 'notes', label: 'Notes', tag: '[apps.notes]', icon: 'notes', web: true, desc: 'Markdown notes stored on the server.' }
   ];
   var SCOPE_IDS = SCOPE_DEFS.map(function (s) { return s.id; });
@@ -51,7 +56,6 @@
     'filesync.exclude_regex': 'Regex excludes, one entry per line. Blank lines are ignored.',
     'filesync.trash_expiry_days': 'Auto-purge trash older than N days. 0 keeps trash forever.',
     'filesync.full_scan_interval_secs': 'Interval between periodic full rescans, in seconds.',
-    'filebrowser.root': 'Served directory. Must be absolute; symlinks are rejected.',
     'filebrowser.max_upload_mb': 'Maximum size of a single upload, in MiB.',
     'filebrowser.allow_delete': 'Allow delete in the Files UI. Off rejects delete requests.',
     'notes.storage_mode': 'Notes are kept in <code>notes.json</code> next to <code>config.toml</code>.',
@@ -88,6 +92,7 @@
     docAttached: false,
     tab: 'overview',
     secTab: 'clients',
+    usersTab: 'users',
     pending: new Set(),
     overview: {
       loaded: false,
@@ -110,11 +115,29 @@
       expanded: new Set()
     },
     events: {
+      source: 'events',
       topic: 'all',
       search: '',
       open: new Set(),
-      unsub: null
+      unsub: null,
+      server: {
+        loaded: false,
+        loading: false,
+        req: 0,
+        lines: [],
+        error: '',
+        level: 'all',
+        search: '',
+        open: new Set(),
+        hasMore: false,
+        nextCursor: null,
+        reachedBeginning: false,
+        loadingOlder: false,
+        olderError: '',
+        seq: 0
+      }
     },
+    grantModal: null,
     security: {
       loaded: false,
       loading: false,
@@ -473,7 +496,44 @@
     '.bh-ops-gpill-x{padding:0;margin:0 0 0 4px;border:0;background:none;color:var(--t3);font:500 11px/1 var(--mono);cursor:pointer}' +
     '.bh-ops-gpill-x:hover{color:var(--red)}' +
     '.bh-ops-stack{display:flex;flex-direction:column;gap:12px}' +
-    '.bh-ops-inline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}';
+    '.bh-ops-inline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}' +
+    '.bh-ops-grant-form{display:flex;flex-direction:column;gap:10px;border-top:1px solid var(--line-soft);padding-top:12px}' +
+    '#opsGrantList{max-height:210px;overflow:auto;padding-right:2px}' +
+    '.bh-ops-grant-grid{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,.9fr);gap:10px;align-items:start}' +
+    '@media (max-width:520px){.bh-ops-grant-grid{grid-template-columns:minmax(0,1fr)}}' +
+    '.ops-events{gap:14px}' +
+    '.ev-src-tabs{margin-bottom:0}' +
+    '.sl-head{display:grid;grid-template-columns:minmax(64px,auto) 54px minmax(110px,190px) minmax(0,1fr) 16px;gap:10px;padding:8px 2px;font:600 9.5px/1 var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--t3)}' +
+    '.sl-row{display:grid;grid-template-columns:minmax(64px,auto) 54px minmax(110px,190px) minmax(0,1fr) 16px;align-items:baseline;gap:10px;width:100%;padding:calc(var(--ry) + 1px) 2px;background:none;border:0;text-align:left;color:inherit;cursor:pointer;font-size:12px;transition:background .1s ease}' +
+    '.sl-row:hover{background:rgba(255,255,255,.026)}' +
+    '.ev-item.open .sl-row{background:rgba(255,172,28,.045)}' +
+    '.sl-time{font:400 11.5px/1.5 var(--mono);color:var(--t2);font-variant-numeric:tabular-nums;white-space:nowrap}' +
+    '.sl-lvl{display:inline-flex;align-items:center;gap:5px;font:600 9.5px/1 var(--mono);letter-spacing:.06em;text-transform:uppercase;white-space:nowrap;color:var(--t3)}' +
+    '.sl-lvl::before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor;flex:none}' +
+    '.sl-lvl.error{color:var(--red)}.sl-lvl.warn{color:var(--amber)}.sl-lvl.info{color:var(--blue)}.sl-lvl.debug,.sl-lvl.trace{color:var(--t3)}' +
+    '.sl-target{font:500 11.5px/1.5 var(--mono);color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}' +
+    '.sl-msg{font:400 12px/1.5 var(--sans);color:var(--t2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}' +
+    '.sl-row .chev{width:14px;height:14px;color:var(--t3);transition:transform .15s ease;align-self:center}' +
+    '.ev-item.open .sl-row .chev{transform:rotate(90deg);color:var(--accent)}' +
+    '.sl-body{padding:0 2px 12px;animation:detailIn .16s ease-out both}' +
+    '.sl-body-in{border:1px solid var(--line);background:var(--inset);border-radius:var(--r);overflow:hidden}' +
+    '.sl-body-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 6px 5px 10px;border-bottom:1px solid var(--line-soft);background:#151a1f}' +
+    '.sl-body-head .tt{margin:0}' +
+    '.sl-raw{margin:0;padding:9px 11px;font:400 11.5px/1.6 var(--mono);color:var(--t1);overflow:auto;max-height:240px;white-space:pre-wrap;word-break:break-word;tab-size:2}' +
+    '.sl-end{font-size:11.5px;color:var(--t3);white-space:nowrap}' +
+    '.sl-foot-acts{margin-left:auto;display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}' +
+    '@media (max-width:980px){' +
+      '.sl-head{grid-template-columns:minmax(64px,auto) 54px minmax(0,1fr) 16px}' +
+      '.sl-head > span:nth-child(3),.sl-head > span:nth-child(5){display:none}' +
+      '.sl-row{grid-template-columns:minmax(64px,auto) 54px minmax(0,1fr) 16px}' +
+      '.sl-row .sl-target{display:none}' +
+    '}' +
+    '@media (max-width:720px){' +
+      '.sl-head{grid-template-columns:minmax(54px,auto) 44px minmax(0,1fr) 14px;gap:6px 8px}' +
+      '.sl-row{grid-template-columns:minmax(54px,auto) 44px minmax(0,1fr) 14px;gap:6px 8px}' +
+      '.sl-msg{white-space:normal;overflow:visible}' +
+      '.sl-body{padding:0 0 10px}' +
+    '}';
 
   function injectStyle() {
     try {
@@ -608,6 +668,9 @@
     if (opts && typeof opts.secTab === 'string' && SEC_TAB_IDS.indexOf(opts.secTab) !== -1) {
       st.secTab = opts.secTab;
     }
+    if (opts && typeof opts.usersTab === 'string' && USERS_TAB_IDS.indexOf(opts.usersTab) !== -1) {
+      st.usersTab = opts.usersTab;
+    }
     if (opts && typeof opts.topic === 'string') st.events.topic = opts.topic || 'all';
     if (opts && typeof opts.search === 'string') st.events.search = opts.search;
 
@@ -632,6 +695,9 @@
     } else if (st.tab === 'security') {
       renderSecurity();
       loadSecurity();
+    } else if (st.tab === 'users') {
+      renderUsersGroups();
+      loadSecurity();
     } else if (st.tab === 'settings') {
       renderSettings();
       ensureSettingsMeta();
@@ -644,6 +710,7 @@
     st.seq += 1;
     unsubscribeEvents();
     detachDoc();
+    st.grantModal = null;
     var root = document.getElementById('modalRoot');
     if (root && root.querySelector('[data-ops-modal]')) closeOpsModal();
     syncShellClasses();
@@ -1316,7 +1383,7 @@
   }
 
   async function refreshCurrentData() {
-    if (isTabAlive('security')) return loadSecurity();
+    if (securitySurfaceAlive()) return loadSecurity();
     if (isTabAlive('overview')) return loadOverview();
     return Promise.resolve();
   }
@@ -1380,116 +1447,21 @@
 
   function summarizeEvent(ev) {
     var name = eventName(ev);
-    var p = (ev && isPlainObject(ev.payload)) ? ev.payload : {};
-    var j = ' · ';
-
-    if (name === 'filesync.sync_complete' || name === 'filesync.sync.complete') {
-      var parts = [];
-      if (hasKey(p, 'share')) parts.push(str(p.share));
-      if (hasKey(p, 'files')) parts.push(str(p.files) + ' file' + (Number(p.files) === 1 ? '' : 's'));
-      if (hasKey(p, 'bytes')) parts.push(fmtBytes(p.bytes));
-      if (hasKey(p, 'ms')) parts.push(str(p.ms) + ' ms');
-      if (parts.length) return parts.join(j);
+    var payload = ev ? ev.payload : null;
+    if (typeof BH.summarizeEvent === 'function') {
+      try {
+        var shared = BH.summarizeEvent(name, payload);
+        if (shared !== undefined && shared !== null) return String(shared);
+      } catch (e) { /* fall back below */ }
     }
-    if (name === 'filebrowser.upload' || name === 'filebrowser.download') {
-      var fp = [];
-      if (hasKey(p, 'path')) fp.push(str(p.path));
-      if (hasKey(p, 'bytes')) fp.push(fmtBytes(p.bytes));
-      if (hasKey(p, 'user')) fp.push('by ' + str(p.user));
-      if (fp.length) return fp.join(j);
-    }
-    if (name === 'filesync.client.joined' || name === 'filesync.client_joined') {
-      var jp = [];
-      if (hasKey(p, 'client') || hasKey(p, 'node_id')) jp.push(str(p.client || p.node_id));
-      if (hasKey(p, 'addr')) jp.push('at ' + str(p.addr));
-      if (jp.length) return jp.join(j);
-    }
-    if (name === 'filesync.client_approval_needed' || name === 'security.known_client.pending') {
-      var ap = [];
-      if (hasKey(p, 'client') || hasKey(p, 'node_id') || hasKey(p, 'fingerprint')) ap.push(str(p.client || p.node_id || shortFp(p.fingerprint)));
-      if (hasKey(p, 'addr')) ap.push('from ' + str(p.addr));
-      if (ap.length) return ap.join(j) + ' — awaiting approval';
-    }
-    if (name === 'filesync.client_approved' || name === 'security.known_client.approved') {
-      var a1 = [];
-      if (hasKey(p, 'client') || hasKey(p, 'node_id') || hasKey(p, 'fingerprint')) a1.push(str(p.client || p.node_id || shortFp(p.fingerprint)));
-      if (hasKey(p, 'by')) a1.push('by ' + str(p.by));
-      if (hasKey(p, 'bound_user')) a1.push('bound to ' + str(p.bound_user));
-      if (a1.length) return a1.join(j);
-    }
-    if (name === 'filesync.client_rejected' || name === 'security.known_client.rejected' || name === 'security.known_client.revoked') {
-      var r1 = [];
-      if (hasKey(p, 'client') || hasKey(p, 'node_id') || hasKey(p, 'fingerprint')) r1.push(str(p.client || p.node_id || shortFp(p.fingerprint)));
-      if (hasKey(p, 'by')) r1.push('by ' + str(p.by));
-      if (r1.length) return r1.join(j);
-    }
-    if (name === 'filesync.client.heartbeat') {
-      var hp = [];
-      if (hasKey(p, 'client')) hp.push(str(p.client));
-      if (hasKey(p, 'rtt_ms')) hp.push('rtt ' + str(p.rtt_ms) + ' ms');
-      if (hp.length) return hp.join(j);
-    }
-    if (name === 'core.app.started' || name === 'core.app.stopped' || name === 'core.app.restarted') {
-      var cp = [];
-      if (hasKey(p, 'app')) cp.push(str(p.app));
-      if (hasKey(p, 'version')) cp.push(str(p.version));
-      if (cp.length) return cp.join(j);
-    }
-    if (name === 'auth.login') {
-      var lp = [];
-      if (hasKey(p, 'user')) lp.push(str(p.user));
-      if (hasKey(p, 'ip')) lp.push('from ' + str(p.ip));
-      if (lp.length) return lp.join(j);
-    }
-    if (name === 'filesync.trash.purge' || name === 'filesync.trash_purge') {
-      var tp = [];
-      if (hasKey(p, 'entries')) tp.push(str(p.entries) + ' entries');
-      if (hasKey(p, 'bytes')) tp.push(fmtBytes(p.bytes) + ' reclaimed');
-      if (tp.length) return tp.join(j);
-    }
-    if (name === 'filebrowser.trash.purge' || name === 'filebrowser.trash.extended') {
-      var xp = [];
-      if (hasKey(p, 'path')) xp.push(str(p.path));
-      if (hasKey(p, 'expires_in_h')) xp.push('hold expires in ' + str(p.expires_in_h) + 'h');
-      if (hasKey(p, 'bytes')) xp.push(fmtBytes(p.bytes) + ' freed');
-      if (hasKey(p, 'by')) xp.push('by ' + str(p.by));
-      if (xp.length) return xp.join(j);
-    }
-    if (name === 'security.apikey.revoked' || name === 'security.apikey_revoked') {
-      var kp = [];
-      if (hasKey(p, 'key') || hasKey(p, 'name')) kp.push('API key ' + str(p.key || p.name));
-      if (hasKey(p, 'by')) kp.push('by ' + str(p.by));
-      if (kp.length) return kp.join(j);
-    }
-    if (name === 'security.share.revoked' || name === 'share.revoked') {
-      var sp = [];
-      if (hasKey(p, 'share')) sp.push('share ' + str(p.share));
-      if (hasKey(p, 'path')) sp.push(str(p.path));
-      if (hasKey(p, 'by')) sp.push('by ' + str(p.by));
-      if (sp.length) return sp.join(j);
-    }
-    if (name === 'filebrowser.mkdir' || name === 'filebrowser.delete' || name === 'filebrowser.rename') {
-      var fbp = [];
-      if (hasKey(p, 'path')) fbp.push(str(p.path));
-      if (hasKey(p, 'count')) fbp.push(str(p.count) + ' item' + (Number(p.count) === 1 ? '' : 's'));
-      if (hasKey(p, 'by')) fbp.push('by ' + str(p.by));
-      if (fbp.length) return fbp.join(j);
-    }
-
-    if (isPlainObject(ev && ev.payload)) {
-      var keys = Object.keys(p);
-      if (keys.length) {
-        return keys.slice(0, 4).map(function (k) {
-          return k + ' ' + fmtPayloadValue(p[k]);
-        }).join(j);
-      }
-      return '';
-    }
-    if (ev && Array.isArray(ev.payload)) return fmtPayloadValue(ev.payload);
-    if (ev && (typeof ev.payload === 'string' || typeof ev.payload === 'number' || typeof ev.payload === 'boolean')) {
-      return String(ev.payload);
-    }
-    return '';
+    if (payload === null || payload === undefined) return '';
+    if (typeof payload !== 'object') return String(payload);
+    if (Array.isArray(payload)) return fmtPayloadValue(payload);
+    var keys = Object.keys(payload);
+    if (!keys.length) return '';
+    return keys.slice(0, 4).map(function (k) {
+      return k + ' ' + fmtPayloadValue(payload[k]);
+    }).join(' · ');
   }
 
   function fmtBytes(b) {
@@ -1639,17 +1611,31 @@
   function eventsListHtml() {
     var list = eventsList();
     var r = eventsFiltered(list);
+    var evStore = BH.events || {};
     if (!list.length) {
+      if (evStore.historyLoading) {
+        return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' +
+          emptyHtml('refresh', 'Loading event history…', 'Fetching events from the last 24 hours.') + '</div>';
+      }
+      if (evStore.historyError) {
+        return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' +
+          emptyHtml('alert', 'Could not load event history.', evStore.historyError + ' Live events still stream here.',
+            '<button class="btn btn-secondary sm" type="button" data-ops-action="ev-history-retry">' + ic('refresh') + 'Retry history</button>') + '</div>';
+      }
       return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' +
-        emptyHtml('events', 'No events yet.', 'The ledger shows real events from the server as they happen.') +
-        '</div>';
+        emptyHtml('events', 'No events yet.', evStore.historyLoaded
+          ? 'No events were recorded in the last 24 hours. New events appear here as they happen.'
+          : 'The ledger shows real events from the server as they happen.') + '</div>';
     }
+    var notice = evStore.historyError
+      ? '<div style="padding:8px 2px 0">' + errNoteHtml('Event history: ' + evStore.historyError, 'Retry', 'ev-history-retry') + '</div>'
+      : '';
     if (!r.shown.length) {
-      return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' +
+      return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' + notice +
         '<div class="empty">' + ic('search') + '<b>No events match these filters.</b><span>Try another topic or clear the search.</span>' +
         '<div class="row"><button class="btn btn-secondary sm" type="button" data-ops-action="ev-clear">Clear filters</button></div></div></div>';
     }
-    return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' +
+    return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' + notice +
       r.shown.map(eventRowHtml).join('') + '</div>';
   }
 
@@ -1659,15 +1645,220 @@
     var live = eventsLive();
     var connected = eventsConnected();
     var buf = eventsBufferLen();
+    var evStore = BH.events || {};
     var stateText;
     if (!live) stateText = 'paused' + (buf ? ' · ' + buf + ' buffered' : '');
     else stateText = connected ? 'streaming' : 'connecting…';
-    return '<span class="mono">Showing ' + r.shown.length + ' of ' + list.length + '</span><span>·</span><span>Newest first</span>' +
-      (r.filtered && r.shown.length ? '<button class="tt" type="button" data-ops-action="ev-clear">Clear filters</button>' : '') +
-      '<span style="margin-left:auto" class="mono">' + esc(stateText) + '</span>';
+    var out = '<span class="mono">Showing ' + r.shown.length + ' of ' + list.length + '</span><span>·</span><span>Newest first</span>';
+    if (r.filtered && r.shown.length) out += '<button class="tt" type="button" data-ops-action="ev-clear">Clear filters</button>';
+    if (evStore.olderError) out += '<span class="set-err" role="alert">' + esc(evStore.olderError) + '</span>';
+    if (evStore.historyLoaded) {
+      if (evStore.loadingOlder) {
+        out += '<button class="btn btn-secondary sm" type="button" disabled>' + ic('refresh') + 'Loading older…</button>';
+      } else if (!evStore.reachedBeginning) {
+        out += '<button class="btn btn-secondary sm" type="button" data-ops-action="ev-load-older">' + ic('chevD') + esc(evStore.olderError ? 'Retry older' : 'Load older') + '</button>';
+      } else if (list.length) {
+        out += '<span class="sl-end">Beginning of retained logs</span>';
+      }
+    } else if (evStore.historyLoading) {
+      out += '<span class="sl-end">Loading history…</span>';
+    } else if (evStore.historyError) {
+      out += '<button class="btn btn-secondary sm" type="button" data-ops-action="ev-history-retry">' + ic('refresh') + 'Retry history</button>';
+    }
+    out += '<span style="margin-left:auto" class="mono">' + esc(stateText) + '</span>';
+    return out;
   }
 
-  function eventsHtml() {
+  /* ---------- Server log view ---------- */
+
+  function fmtLogStamp(ms) {
+    var t = toMs(ms);
+    if (!isFinite(t)) return '—';
+    var d = new Date(t);
+    if (isNaN(d.getTime())) return '—';
+    var now = new Date();
+    var clock = pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+    if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return clock;
+    return MONTHS[d.getMonth()] + ' ' + d.getDate() + ' ' + clock;
+  }
+
+  function fmtLogTitle(ms) {
+    var t = toMs(ms);
+    if (!isFinite(t)) return '';
+    try {
+      var d = new Date(t);
+      return d.toLocaleDateString() + ' ' + d.toLocaleTimeString();
+    } catch (e) { return fmtAbs(ms); }
+  }
+
+  function serverLevelClass(level) {
+    var lv = str(level).toLowerCase();
+    if (lv === 'error' || lv === 'warn' || lv === 'info' || lv === 'debug' || lv === 'trace') return lv;
+    return 'other';
+  }
+
+  function normalizeServerLine(raw) {
+    if (!isPlainObject(raw)) return null;
+    var sl = st.events.server;
+    sl.seq += 1;
+    var ts = toMs(raw.ts);
+    var level = str(raw.level).trim().toLowerCase() || 'info';
+    var target = str(raw.target);
+    var message = str(raw.message);
+    var rawText = raw.raw != null ? String(raw.raw) : '';
+    return {
+      key: 'sl-' + sl.seq,
+      ts: ts,
+      level: level,
+      levelLabel: level.toUpperCase(),
+      target: target,
+      message: message,
+      raw: rawText,
+      _hay: (fmtLogStamp(ts) + ' ' + level + ' ' + target + ' ' + message + ' ' + rawText).toLowerCase()
+    };
+  }
+
+  function serverLineSig(line) {
+    return [line.ts, line.level, line.target, line.raw || line.message].join('\u0000');
+  }
+
+  function serverLogChipsHtml() {
+    var sl = st.events.server;
+    var counts = {};
+    var levels = [];
+    sl.lines.forEach(function (line) {
+      var lv = line.level || 'info';
+      if (!Object.prototype.hasOwnProperty.call(counts, lv)) {
+        counts[lv] = 0;
+        levels.push(lv);
+      }
+      counts[lv] += 1;
+    });
+    var order = ['error', 'warn', 'info', 'debug', 'trace'];
+    levels.sort(function (a, b) {
+      var ia = order.indexOf(a); if (ia === -1) ia = 99;
+      var ib = order.indexOf(b); if (ib === -1) ib = 99;
+      if (ia !== ib) return ia - ib;
+      return a.localeCompare(b);
+    });
+    if (sl.level !== 'all' && levels.indexOf(sl.level) === -1) levels.push(sl.level);
+    var chips = ['<button class="chip" type="button" data-ops-action="srv-level" data-level="all" aria-pressed="' + (sl.level === 'all') + '">All<span class="n">' + sl.lines.length + '</span></button>'];
+    levels.forEach(function (lv) {
+      chips.push('<button class="chip" type="button" data-ops-action="srv-level" data-level="' + esc(lv) + '" aria-pressed="' + (sl.level === lv) + '">' +
+        esc(lv.toUpperCase()) + '<span class="n">' + (counts[lv] || 0) + '</span></button>');
+    });
+    return chips.join('');
+  }
+
+  function serverLogFiltered() {
+    var sl = st.events.server;
+    var q = sl.search.trim().toLowerCase();
+    var tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+    var shown = sl.lines.filter(function (line) {
+      if (sl.level !== 'all' && line.level !== sl.level) return false;
+      if (!tokens.length) return true;
+      return tokens.every(function (tk) { return line._hay.indexOf(tk) !== -1; });
+    });
+    return { shown: shown, filtered: sl.level !== 'all' || tokens.length > 0 };
+  }
+
+  function serverLogRowHtml(line) {
+    var sl = st.events.server;
+    var open = sl.open.has(line.key);
+    var hasRaw = !!(line.raw && line.raw.trim());
+    var lvlCls = serverLevelClass(line.level);
+    var html = '<div class="ev-item' + (open ? ' open' : '') + '">' +
+      '<button class="sl-row" type="button" data-ops-action="sl-toggle" data-key="' + esc(line.key) + '" aria-expanded="' + open + '">' +
+        '<span class="sl-time" title="' + esc(fmtLogTitle(line.ts)) + '">' + esc(fmtLogStamp(line.ts)) + '</span>' +
+        '<span class="sl-lvl ' + esc(lvlCls) + '">' + esc(line.levelLabel) + '</span>' +
+        '<span class="sl-target" title="' + esc(line.target) + '">' + (line.target ? esc(line.target) : '<span class="dex">—</span>') + '</span>' +
+        '<span class="sl-msg" title="' + esc(line.message) + '">' + esc(line.message || '—') + '</span>' +
+        (hasRaw ? ic('chevR', 'chev') : '<span></span>') +
+      '</button>';
+    if (open && hasRaw) {
+      html += '<div class="sl-body"><div class="sl-body-in">' +
+        '<div class="sl-body-head"><span class="cap">Raw log line</span>' +
+          '<button class="tt" type="button" data-ops-action="sl-copy" data-key="' + esc(line.key) + '">' + ic('copy', 'ico-inline') + 'Copy line</button>' +
+        '</div>' +
+        '<pre class="sl-raw">' + esc(line.raw || line.message) + '</pre>' +
+      '</div></div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function serverLogListHtml() {
+    var sl = st.events.server;
+    if (sl.loading && !sl.lines.length) {
+      return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' +
+        emptyHtml('refresh', 'Loading server log…', 'Reading server log files from the last 24 hours.') + '</div>';
+    }
+    if (sl.error && !sl.lines.length) {
+      return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' +
+        emptyHtml('alert', 'Could not load the server log.', sl.error,
+          '<button class="btn btn-secondary sm" type="button" data-ops-action="srv-retry">' + ic('refresh') + 'Retry</button>') + '</div>';
+    }
+    if (!sl.lines.length) {
+      var msg = sl.loaded
+        ? 'Server log lines appear here as the framework writes them.'
+        : 'Loading server log…';
+      return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' +
+        emptyHtml(sl.loaded ? 'terminal' : 'refresh', sl.loaded ? 'No server log lines yet.' : 'Loading server log…', msg) + '</div>';
+    }
+    var r = serverLogFiltered();
+    if (!r.shown.length) {
+      return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' +
+        '<div class="empty">' + ic('search') + '<b>No log lines match these filters.</b><span>Try another level or clear the search.</span>' +
+        '<div class="row"><button class="btn btn-secondary sm" type="button" data-ops-action="srv-clear">Clear filters</button></div></div></div>';
+    }
+    return '<div class="ev-list ev-full" style="border-top:1px solid var(--line)">' +
+      r.shown.map(serverLogRowHtml).join('') + '</div>';
+  }
+
+  function serverLogFootHtml() {
+    var sl = st.events.server;
+    var r = serverLogFiltered();
+    var out = '<span class="mono">Showing ' + r.shown.length + ' of ' + sl.lines.length + '</span><span>·</span><span>Newest first</span>';
+    if (r.filtered && r.shown.length) out += '<button class="tt" type="button" data-ops-action="srv-clear">Clear filters</button>';
+    if (sl.loadingOlder) {
+      out += '<button class="btn btn-secondary sm" type="button" disabled>' + ic('refresh') + 'Loading older…</button>';
+    } else if (sl.loaded && !sl.reachedBeginning) {
+      out += '<button class="btn btn-secondary sm" type="button" data-ops-action="srv-load-older">' + ic('chevD') + esc(sl.olderError ? 'Retry older' : 'Load older') + '</button>';
+    } else if (sl.loaded && sl.reachedBeginning && sl.lines.length) {
+      out += '<span class="sl-end">Beginning of retained logs</span>';
+    } else if (sl.loading) {
+      out += '<span class="sl-end">Loading…</span>';
+    }
+    if (sl.olderError) out += '<span class="set-err" role="alert">' + esc(sl.olderError) + '</span>';
+    return out;
+  }
+
+  function serverLogPanelHtml() {
+    var sl = st.events.server;
+    var chips = '<div class="chips" id="opsSrvChips" role="group" aria-label="Filter server log by level">' + serverLogChipsHtml() + '</div>';
+    var search = '<label class="search ev-search">' + ic('search') +
+      '<input id="srvSearch" type="search" data-ops-field="srv-search" placeholder="Search server log…" aria-label="Search server log by level, target or message" value="' + esc(sl.search) + '" autocomplete="off" spellcheck="false"><kbd>/</kbd></label>';
+    var refresh = '<button class="btn btn-secondary sm" type="button" id="srvRefresh" data-ops-action="srv-refresh"' + (sl.loading ? ' disabled' : '') + '>' + ic('refresh') + esc(sl.loading ? 'Loading…' : 'Refresh') + '</button>';
+    var filterbar = '<div class="filterbar">' + chips + '<div class="fb-r">' + search + refresh + '</div></div>';
+    var head = '<div class="sl-head" aria-hidden="true"><span>Time</span><span>Level</span><span class="hide-sm">Target</span><span>Message</span><span></span></div>';
+    return filterbar +
+      '<section class="block" aria-label="Server log">' + head +
+        '<div id="opsSrvList">' + serverLogListHtml() + '</div>' +
+        '<div id="opsSrvFoot" class="ev-foot">' + serverLogFootHtml() + '</div>' +
+      '</section>';
+  }
+
+  function eventsSourceTabsHtml() {
+    var src = st.events.source === 'server' ? 'server' : 'events';
+    var sl = st.events.server;
+    var slCount = sl.loaded ? String(sl.lines.length) : (sl.loading ? '…' : '—');
+    return '<div class="tabs ev-src-tabs" id="evSrcTabs" role="tablist" aria-label="Log source">' +
+      '<button class="tab" type="button" role="tab" id="evs-tab-events" data-ops-action="ev-source" data-source="events" aria-selected="' + (src === 'events') + '" aria-controls="evSrcPanel" tabindex="' + (src === 'events' ? '0' : '-1') + '">Events<span class="n" id="evSrcCount-events">' + eventsList().length + '</span></button>' +
+      '<button class="tab" type="button" role="tab" id="evs-tab-server" data-ops-action="ev-source" data-source="server" aria-selected="' + (src === 'server') + '" aria-controls="evSrcPanel" tabindex="' + (src === 'server' ? '0' : '-1') + '">Server log<span class="n" id="evSrcCount-server">' + esc(slCount) + '</span></button>' +
+    '</div>';
+  }
+
+  function eventsBusPanelHtml() {
     var chips = '<div class="chips" id="opsEvChips" role="group" aria-label="Filter by topic">' + eventChipsHtml() + '</div>';
     var search =
       '<label class="search ev-search">' + ic('search') +
@@ -1679,19 +1870,44 @@
       '</div>';
     var head =
       '<div class="ev-head ev-head-full" aria-hidden="true"><span>Time</span><span>Topic</span><span>Event</span><span class="hide-sm">Summary</span><span></span></div>';
-    return '<div class="view-inner view-enter">' + filterbar +
+    return filterbar +
       '<section class="block" aria-label="Event ledger">' + head +
         '<div id="opsEvList">' + eventsListHtml() + '</div>' +
-        '<div id="opsEvFoot">' + eventsFootHtml() + '</div>' +
-      '</section></div>';
+        '<div id="opsEvFoot" class="ev-foot">' + eventsFootHtml() + '</div>' +
+      '</section>';
+  }
+
+  function eventsHtml() {
+    var src = st.events.source === 'server' ? 'server' : 'events';
+    return '<div class="view-inner view-enter ops-events">' + eventsSourceTabsHtml() +
+      '<div class="ev-src-panel" id="evSrcPanel" role="tabpanel" aria-labelledby="evs-tab-' + src + '">' +
+        (src === 'server' ? serverLogPanelHtml() : eventsBusPanelHtml()) +
+      '</div></div>';
+  }
+
+  function ensureEventsHistoryLoaded() {
+    if (!BH.events || typeof BH.events.loadHistory !== 'function') return;
+    var ev = BH.events;
+    if (!ev.historyLoaded && !ev.historyLoading && !ev.historyError && !ev.historyAttempted) {
+      try { ev.loadHistory(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function ensureServerLogLoaded() {
+    var sl = st.events.server;
+    if (sl.loaded || sl.loading || sl.error) return;
+    loadServerLog({ reset: false });
   }
 
   function renderEvents() {
     if (!isTabAlive('events')) return;
+    if (st.events.source !== 'server' && st.events.source !== 'events') st.events.source = 'events';
     var host = document.getElementById('opsContent');
     if (!host) return;
     host.innerHTML = eventsHtml();
     updateOpsBarMarks();
+    if (st.events.source === 'server') ensureServerLogLoaded();
+    else ensureEventsHistoryLoaded();
   }
 
   function updateEventChips() {
@@ -1734,17 +1950,276 @@
     }
   }
 
+  function updateEventsSourceTabs() {
+    var el = document.getElementById('evSrcTabs');
+    if (!el) return;
+    var src = st.events.source === 'server' ? 'server' : 'events';
+    var c1 = document.getElementById('evSrcCount-events');
+    if (c1) c1.textContent = String(eventsList().length);
+    var sl = st.events.server;
+    var c2 = document.getElementById('evSrcCount-server');
+    if (c2) c2.textContent = sl.loaded ? String(sl.lines.length) : (sl.loading ? '…' : '—');
+    var tabs = el.querySelectorAll('.tab');
+    for (var i = 0; i < tabs.length; i++) {
+      var on = tabs[i].getAttribute('data-source') === src;
+      tabs[i].setAttribute('aria-selected', String(on));
+      tabs[i].setAttribute('tabindex', on ? '0' : '-1');
+    }
+  }
+
   function updateEventsResults() {
     var listEl = document.getElementById('opsEvList');
     var footEl = document.getElementById('opsEvFoot');
     if (listEl) listEl.innerHTML = eventsListHtml();
     if (footEl) footEl.innerHTML = eventsFootHtml();
+    updateEventsSourceTabs();
+  }
+
+  function updateServerLogChips() {
+    var el = document.getElementById('opsSrvChips');
+    if (!el) return;
+    var active = document.activeElement;
+    var focusedLevel = null;
+    if (active && el.contains(active) && active.getAttribute && active.getAttribute('data-level') != null) {
+      focusedLevel = active.getAttribute('data-level');
+    }
+    el.innerHTML = serverLogChipsHtml();
+    if (focusedLevel != null) {
+      var buttons = el.querySelectorAll('[data-ops-action="srv-level"]');
+      for (var i = 0; i < buttons.length; i++) {
+        if (buttons[i].getAttribute('data-level') === focusedLevel) {
+          try { buttons[i].focus({ preventScroll: true }); } catch (e) { buttons[i].focus(); }
+          break;
+        }
+      }
+    }
+  }
+
+  function updateServerLogResults() {
+    var listEl = document.getElementById('opsSrvList');
+    var footEl = document.getElementById('opsSrvFoot');
+    if (listEl) listEl.innerHTML = serverLogListHtml();
+    if (footEl) footEl.innerHTML = serverLogFootHtml();
+    updateEventsSourceTabs();
+  }
+
+  function focusEventsSourceTab(source) {
+    var el = document.getElementById('evs-tab-' + source);
+    if (el && typeof el.focus === 'function') {
+      try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
+    }
+  }
+
+  function switchEventsSource(source, focus) {
+    var next = source === 'server' ? 'server' : 'events';
+    if (st.events.source === next) {
+      if (focus) focusEventsSourceTab(next);
+      return;
+    }
+    st.events.source = next;
+    renderEvents();
+    if (focus) focusEventsSourceTab(next);
+  }
+
+  async function loadOlderEventsAction(btn) {
+    if (!BH.events || typeof BH.events.loadOlder !== 'function') return;
+    if (btn) btn.disabled = true;
+    var res = await BH.events.loadOlder();
+    if (res && res.ok === false && res.error) toast('Could not load older events: ' + res.error, 'err');
+    if (st.active && st.tab === 'events' && st.events.source !== 'server') {
+      var b = document.querySelector('#opsEvFoot [data-ops-action="ev-load-older"]');
+      if (b && typeof b.focus === 'function') {
+        try { b.focus({ preventScroll: true }); } catch (e) {}
+      }
+    }
+  }
+
+  async function retryEventsHistory() {
+    if (!BH.events || typeof BH.events.loadHistory !== 'function') return;
+    if (BH.events.historyLoading) return;
+    var res = await BH.events.loadHistory();
+    if (res && res.ok === false && res.error) toast('Could not load event history: ' + res.error, 'err');
+  }
+
+  /* ---------- Server log loading ---------- */
+
+  function appendServerLines(rawLines) {
+    var sl = st.events.server;
+    if (!(sl._seen instanceof Set)) sl._seen = new Set(sl.lines.map(serverLineSig));
+    var added = 0;
+    for (var i = 0; i < rawLines.length; i++) {
+      var line = normalizeServerLine(rawLines[i]);
+      if (!line) continue;
+      var sig = serverLineSig(line);
+      if (sl._seen.has(sig)) continue;
+      sl._seen.add(sig);
+      sl.lines.push(line);
+      added++;
+    }
+    return added;
+  }
+
+  async function loadServerLog(opts) {
+    opts = opts || {};
+    var sl = st.events.server;
+    if (sl.loading) return;
+    if (opts.reset) {
+      sl.req += 1;
+      sl.loaded = false;
+      sl.error = '';
+      sl.lines = [];
+      sl.hasMore = false;
+      sl.nextCursor = null;
+      sl.reachedBeginning = false;
+      sl.loadingOlder = false;
+      sl.olderError = '';
+      sl.open.clear();
+      sl._seen = new Set();
+    }
+    sl.loading = true;
+    sl.error = '';
+    sl.req += 1;
+    var seq = sl.req;
+    if (st.active && st.tab === 'events' && st.events.source === 'server') renderEvents();
+    else updateEventsSourceTabs();
+    var since = Date.now() - 24 * 60 * 60 * 1000;
+    var url = '/api/core/logs/server?since=' + encodeURIComponent(String(since)) + '&limit=1000';
+    var res = await apiCall('GET', url);
+    if (seq !== sl.req) return;
+    sl.loading = false;
+    if (!res || !res.ok) {
+      sl.loaded = false;
+      sl.error = (res && res.error) ? String(res.error) : 'Could not load the server log.';
+      if (st.active && st.tab === 'events' && st.events.source === 'server') renderEvents();
+      else updateEventsSourceTabs();
+      return;
+    }
+    var data = (res.data && typeof res.data === 'object') ? res.data : {};
+    var rawLines = Array.isArray(data.lines) ? data.lines : [];
+    var lines = [];
+    for (var i = 0; i < rawLines.length; i++) {
+      var line = normalizeServerLine(rawLines[i]);
+      if (line) lines.push(line);
+    }
+    sl.lines = lines;
+    sl._seen = new Set(lines.map(serverLineSig));
+    sl.hasMore = !!data.has_more;
+    sl.nextCursor = data.next_cursor !== undefined && data.next_cursor !== null && data.next_cursor !== ''
+      ? String(data.next_cursor)
+      : null;
+    sl.reachedBeginning = false;
+    sl.loaded = true;
+    sl.error = '';
+    sl.loadingOlder = false;
+    sl.olderError = '';
+    if (st.active && st.tab === 'events' && st.events.source === 'server') renderEvents();
+    else updateEventsSourceTabs();
+  }
+
+  async function loadOlderServerLog() {
+    var sl = st.events.server;
+    if (!sl.loaded || sl.loading || sl.loadingOlder || sl.reachedBeginning) return;
+    sl.loadingOlder = true;
+    sl.olderError = '';
+    var req = sl.req;
+    if (st.active && st.tab === 'events' && st.events.source === 'server') renderEvents();
+    var url;
+    if (sl.nextCursor) {
+      url = '/api/core/logs/server?before=' + encodeURIComponent(sl.nextCursor) + '&limit=500';
+    } else {
+      url = '/api/core/logs/server?limit=1000';
+    }
+    var res = await apiCall('GET', url);
+    if (req !== sl.req) return;
+    sl.loadingOlder = false;
+    if (!res || !res.ok) {
+      sl.olderError = (res && res.error) ? String(res.error) : 'Could not load older log lines.';
+      if (st.active && st.tab === 'events' && st.events.source === 'server') renderEvents();
+      return;
+    }
+    var data = (res.data && typeof res.data === 'object') ? res.data : {};
+    var rawLines = Array.isArray(data.lines) ? data.lines : [];
+    appendServerLines(rawLines);
+    sl.hasMore = !!data.has_more;
+    sl.nextCursor = data.next_cursor !== undefined && data.next_cursor !== null && data.next_cursor !== ''
+      ? String(data.next_cursor)
+      : null;
+    if (!sl.hasMore) sl.reachedBeginning = true;
+    if (sl.hasMore && !sl.nextCursor) {
+      sl.hasMore = false;
+      sl.reachedBeginning = true;
+    }
+    if (st.active && st.tab === 'events' && st.events.source === 'server') renderEvents();
+    else updateEventsSourceTabs();
+  }
+
+  function setServerLevel(level) {
+    var sl = st.events.server;
+    sl.level = level || 'all';
+    updateServerLogChips();
+    updateServerLogResults();
+    var el = document.getElementById('opsSrvChips');
+    if (!el) return;
+    var buttons = el.querySelectorAll('[data-ops-action="srv-level"]');
+    for (var i = 0; i < buttons.length; i++) {
+      if (buttons[i].getAttribute('data-level') === sl.level) {
+        try { buttons[i].focus({ preventScroll: true }); } catch (e) { buttons[i].focus(); }
+        break;
+      }
+    }
+  }
+
+  function clearServerFilters() {
+    var sl = st.events.server;
+    sl.level = 'all';
+    sl.search = '';
+    var inp = document.getElementById('srvSearch');
+    if (inp) inp.value = '';
+    updateServerLogChips();
+    updateServerLogResults();
+    if (inp) { try { inp.focus({ preventScroll: true }); } catch (e) {} }
+  }
+
+  function toggleServerLine(key) {
+    if (!key) return;
+    var sl = st.events.server;
+    if (sl.open.has(key)) sl.open.delete(key);
+    else sl.open.add(key);
+    var listEl = document.getElementById('opsSrvList');
+    if (!listEl) return;
+    listEl.innerHTML = serverLogListHtml();
+    var btns = listEl.querySelectorAll('[data-ops-action="sl-toggle"]');
+    for (var i = 0; i < btns.length; i++) {
+      if (btns[i].getAttribute('data-key') === key) {
+        try { btns[i].focus({ preventScroll: true }); } catch (e) { try { btns[i].focus(); } catch (e2) {} }
+        break;
+      }
+    }
+  }
+
+  function findServerLine(key) {
+    var lines = st.events.server.lines;
+    for (var i = 0; i < lines.length; i++) {
+      if (lines[i].key === key) return lines[i];
+    }
+    return null;
+  }
+
+  async function copyServerLine(key) {
+    var line = findServerLine(key);
+    if (!line) return;
+    var text = line.raw || line.message || '';
+    if (!text) return;
+    var ok = await copyText(text);
+    if (!ok) toast('Could not copy log line', 'err');
   }
 
   function onEventsStoreChange() {
     if (!st.active) return;
     updateOpsBarMarks();
     if (st.tab !== 'events') return;
+    updateEventsSourceTabs();
+    if (st.events.source === 'server') return;
     updateEventsLiveControls();
     updateEventChips();
     updateEventsResults();
@@ -1824,6 +2299,7 @@
     var req = s.req;
     var seq = st.seq;
     if (isTabAlive('security')) renderSecurity();
+    else if (isTabAlive('users')) renderUsersGroups();
 
     var pClients = apiCall('GET', '/api/filesync/known-clients');
     var pUsers = apiCall('GET', '/api/core/users');
@@ -1878,6 +2354,7 @@
     s.loading = false;
 
     if (st.seq === seq && isTabAlive('security')) renderSecurity();
+    else if (st.seq === seq && isTabAlive('users')) renderUsersGroups();
     updateOpsBarMarks();
   }
 
@@ -2148,8 +2625,6 @@
   }
 
   function securityPanelHtml() {
-    if (st.secTab === 'users') return secUsersPanel();
-    if (st.secTab === 'groups') return secGroupsPanel();
     if (st.secTab === 'keys') return secKeysPanel();
     if (st.secTab === 'holds') return secHoldsPanel();
     return secClientsPanel();
@@ -2185,6 +2660,61 @@
     if (focus) focusEl('sec-tab-' + tab);
   }
 
+  /* ---------- Users & Groups tab ---------- */
+
+  function securitySurfaceAlive() {
+    return isTabAlive('security') || isTabAlive('users');
+  }
+
+  function usersGroupsCount(id) {
+    var s = st.security;
+    if (!s.loaded) return '—';
+    if (id === 'users') return s.errors.users && !s.users.length ? '!' : String(s.users.length);
+    if (id === 'groups') return s.errors.groups && !s.groups.length ? '!' : String(s.groups.length);
+    return '—';
+  }
+
+  function usersGroupsTabsHtml() {
+    var tabs = USERS_TAB_DEFS.map(function (t) {
+      var on = st.usersTab === t.id;
+      return '<button class="tab" type="button" role="tab" id="ug-tab-' + t.id + '" data-ops-action="ug-tab" data-tab="' + t.id + '" aria-selected="' + on + '" aria-controls="ugpanel" tabindex="' + (on ? '0' : '-1') + '">' +
+        esc(t.label) + '<span class="n">' + esc(usersGroupsCount(t.id)) + '</span></button>';
+    }).join('');
+    return '<div class="tabs" id="ugTabs" role="tablist" aria-label="Users and groups sections">' + tabs + '</div>';
+  }
+
+  function usersGroupsPanelHtml() {
+    if (st.usersTab === 'groups') return secGroupsPanel();
+    return secUsersPanel();
+  }
+
+  function usersGroupsHtml() {
+    var s = st.security;
+    var panel;
+    if (!s.loaded) {
+      panel = s.loading ? emptyHtml('refresh', 'Loading users and groups…') : emptyHtml('users', 'Users and groups unavailable.');
+    } else {
+      panel = usersGroupsPanelHtml();
+    }
+    return '<div class="view-inner view-enter ug-view">' + usersGroupsTabsHtml() +
+      '<div class="sec-panel ug-panel" role="tabpanel" id="ugpanel" aria-labelledby="ug-tab-' + st.usersTab + '">' + panel + '</div></div>';
+  }
+
+  function renderUsersGroups() {
+    if (!isTabAlive('users')) return;
+    var host = document.getElementById('opsContent');
+    if (!host) return;
+    host.innerHTML = usersGroupsHtml();
+    updateOpsBarMarks();
+  }
+
+  function selectUsersTab(tab, focus) {
+    if (USERS_TAB_IDS.indexOf(tab) === -1) return;
+    st.usersTab = tab;
+    renderUsersGroups();
+    if (focus) focusEl('ug-tab-' + tab);
+  }
+
   /* ---------- Security actions ---------- */
 
   async function userDeleteOp(username, btn) {
@@ -2206,7 +2736,7 @@
     if (!res || res.skipped) return;
     if (res.ok) {
       toast('User ' + username + ' deleted');
-      if (isTabAlive('security')) await loadSecurity();
+      if (securitySurfaceAlive()) await loadSecurity();
     } else {
       toast(res.error, 'err');
     }
@@ -2228,7 +2758,7 @@
     if (!res || res.skipped) return;
     if (res.ok) {
       toast('Group ' + name + ' deleted');
-      if (isTabAlive('security')) await loadSecurity();
+      if (securitySurfaceAlive()) await loadSecurity();
     } else {
       toast(res.error, 'err');
     }
@@ -2249,7 +2779,7 @@
     if (!res || res.skipped) return;
     if (res.ok) {
       toast('Removed ' + user + ' from ' + group);
-      if (isTabAlive('security')) await loadSecurity();
+      if (securitySurfaceAlive()) await loadSecurity();
     } else {
       toast(res.error, 'err');
     }
@@ -2274,7 +2804,7 @@
     if (!res || res.skipped) return;
     if (res.ok) {
       toast('API key ' + name + (expired ? ' removed' : ' revoked'));
-      if (isTabAlive('security')) await loadSecurity();
+      if (securitySurfaceAlive()) await loadSecurity();
     } else {
       toast(res.error, 'err');
     }
@@ -2340,7 +2870,7 @@
     }
     closeOpsModal();
     toast('User ' + username + ' added');
-    if (isTabAlive('security')) await loadSecurity();
+    if (securitySurfaceAlive()) await loadSecurity();
   }
 
   function openUserEditModal(username) {
@@ -2397,7 +2927,7 @@
     }
     closeOpsModal();
     toast('User ' + username + ' updated');
-    if (isTabAlive('security')) await loadSecurity();
+    if (securitySurfaceAlive()) await loadSecurity();
   }
 
   function openGroupAddModal() {
@@ -2453,7 +2983,7 @@
     }
     closeOpsModal();
     toast('Group ' + name + ' created');
-    if (isTabAlive('security')) await loadSecurity();
+    if (securitySurfaceAlive()) await loadSecurity();
   }
 
   function openGroupAddMemberModal(groupName) {
@@ -2514,7 +3044,7 @@
     }
     closeOpsModal();
     toast('Added ' + username + ' to ' + groupName);
-    if (isTabAlive('security')) await loadSecurity();
+    if (securitySurfaceAlive()) await loadSecurity();
   }
 
   function openApiKeyAddModal() {
@@ -2599,7 +3129,7 @@
     closeOpsModal();
     openApiKeyOnceModal(rawKey, note);
     toast('API key ' + name + ' created');
-    if (isTabAlive('security')) await loadSecurity();
+    if (securitySurfaceAlive()) await loadSecurity();
   }
 
   async function copyNewApiKey() {
@@ -2945,7 +3475,6 @@
     }
     if (scope === 'filebrowser') {
       return {
-        root: cfg.root != null ? String(cfg.root) : '',
         max_upload_mb: cfg.max_upload_mb != null ? String(cfg.max_upload_mb) : '200',
         allow_delete: typeof cfg.allow_delete === 'boolean' ? cfg.allow_delete : true
       };
@@ -2992,7 +3521,6 @@
     }
     if (scope === 'filebrowser') {
       return {
-        root: trim(d.root),
         max_upload_mb: trim(d.max_upload_mb),
         allow_delete: !!d.allow_delete
       };
@@ -3062,12 +3590,8 @@
       if (!isWholeNumber(d.trash_expiry_days) || Number(trim(d.trash_expiry_days)) < 0) e.trash_expiry_days = 'Enter a whole number of days (0 or more).';
       if (!isPositiveWhole(d.full_scan_interval_secs)) e.full_scan_interval_secs = 'Enter a whole number of seconds greater than 0.';
     } else if (scope === 'filebrowser') {
-      var root = trim(d.root);
-      if (root) {
-        if (root.charAt(0) !== '/') e.root = 'Root must be an absolute path starting with /.';
-        else if (CONTROL_RE.test(root)) e.root = 'Root must not contain control characters or newlines.';
-      } else if (!liveShares.length) {
-        e.root = 'Root directory is required because no shares are configured. Set an absolute path or configure a FileSync server share first.';
+      if (!liveShares.length) {
+        e.shares = 'File Browser serves configured shares. Add at least one server share in FileSync first.';
       }
       if (!isPositiveWhole(d.max_upload_mb)) e.max_upload_mb = 'Enter a whole number greater than 0.';
     } else if (scope === 'notes') {
@@ -3124,14 +3648,14 @@
     if (scope === 'filesync' && field === 'mode') {
       return 'Server mode serves the framework shares listed below. Client mode ignores them and syncs the client bindings below to a remote server.';
     }
-    if (scope === 'filebrowser' && field === 'root') {
+    if (scope === 'filebrowser' && field === 'shares') {
       if (shareList.length) {
         var names = shareList.slice(0, 5).map(function (sh) { return str(sh.name || sh.id); }).filter(Boolean);
-        return 'Optional while shares exist — leave empty to expose the configured shares: <code>' +
+        return 'File Browser serves the framework shares configured in FileSync: <code>' +
           esc(names.join(', ')) + (shareList.length > 5 ? ', …' : '') +
-          '</code>. A non-empty root must be an absolute path.';
+          '</code>. Manage shares from the FileSync scope.';
       }
-      return 'Root directory is required because no shares are configured. Set an absolute path, or add a share under FileSync server shares first.';
+      return 'No shares configured. Add at least one server share in FileSync first — File Browser serves shares only.';
     }
     if (scope === 'notes' && field === 'storage_mode') {
       return trim(d.storage_mode) === 'share'
@@ -3323,8 +3847,8 @@
       if (isWholeNumber(norm.trash_expiry_days)) knownObj.trash_expiry_days = Number(norm.trash_expiry_days);
       if (isPositiveWhole(norm.full_scan_interval_secs)) knownObj.full_scan_interval_secs = Number(norm.full_scan_interval_secs);
     } else if (scope === 'filebrowser') {
+      // Keep legacy 'root' in knownKeys so old config values are dropped on save.
       knownKeys = ['root', 'max_upload_mb', 'allow_delete'];
-      if (norm.root) knownObj.root = norm.root;
       if (isPositiveWhole(norm.max_upload_mb)) knownObj.max_upload_mb = Number(norm.max_upload_mb);
       knownObj.allow_delete = !!norm.allow_delete;
     } else if (scope === 'notes') {
@@ -3523,7 +4047,8 @@
         normalizeNotesSettingsShareRefs();
       }
       if (!st.settings.saving && st.settings.scopes[st.settings.scope] && st.settings.scopes[st.settings.scope].loaded) {
-        refreshSettingsUI();
+        if (st.settings.scope === 'filebrowser') renderSettings();
+        else refreshSettingsUI();
       }
     } else if (st.seq === seq) {
       // Keep cached scope metadata coherent for the next Settings visit.
@@ -3822,6 +4347,13 @@
       row = row || {};
       if (row.existing) {
         var removed = !!row.removed;
+        var rowActs = '';
+        if (kind === 'set' && row.id && !removed) {
+          rowActs += '<button class="btn btn-secondary sm" type="button" ' + actionAttr + '="share-access" data-share="' + esc(row.id) + '" title="Manage local access for this share">' + ic('users') + 'Access</button>';
+        }
+        rowActs += removed
+          ? '<button class="btn btn-secondary sm" type="button" ' + actionAttr + '="fs-share-restore" data-index="' + i + '">Undo</button>'
+          : '<button class="btn btn-ghost sm danger" type="button" ' + actionAttr + '="fs-share-remove" data-index="' + i + '">Remove</button>';
         return '<div class="bh-fs-share-row' + (removed ? ' is-removed' : '') + '" data-fs-server-row="' + i + '">' +
           '<div class="bh-fs-existing">' +
             '<div class="bh-fs-existing-main">' +
@@ -3832,9 +4364,7 @@
               '</div>' +
               '<span class="bh-fs-existing-meta">' + esc(row.path || '') + '</span>' +
             '</div>' +
-            (removed
-              ? '<button class="btn btn-secondary sm" type="button" ' + actionAttr + '="fs-share-restore" data-index="' + i + '">Undo</button>'
-              : '<button class="btn btn-ghost sm danger" type="button" ' + actionAttr + '="fs-share-remove" data-index="' + i + '">Remove</button>') +
+            '<div class="bh-fs-existing-acts">' + rowActs + '</div>' +
           '</div>' +
           '<p class="set-err" role="alert" data-fs-err-key="server_shares.' + i + '.name" hidden></p>' +
           '<p class="set-err" role="alert" data-fs-err-key="server_shares.' + i + '.path" hidden></p>' +
@@ -4151,7 +4681,25 @@
       var sw = '<button class="set-switch" type="button" role="switch" id="' + esc(swIds.ctrl) + '" ' + actionAttr + '="' + esc(toggleAction) + '" data-field="allow_delete" aria-checked="' + (d.allow_delete ? 'true' : 'false') + '" aria-labelledby="' + esc(swIds.label) + '" aria-describedby="' + esc(swIds.help) + '">' +
         '<span class="set-switch-track" aria-hidden="true"><span class="set-switch-thumb"></span></span>' +
         '<span class="set-switch-text">' + (d.allow_delete ? 'On' : 'Off') + '</span></button>';
-      return sRow('filebrowser', 'root', 'root', help('root'), sInput('filebrowser', 'root', d.root, { placeholder: '/srv/bytehive/data' }, ctx), { ctrlCls: 'is-mid' }, ctx) +
+      var fbShareList = Array.isArray(shareList) ? shareList : [];
+      var fbNames = fbShareList.map(function (sh) { return str(sh && (sh.name || sh.id)); }).filter(Boolean);
+      var fbPills = fbNames.length
+        ? fbNames.map(function (n) { return '<span class="gpill">' + esc(n) + '</span>'; }).join('')
+        : '<span class="dex">No shares configured</span>';
+      var fbShareIds = idsFor('shares');
+      var fbIsWiz = !!(ctx && ctx.idp === 'wiz');
+      var fbRowId = fbIsWiz ? 'wiz-filebrowser-shares' : 'set-filebrowser-shares-row';
+      var fbShareRow = '<div class="set-row" id="' + esc(fbRowId) + '" tabindex="-1" ' + ((ctx && ctx.rowAttr) || 'data-set-row') + '="shares">' +
+        '<div class="set-label"><div class="set-key-row"><span class="set-key mono" id="' + esc(fbShareIds.label) + '">shares</span></div>' +
+          '<p class="set-help" id="' + esc(fbShareIds.help) + '">' + help('shares') + '</p></div>' +
+        '<div class="set-control"><div class="bh-ops-inline" style="gap:5px">' + fbPills +
+          (fbIsWiz
+            ? '<button class="link" type="button" data-wiz-action="refresh-shares">Reload shares</button>'
+            : (fbShareList.length ? '' : '<button class="btn btn-secondary sm" type="button" data-ops-action="settings-scope" data-scope="filesync">Open FileSync settings</button>')) +
+        '</div>' +
+        '<p class="set-err" id="' + esc(fbShareIds.err) + '" role="alert" hidden></p></div>' +
+      '</div>';
+      return fbShareRow +
         sRow('filebrowser', 'max_upload_mb', 'max_upload_mb', help('max_upload_mb'), sInput('filebrowser', 'max_upload_mb', d.max_upload_mb, { type: 'number', min: 1, step: 1, inputmode: 'numeric' }, ctx), { ctrlCls: 'is-narrow' }, ctx) +
         sRow('filebrowser', 'allow_delete', 'allow_delete', help('allow_delete'), sw, { labelledBy: swIds.label }, ctx);
     }
@@ -4704,7 +5252,7 @@
 
   var WIZ_APP_TIPS = {
     filesync: 'Server mode serves the framework shares you configure below. Client mode syncs local folders to a remote ByteHive FileSync server.',
-    filebrowser: 'Root is optional when shares exist; otherwise it needs an existing absolute folder path such as /srv/bytehive/files.',
+    filebrowser: 'File Browser serves the shares configured in FileSync. Add at least one server share first; public links and local access are managed per folder in Files.',
     notes: 'Cloud mode stores notes on the server and works immediately. Share-backed mode stores notes inside a configured share.'
   };
 
@@ -4732,6 +5280,7 @@
     '.bh-fs-check .cb{margin-top:5px}' +
     '.bh-fs-rowbtn{align-self:end;margin-bottom:1px}' +
     '.bh-fs-existing{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;min-width:0}' +
+    '.bh-fs-existing-acts{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;flex:none}' +
     '.bh-fs-existing-main{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1}' +
     '.bh-fs-existing-name{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}' +
     '.bh-fs-existing-name b{font:600 12px/1.25 var(--mono);color:var(--t1);word-break:break-word}' +
@@ -4855,6 +5404,7 @@
 
   var wiz = {
     open: false,
+    _sharesPromise: null,
     launching: false,
     listenerBound: false,
     mode: '',
@@ -4958,9 +5508,9 @@
       var shares = wiz.shares || [];
       if (shares.length) {
         var names = shares.slice(0, 5).map(function (sh) { return str(sh.name || sh.id); }).filter(Boolean);
-        return 'Root is optional — leave it empty to expose the configured shares: ' + names.join(', ') + (shares.length > 5 ? ', …' : '') + '. Set a root only to expose a different absolute folder.';
+        return 'Serves the configured shares: ' + names.join(', ') + (shares.length > 5 ? ', …' : '') + '. Add or adopt shares in the FileSync step.';
       }
-      return 'Needs an existing absolute folder path on this server, such as /srv/bytehive/files, or add a server share in FileSync first.';
+      return 'Needs at least one configured share. Add a server share in the FileSync step before setting up File Browser.';
     }
     return WIZ_APP_TIPS[scope] || '';
   }
@@ -5031,6 +5581,7 @@
     wiz.serverLoadError = [wiz.sharesErr, wiz.spacesErr].filter(Boolean).join(' · ');
     wiz.serverShares = serverRowsFromShares(wiz.shares);
     normalizeShareSelectionInDraft('notes', wiz.drafts.notes, wiz.shares);
+    wiz._sharesPromise = null;
     if (mode === 'app' && scope) {
       var info = wiz.apps[scope];
       wiz.selected[scope] = true;
@@ -5334,6 +5885,12 @@
       } else if (!(wiz.shares || []).length) {
         sharesNote = '<div class="wiz-note">' + ic('info') + '<span>No shares exist yet. Cloud mode works without one; add a server share in FileSync to use Share-backed notes.</span></div>';
       }
+    } else if (scope === 'filebrowser') {
+      if (wiz.sharesErr) {
+        sharesNote = '<div class="wiz-note warn" role="alert">' + ic('alert') + '<span>Could not load shares: ' + esc(wiz.sharesErr) + ' Add shares from the FileSync step, then reload.</span></div>';
+      } else if (!(wiz.shares || []).length) {
+        sharesNote = '<div class="wiz-note warn" role="alert">' + ic('alert') + '<span>File Browser serves configured shares. Go back to the FileSync step (or enable FileSync in Apps) and add at least one server share first, or skip File Browser in setup.</span></div>';
+      }
     }
     return '<div class="wiz-body">' +
       alert +
@@ -5388,14 +5945,9 @@
     }
     if (scope === 'filebrowser') {
       var shares = wiz.shares || [];
-      var rootFact = d.root;
-      if (!rootFact) {
-        rootFact = shares.length
-          ? 'Optional — exposes shares: ' + shares.map(function (s) { return str(s.name || s.id); }).filter(Boolean).join(', ')
-          : '(required — no shares configured)';
-      }
+      var names = shares.map(function (s) { return str(s.name || s.id); }).filter(Boolean);
       return [
-        ['root', rootFact],
+        ['shares', names.length ? names.join(', ') : '(none — add a share in FileSync first)'],
         ['max_upload_mb', d.max_upload_mb + ' MiB'],
         ['allow_delete', d.allow_delete ? 'On' : 'Off']
       ];
@@ -5808,7 +6360,34 @@
     refreshWizardUI();
   }
 
-  function wizNext() {
+  async function wizRefreshLiveShares() {
+    if (!wiz.open) return false;
+    if (wiz._sharesPromise) return wiz._sharesPromise;
+    var session = wiz.session;
+    var p = (async function () {
+      var res = await apiCall('GET', '/api/core/shares');
+      if (!wiz.open || session !== wiz.session) return false;
+      if (res && res.ok && res.data) {
+        wiz.shares = normalizeLiveShares(res.data.shares);
+        wiz.sharesErr = '';
+        wiz.serverLoadError = '';
+        normalizeShareSelectionInDraft('notes', wiz.drafts.notes, wiz.shares);
+      } else {
+        wiz.sharesErr = (res && res.error) ? String(res.error) : 'Could not load shares.';
+      }
+      wiz._sharesPromise = null;
+      renderWizard();
+      var reload = document.querySelector('#wizRoot [data-wiz-action="refresh-shares"]');
+      if (reload && typeof reload.focus === 'function') {
+        try { reload.focus({ preventScroll: true }); } catch (e) {}
+      }
+      return !!(res && res.ok);
+    })();
+    wiz._sharesPromise = p;
+    return p;
+  }
+
+  async function wizNext() {
     if (!wiz.open || wiz.busy) return;
     var step = wizCurStep();
     if (step.type === 'choose') {
@@ -5817,10 +6396,15 @@
       return;
     }
     if (step.type === 'app') {
+      if (step.scope === 'filebrowser') {
+        await wizRefreshLiveShares();
+        if (!wiz.open || wiz.busy) return;
+      }
       var errors = wizValidateDraft(step.scope, wiz.drafts[step.scope] || {});
       if (Object.keys(errors).length) {
         refreshWizardUI();
         wizFocusFirstInvalid(step.scope);
+        if (step.scope === 'filebrowser' && errors.shares) toast(errors.shares, 'warn');
         return;
       }
       if (wiz.mode === 'onboarding') {
@@ -6149,6 +6733,10 @@
   async function wizApplyApp() {
     if (!wiz.open || wiz.mode !== 'app' || wiz.busy) return;
     var scope = wiz.scope;
+    if (scope === 'filebrowser') {
+      await wizRefreshLiveShares();
+      if (!wiz.open || wiz.busy) return;
+    }
     var errors = wizValidateDraft(scope, wiz.drafts[scope] || {});
     if (Object.keys(errors).length) {
       refreshWizardUI();
@@ -6243,6 +6831,10 @@
   async function wizFinishOnboarding() {
     if (!wiz.open || wiz.mode !== 'onboarding' || wiz.busy) return;
     var selected = wizEnabledScopes();
+    if (selected.indexOf('filebrowser') !== -1) {
+      await wizRefreshLiveShares();
+      if (!wiz.open || wiz.busy) return;
+    }
     for (var v = 0; v < selected.length; v++) {
       var vErrs = wizValidateDraft(selected[v], wiz.drafts[selected[v]] || {});
       if (Object.keys(vErrs).length) {
@@ -6323,6 +6915,11 @@
       case 'apply': e.preventDefault(); wizApplyApp(); break;
       case 'storage': e.preventDefault(); wizSetStorageValue(el.getAttribute('data-value') || ''); break;
       case 'toggle': e.preventDefault(); wizToggleAllowDelete(); break;
+      case 'refresh-shares': {
+        e.preventDefault();
+        if (wizCurrentFormScope() === 'filebrowser') wizRefreshLiveShares();
+        break;
+      }
       case 'fs-base-add':
       case 'fs-base-remove':
       case 'fs-share-add':
@@ -6397,6 +6994,368 @@
   }
 
   /* ==========================================================================
+     Local access modal (Settings > FileSync share rows)
+     ========================================================================== */
+  function findSettingsShareById(id) {
+    var list = Array.isArray(st.settings.shares) ? st.settings.shares : [];
+    for (var i = 0; i < list.length; i++) {
+      if (!list[i]) continue;
+      if (str(list[i].id) === str(id) || str(list[i].share_id) === str(id)) return list[i];
+    }
+    return null;
+  }
+
+  function normGrantPrefix(v) {
+    return str(v).replace(/^\/+|\/+$/g, '');
+  }
+
+  function grantPrincipalTypeLabel(pt) {
+    return str(pt).toLowerCase() === 'group' ? 'group' : 'user';
+  }
+
+  function grantRoleLabel(role) {
+    var r = str(role).toLowerCase();
+    if (r === 'editor') return 'Editor';
+    if (r === 'viewer') return 'Viewer';
+    if (r === 'none') return 'None';
+    return r ? r.charAt(0).toUpperCase() + r.slice(1) : '—';
+  }
+
+  function grantRoleHelp(role) {
+    var r = str(role).toLowerCase();
+    if (r === 'editor') return 'read & write';
+    if (r === 'viewer') return 'read only';
+    return 'no access';
+  }
+
+  function validateGrantPrefixInput(raw) {
+    var s = trim(raw);
+    if (!s) return { ok: true, prefix: '', error: '' };
+    if (CONTROL_RE.test(s) || s.indexOf('\0') !== -1) return { ok: false, prefix: '', error: 'Folder prefix must not contain control characters.' };
+    if (s.charAt(0) === '/') return { ok: false, prefix: '', error: 'Enter a relative folder path (no leading /).' };
+    var parts = s.split('/');
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var p = parts[i];
+      if (!p || p === '.') continue;
+      if (p === '..') return { ok: false, prefix: '', error: 'Folder prefix must not contain "..".' };
+      if (p === '.bh_filesync') return { ok: false, prefix: '', error: 'Folder prefix must not reference .bh_filesync.' };
+      out.push(p);
+    }
+    return { ok: true, prefix: out.join('/'), error: '' };
+  }
+
+  function grantPrincipalOptionsHtml(ctx) {
+    var users = (ctx.principals && Array.isArray(ctx.principals.users)) ? ctx.principals.users : [];
+    var groups = (ctx.principals && Array.isArray(ctx.principals.groups)) ? ctx.principals.groups : [];
+    var html = '';
+    if (users.length) {
+      html += '<optgroup label="Users">';
+      users.forEach(function (u) {
+        if (!isPlainObject(u)) return;
+        var uname = str(u.username);
+        if (!uname) return;
+        var disp = str(u.display_name);
+        var label = disp && disp !== uname ? disp + ' (' + uname + ')' : (disp || uname);
+        html += '<option value="user:' + esc(uname) + '" data-ptype="user" data-principal="' + esc(uname) + '">' + esc(label) + '</option>';
+      });
+      html += '</optgroup>';
+    }
+    if (groups.length) {
+      html += '<optgroup label="Groups">';
+      groups.forEach(function (g) {
+        if (!isPlainObject(g)) return;
+        var name = str(g.name);
+        if (!name) return;
+        var desc = str(g.description);
+        if (desc.length > 42) desc = desc.slice(0, 41) + '…';
+        var label = name + (desc ? ' — ' + desc : '');
+        html += '<option value="group:' + esc(name) + '" data-ptype="group" data-principal="' + esc(name) + '">' + esc(label) + '</option>';
+      });
+      html += '</optgroup>';
+    }
+    if (!html) html = '<option value="">No users or groups available</option>';
+    return html;
+  }
+
+  function grantListHtml(ctx) {
+    if (!ctx.grantsLoaded) {
+      if (ctx.grantsLoading) return emptyHtml('refresh', 'Loading access grants…');
+      if (ctx.grantsError) {
+        return emptyHtml('alert', 'Could not load access grants.', ctx.grantsError,
+          '<button class="btn btn-secondary sm" type="button" data-ops-action="grant-retry">' + ic('refresh') + 'Retry</button>');
+      }
+      return emptyHtml('users', 'No local access grants yet.');
+    }
+    var err = ctx.grantsError ? errNoteHtml(ctx.grantsError, 'Retry', 'grant-retry') : '';
+    var grants = (Array.isArray(ctx.grants) ? ctx.grants.slice() : []).sort(function (a, b) {
+      var pa = normGrantPrefix(a && a.prefix);
+      var pb = normGrantPrefix(b && b.prefix);
+      if (pa !== pb) return pa < pb ? -1 : 1;
+      var ta = grantPrincipalTypeLabel(a && a.principal_type);
+      var tb = grantPrincipalTypeLabel(b && b.principal_type);
+      if (ta !== tb) return ta === 'group' ? -1 : 1;
+      var na = str(a && a.principal);
+      var nb = str(b && b.principal);
+      return na.localeCompare(nb);
+    });
+    if (!grants.length) {
+      return err + '<div class="attn-list">' + emptyHtml('users', 'No local access grants yet.', 'Only the share owner and admins can open this share until you add a user or group.') + '</div>';
+    }
+    var rows = grants.map(function (g) {
+      if (!g) return '';
+      var pt = grantPrincipalTypeLabel(g.principal_type);
+      var principal = str(g.principal) || '—';
+      var role = str(g.role).toLowerCase();
+      var prefix = normGrantPrefix(g.prefix);
+      var busyKey = 'grant-remove:' + ctx.shareId + ':' + pt + ':' + principal + ':' + prefix;
+      var busy = isBusy(busyKey);
+      return '<div class="sm-row">' +
+        '<span class="sm-ic">' + ic(pt === 'group' ? 'users' : 'user') + '</span>' +
+        '<div class="sm-main">' +
+          '<div class="sm-name">' + esc(principal) +
+            '<span class="pill">' + esc(pt) + '</span>' +
+            '<span class="pill' + (role === 'editor' ? ' share' : '') + '">' + esc(grantRoleLabel(role)) + '</span>' +
+          '</div>' +
+          '<div class="sm-meta">' + (prefix ? 'Folder <code>' + esc(prefix) + '</code>' : 'Whole share') + ' · ' + esc(grantRoleHelp(role)) + '</div>' +
+          '<div class="sm-acts">' +
+            '<button class="btn btn-danger sm" type="button" data-ops-action="grant-remove" data-ptype="' + esc(pt) + '" data-principal="' + esc(principal) + '" data-prefix="' + esc(prefix) + '"' + (busy ? ' disabled' : '') + '>' + ic('trash') + 'Revoke</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+    return err + '<div class="share-m">' + rows + '</div>';
+  }
+
+  function grantModalHtml(ctx) {
+    return '<div class="modal-head"><h2>Local access</h2><button class="icon-btn" type="button" data-ops-action="modal-close" aria-label="Close dialog">' + ic('x') + '</button></div>' +
+      '<div class="modal-body">' +
+        '<div>' +
+          '<p>Manage local access for <code>' + esc(ctx.shareName) + '</code>' + (ctx.sharePath ? ' <span class="mono" style="color:var(--t3);font-size:11px;overflow-wrap:anywhere">' + esc(ctx.sharePath) + '</span>' : '') + '.</p>' +
+          '<p class="hint">Viewer can read; Editor can read and write. Grants apply to this server only and do not create public links.</p>' +
+        '</div>' +
+        '<div id="opsGrantList" aria-live="polite">' + grantListHtml(ctx) + '</div>' +
+        '<form data-ops-form="share-grant-add" novalidate id="opsGrantForm" class="bh-ops-grant-form">' +
+          '<div class="bh-ops-grant-grid">' +
+            '<label class="lbl" for="opsGrantPrincipal">User or group<select class="inp set-select" id="opsGrantPrincipal" disabled><option value="">Loading users and groups…</option></select></label>' +
+            '<label class="lbl" for="opsGrantRole">Role<select class="inp set-select" id="opsGrantRole"><option value="viewer">Viewer — read only</option><option value="editor">Editor — read &amp; write</option></select></label>' +
+          '</div>' +
+          '<div id="opsGrantPrincipalsMsg" class="hint" role="status"></div>' +
+          '<label class="lbl" for="opsGrantPrefix">Folder prefix <span style="font-weight:400;letter-spacing:0;text-transform:none;color:var(--t3)">(optional)</span><input class="inp" id="opsGrantPrefix" type="text" placeholder="Whole share" autocomplete="off" spellcheck="false"></label>' +
+          '<p class="hint">Leave the prefix blank for the whole share, or enter a relative folder path such as <code>sub/folder</code>.</p>' +
+          '<p class="set-err" id="opsGrantErr" role="alert" hidden></p>' +
+        '</form>' +
+      '</div>' +
+      '<div class="modal-foot">' +
+        '<button class="btn btn-secondary" type="button" data-ops-action="modal-close">Done</button>' +
+        '<button class="btn btn-primary" type="submit" form="opsGrantForm" id="opsGrantSubmit" disabled>Grant access</button>' +
+      '</div>';
+  }
+
+  function updateGrantModalDom(ctx) {
+    if (st.grantModal !== ctx) return;
+    var listEl = document.getElementById('opsGrantList');
+    if (listEl) listEl.innerHTML = grantListHtml(ctx);
+  }
+
+  function updateGrantPrincipalsDom(ctx) {
+    if (st.grantModal !== ctx) return;
+    var sel = document.getElementById('opsGrantPrincipal');
+    var msg = document.getElementById('opsGrantPrincipalsMsg');
+    var btn = document.getElementById('opsGrantSubmit');
+    var users = (ctx.principals && Array.isArray(ctx.principals.users)) ? ctx.principals.users : [];
+    var groups = (ctx.principals && Array.isArray(ctx.principals.groups)) ? ctx.principals.groups : [];
+    var hasAny = !ctx.principalsLoading && !ctx.principalsError && (users.length > 0 || groups.length > 0);
+    if (sel) {
+      if (ctx.principalsLoading) {
+        sel.innerHTML = '<option value="">Loading users and groups…</option>';
+        sel.disabled = true;
+      } else if (ctx.principalsError) {
+        sel.innerHTML = '<option value="">Users and groups unavailable</option>';
+        sel.disabled = true;
+      } else {
+        var prev = sel.value;
+        sel.innerHTML = grantPrincipalOptionsHtml(ctx);
+        sel.disabled = !hasAny;
+        if (prev) {
+          var opts = sel.options;
+          for (var i = 0; i < opts.length; i++) {
+            if (opts[i].value === prev) { sel.value = prev; break; }
+          }
+        }
+      }
+    }
+    if (msg) {
+      if (ctx.principalsLoading) msg.innerHTML = 'Loading users and groups…';
+      else if (ctx.principalsError) msg.innerHTML = '<span style="color:var(--red)">' + esc(ctx.principalsError) + '</span> <button class="tt" type="button" data-ops-action="grant-principals-retry">Retry</button>';
+      else if (!hasAny) msg.innerHTML = 'No users or groups are available to grant.';
+      else msg.innerHTML = '';
+    }
+    if (btn) btn.disabled = !hasAny || !!ctx.addBusy;
+  }
+
+  async function loadGrantGrants(ctx) {
+    if (!ctx) return;
+    ctx.grantsLoading = true;
+    ctx.grantsError = '';
+    updateGrantModalDom(ctx);
+    var res = await apiCall('GET', '/api/filebrowser/space-grants?share_id=' + encodeURIComponent(ctx.shareId));
+    if (st.grantModal !== ctx) return;
+    ctx.grantsLoading = false;
+    if (!res || !res.ok) {
+      ctx.grantsError = errorText(res);
+      updateGrantModalDom(ctx);
+      return;
+    }
+    var data = (res.data && typeof res.data === 'object') ? res.data : {};
+    ctx.grants = Array.isArray(data.grants) ? data.grants.filter(isPlainObject) : [];
+    ctx.grantsLoaded = true;
+    ctx.grantsError = '';
+    updateGrantModalDom(ctx);
+  }
+
+  async function loadGrantPrincipals(ctx) {
+    if (!ctx) return;
+    ctx.principalsLoading = true;
+    ctx.principalsError = '';
+    updateGrantPrincipalsDom(ctx);
+    var res = await apiCall('GET', '/api/filebrowser/principals');
+    if (st.grantModal !== ctx) return;
+    ctx.principalsLoading = false;
+    if (!res || !res.ok) {
+      ctx.principalsError = errorText(res);
+      ctx.principalsLoaded = false;
+      updateGrantPrincipalsDom(ctx);
+      return;
+    }
+    var data = (res.data && typeof res.data === 'object') ? res.data : {};
+    ctx.principals = {
+      users: Array.isArray(data.users) ? data.users : [],
+      groups: Array.isArray(data.groups) ? data.groups : []
+    };
+    ctx.principalsLoaded = true;
+    ctx.principalsError = '';
+    updateGrantPrincipalsDom(ctx);
+  }
+
+  function openShareAccessModal(shareId) {
+    if (!shareId) return;
+    if (typeof BH.isAdmin === 'function' && !BH.isAdmin()) return;
+    var sh = findSettingsShareById(shareId);
+    var ctx = {
+      shareId: str(shareId),
+      shareName: sh ? str(sh.name || sh.id) : str(shareId),
+      sharePath: sh ? str(sh.path) : '',
+      grants: [],
+      grantsLoaded: false,
+      grantsLoading: true,
+      grantsError: '',
+      principals: { users: [], groups: [] },
+      principalsLoading: true,
+      principalsLoaded: false,
+      principalsError: '',
+      addBusy: false
+    };
+    st.grantModal = ctx;
+    openOpsModal(grantModalHtml(ctx), { onOpen: function () { focusEl('opsGrantPrincipal'); } });
+    updateGrantPrincipalsDom(ctx);
+    loadGrantGrants(ctx);
+    loadGrantPrincipals(ctx);
+  }
+
+  async function submitGrantAdd(form) {
+    var ctx = st.grantModal;
+    if (!ctx || ctx.addBusy) return;
+    var errId = 'opsGrantErr';
+    var sel = document.getElementById('opsGrantPrincipal');
+    var opt = (sel && sel.options && sel.selectedIndex >= 0) ? sel.options[sel.selectedIndex] : null;
+    var ptype = opt ? str(opt.getAttribute('data-ptype')) : '';
+    var principal = opt ? str(opt.getAttribute('data-principal')) : '';
+    var role = trim(formValue('opsGrantRole')).toLowerCase();
+    var prefixRes = validateGrantPrefixInput(formValue('opsGrantPrefix'));
+    if (!sel || sel.disabled || !ptype || !principal) {
+      formError(errId, 'Choose a user or group to grant access.', 'opsGrantPrincipal');
+      return;
+    }
+    if (role !== 'viewer' && role !== 'editor') {
+      formError(errId, 'Choose Viewer or Editor.', 'opsGrantRole');
+      return;
+    }
+    if (!prefixRes.ok) {
+      formError(errId, prefixRes.error, 'opsGrantPrefix');
+      return;
+    }
+    formError(errId, '');
+    ctx.addBusy = true;
+    var btn = document.getElementById('opsGrantSubmit');
+    if (btn) { btn.disabled = true; btn.textContent = 'Granting…'; }
+    var res = await apiCall('POST', '/api/filebrowser/space-grants', {
+      share_id: ctx.shareId,
+      principal_type: ptype,
+      principal: principal,
+      role: role,
+      prefix: prefixRes.prefix
+    });
+    if (st.grantModal !== ctx || !document.getElementById('opsGrantList')) return;
+    ctx.addBusy = false;
+    if (btn && btn.isConnected) btn.textContent = 'Grant access';
+    updateGrantPrincipalsDom(ctx);
+    if (!res || !res.ok) {
+      formError(errId, errorText(res));
+      return;
+    }
+    var prefixEl = document.getElementById('opsGrantPrefix');
+    if (prefixEl) prefixEl.value = '';
+    var roleEl = document.getElementById('opsGrantRole');
+    if (roleEl) roleEl.value = 'viewer';
+    formError(errId, '');
+    toast('Access granted to ' + principal + (prefixRes.prefix ? ' on ' + prefixRes.prefix : ''));
+    await loadGrantGrants(ctx);
+  }
+
+  async function grantRemoveOp(el) {
+    var ctx = st.grantModal;
+    if (!ctx || !el) return;
+    var shareId = ctx.shareId;
+    var ptype = grantPrincipalTypeLabel(el.getAttribute('data-ptype'));
+    var principal = str(el.getAttribute('data-principal'));
+    var prefix = str(el.getAttribute('data-prefix'));
+    if (!principal) return;
+    var key = 'grant-remove:' + shareId + ':' + ptype + ':' + principal + ':' + prefix;
+    if (isBusy(key)) return;
+    var modalAlive = function () { return st.grantModal === ctx && !!document.getElementById('opsGrantList'); };
+    var scopeText = prefix ? 'folder <code>' + esc(prefix) + '</code>' : 'the whole share';
+    var ok = await askConfirm({
+      title: 'Revoke local access?',
+      body: 'Remove access for <code>' + esc(principal) + '</code> (' + esc(ptype) + ') on ' + scopeText + ' of <code>' + esc(ctx.shareName) + '</code>? Their files and shares are not changed.',
+      confirmLabel: 'Revoke access',
+      danger: true
+    });
+    if (!ok) {
+      if (!modalAlive() && st.active) openShareAccessModal(shareId);
+      return;
+    }
+    var alive = modalAlive();
+    var url = '/api/filebrowser/space-grants?share_id=' + encodeURIComponent(shareId) +
+      '&principal_type=' + encodeURIComponent(ptype) +
+      '&principal=' + encodeURIComponent(principal) +
+      '&prefix=' + encodeURIComponent(prefix);
+    var res = await pendingCall(key, alive ? el : null, function () {
+      return apiCall('DELETE', url);
+    });
+    if (!res || res.skipped) return;
+    if (!res.ok) {
+      toast(res.error || 'Could not revoke access', 'err');
+      if (alive && modalAlive()) updateGrantModalDom(ctx);
+      else if (st.active) openShareAccessModal(shareId);
+      return;
+    }
+    toast('Access revoked for ' + principal);
+    if (alive && modalAlive()) await loadGrantGrants(ctx);
+    else if (st.active) openShareAccessModal(shareId);
+  }
+
+  /* ==========================================================================
      Delegated events
      ========================================================================== */
   function onDocClick(e) {
@@ -6422,6 +7381,7 @@
     else if (kind === 'group-add') submitGroupAdd(form);
     else if (kind === 'group-add-member') submitGroupAddMember(form);
     else if (kind === 'apikey-add') submitApiKeyAdd(form);
+    else if (kind === 'share-grant-add') submitGrantAdd(form);
   }
 
   function onDocInput(e) {
@@ -6430,7 +7390,12 @@
     if (!el || !el.getAttribute) return;
     if (el.getAttribute('data-ops-field') === 'ev-search') {
       st.events.search = el.value == null ? '' : String(el.value);
-      if (st.tab === 'events') updateEventsResults();
+      if (st.tab === 'events' && st.events.source !== 'server') updateEventsResults();
+      return;
+    }
+    if (el.getAttribute('data-ops-field') === 'srv-search') {
+      st.events.server.search = el.value == null ? '' : String(el.value);
+      if (st.tab === 'events' && st.events.source === 'server') updateServerLogResults();
       return;
     }
     if (el.hasAttribute && el.hasAttribute('data-ops-fs')) {
@@ -6453,7 +7418,12 @@
     if (!el || !el.getAttribute) return;
     if (el.getAttribute('data-ops-field') === 'ev-search') {
       st.events.search = el.value == null ? '' : String(el.value);
-      if (st.tab === 'events') updateEventsResults();
+      if (st.tab === 'events' && st.events.source !== 'server') updateEventsResults();
+      return;
+    }
+    if (el.getAttribute('data-ops-field') === 'srv-search') {
+      st.events.server.search = el.value == null ? '' : String(el.value);
+      if (st.tab === 'events' && st.events.source === 'server') updateServerLogResults();
       return;
     }
     if (el.hasAttribute && el.hasAttribute('data-ops-fs')) {
@@ -6523,6 +7493,7 @@
       }
       case 'modal-close': {
         if (e) e.preventDefault();
+        st.grantModal = null;
         closeOpsModal();
         break;
       }
@@ -6608,6 +7579,11 @@
       }
 
       /* events */
+      case 'ev-source': {
+        if (e) e.preventDefault();
+        switchEventsSource(el.getAttribute('data-source') || 'events', true);
+        break;
+      }
       case 'ev-topic': {
         if (e) e.preventDefault();
         var topic = el.getAttribute('data-topic') || 'all';
@@ -6645,11 +7621,61 @@
         if (inp) inp.focus();
         break;
       }
+      case 'ev-load-older': {
+        if (e) e.preventDefault();
+        loadOlderEventsAction(el);
+        break;
+      }
+      case 'ev-history-retry': {
+        if (e) e.preventDefault();
+        retryEventsHistory();
+        break;
+      }
+      case 'srv-refresh': {
+        if (e) e.preventDefault();
+        loadServerLog({ reset: true });
+        break;
+      }
+      case 'srv-retry': {
+        if (e) e.preventDefault();
+        loadServerLog({ reset: true });
+        break;
+      }
+      case 'srv-load-older': {
+        if (e) e.preventDefault();
+        loadOlderServerLog();
+        break;
+      }
+      case 'srv-level': {
+        if (e) e.preventDefault();
+        setServerLevel(el.getAttribute('data-level') || 'all');
+        break;
+      }
+      case 'srv-clear': {
+        if (e) e.preventDefault();
+        clearServerFilters();
+        break;
+      }
+      case 'sl-toggle': {
+        if (e) e.preventDefault();
+        toggleServerLine(el.getAttribute('data-key') || '');
+        break;
+      }
+      case 'sl-copy': {
+        if (e) e.preventDefault();
+        copyServerLine(el.getAttribute('data-key') || '');
+        break;
+      }
 
       /* security */
       case 'sec-tab': {
         if (e) e.preventDefault();
         selectSecTab(el.getAttribute('data-tab') || '', true);
+        break;
+      }
+      case 'ug-tab': {
+        if (e) e.preventDefault();
+        selectUsersTab(el.getAttribute('data-tab') || '', true);
         break;
       }
       case 'security-refresh': {
@@ -6755,6 +7781,26 @@
       case 'settings-retry-meta': {
         if (e) e.preventDefault();
         ensureSettingsMeta(true);
+        break;
+      }
+      case 'share-access': {
+        if (e) e.preventDefault();
+        openShareAccessModal(el.getAttribute('data-share') || '');
+        break;
+      }
+      case 'grant-retry': {
+        if (e) e.preventDefault();
+        if (st.grantModal) loadGrantGrants(st.grantModal);
+        break;
+      }
+      case 'grant-principals-retry': {
+        if (e) e.preventDefault();
+        if (st.grantModal) loadGrantPrincipals(st.grantModal);
+        break;
+      }
+      case 'grant-remove': {
+        if (e) e.preventDefault();
+        grantRemoveOp(el);
         break;
       }
       default:
