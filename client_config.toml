@@ -1,3 +1,9 @@
+# Framework client config example ([apps.filesync] in the ByteHive config.toml).
+# The standalone filesync-gui binary does NOT read this file; it uses its own
+# config at <platform config dir>/bytehive-filesync/config.toml
+# (~/.config/bytehive-filesync/config.toml on Linux), with top-level keys
+# server_url, [[shares]], exclude_patterns, exclude_regex and log_level.
+
 [apps.filesync]
 mode = "client"
 
