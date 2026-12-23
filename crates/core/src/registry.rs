@@ -427,6 +427,39 @@ impl AppRegistry {
         Err(CoreError::AppNotFound(name.to_string()))
     }
 
+    /// Remove an app's persisted config section. Known apps are those with a
+    /// registered slot or a catalog entry; an existing slot is stopped and
+    /// removed from the registry.
+    pub fn clear_app_config(&self, name: &str) -> Result<(), CoreError> {
+        let has_slot = self.slots.read().iter().any(|s| s.manifest.name == name);
+        let has_catalog = self.catalog.read().iter().any(|e| e.manifest.name == name);
+        if !has_slot && !has_catalog {
+            return Err(CoreError::AppNotFound(name.to_string()));
+        }
+
+        ConfigStore::new(&self.config_path).remove_app_config(name)?;
+
+        if has_slot {
+            let removed = {
+                let mut slots = self.slots.write();
+                slots
+                    .iter()
+                    .position(|s| s.manifest.name == name)
+                    .map(|idx| slots.remove(idx))
+            };
+            if let Some(slot) = removed {
+                let status = slot.status.clone();
+                let _ = slot.stop_tx.send(());
+                if status != AppStatus::Stopped {
+                    slot.app.stop();
+                }
+                log::info!("app '{name}' stopped");
+            }
+        }
+        log::info!("config removed for app '{name}'");
+        Ok(())
+    }
+
     pub fn all_app_infos(&self) -> Vec<AppInfo> {
         self.slots.read().iter().map(|s| s.to_info()).collect()
     }

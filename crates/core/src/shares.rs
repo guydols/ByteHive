@@ -22,6 +22,7 @@ use crate::safefs::{
 use crate::users::AuthContext;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -241,6 +242,78 @@ fn reject_bh_components(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_base_dirs(base_dirs: &[String]) -> Result<Vec<PathBuf>, ShareError> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for raw in base_dirs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ShareError::Invalid("base_dir must not be empty".into()));
+        }
+        let normalized = normalize_abs_path(Path::new(trimmed))
+            .map_err(|e| ShareError::Invalid(format!("invalid base_dir {trimmed:?}: {e}")))?;
+        reject_bh_components(&normalized)
+            .map_err(|e| ShareError::Invalid(format!("invalid base_dir {trimmed:?}: {e}")))?;
+        if seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
+}
+
+fn abs_to_rel_path(path: &Path) -> Result<RelPath, ShareError> {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            _ => {
+                return Err(ShareError::Invalid(format!(
+                    "base_dir {path:?} is not a normalized absolute path"
+                )))
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(ShareError::Invalid(format!(
+            "base_dir {path:?} has no path components"
+        )));
+    }
+    RelPath::from_os(parts)
+        .map_err(|e| ShareError::Invalid(format!("base_dir {path:?} is not a safe path: {e}")))
+}
+
+fn ensure_base_dir(path: &Path) -> Result<(), ShareError> {
+    match SafeRoot::open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let root = SafeRoot::open(Path::new("/")).map_err(|e| {
+                ShareError::Io(format!(
+                    "cannot open filesystem root to create base_dir {path:?}: {e}"
+                ))
+            })?;
+            let rel = abs_to_rel_path(path)?;
+            if let Err(e) = root.create_dir_all(&rel) {
+                let kind = e.kind();
+                let msg = format!("cannot create base_dir {path:?}: {e}");
+                return Err(match kind {
+                    std::io::ErrorKind::NotADirectory
+                    | std::io::ErrorKind::AlreadyExists
+                    | std::io::ErrorKind::InvalidInput => ShareError::Invalid(msg),
+                    _ => ShareError::Io(msg),
+                });
+            }
+            SafeRoot::open(path).map_err(|e| {
+                ShareError::Invalid(format!("base_dir {path:?} is not a valid directory: {e}"))
+            })?;
+            Ok(())
+        }
+        Err(e) => Err(ShareError::Invalid(format!(
+            "base_dir {path:?} is not a valid directory: {e}"
+        ))),
+    }
+}
+
 fn paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
@@ -433,6 +506,30 @@ impl ShareStore {
 
     pub fn spaces(&self) -> SpacesConfig {
         self.state.read().spaces.clone()
+    }
+
+    /// Validate, create if missing, and persist the configured share base
+    /// directories. Paths are trimmed, normalised, deduplicated preserving
+    /// first-seen order, and must be real directories (no symlinks). Missing
+    /// directories are created component-wise under `/` without following
+    /// symlinks. An empty list clears `[spaces]`.
+    pub fn set_spaces(&self, base_dirs: Vec<String>) -> Result<SpacesConfig, ShareError> {
+        let normalized = normalize_base_dirs(&base_dirs)?;
+        for path in &normalized {
+            ensure_base_dir(path)?;
+        }
+        let normalized: Vec<String> = normalized
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+
+        let mut guard = self.state.write();
+        let mut next = guard.clone();
+        next.spaces.base_dirs = normalized;
+        self.persist_state(&next)?;
+        let saved = next.spaces.clone();
+        *guard = next;
+        Ok(saved)
     }
 
     pub fn root_role(&self, auth: &AuthContext, share_id: &str) -> Role {

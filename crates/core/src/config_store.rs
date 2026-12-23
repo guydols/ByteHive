@@ -141,6 +141,15 @@ impl ConfigStore {
         })
     }
 
+    /// Remove one app's config sections (`[apps.<name>]` and nested sections)
+    /// while preserving comments and all other sections. Atomic + validated.
+    pub fn remove_app_config(&self, name: &str) -> Result<(), CoreError> {
+        self.with_locked_mut(|base| {
+            let out = splice_app_sections(base, name, "");
+            Ok((out, ()))
+        })
+    }
+
     /// Validate and persist the `[framework]` section only, splicing it over
     /// the existing section while preserving comments and every other section
     /// verbatim. The full resulting config is validated before the atomic

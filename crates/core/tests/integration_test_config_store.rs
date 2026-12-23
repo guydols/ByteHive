@@ -410,6 +410,49 @@ path = "old"
 }
 
 #[test]
+fn remove_app_config_removes_target_sections_preserving_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let original = r#"# top comment
+[framework]
+http_addr = "127.0.0.1:9000"
+
+# mock comment
+[apps.mock]
+theme = "dark"
+
+[[apps.mock.shares]]
+id = "old"
+
+# keep other
+[apps.other]
+root = "/tmp/other"
+
+# trailing comment
+"#;
+    std::fs::write(&path, original).unwrap();
+    let store = ConfigStore::new(&path);
+
+    store.remove_app_config("mock").unwrap();
+
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("# top comment"), "{raw}");
+    assert!(raw.contains("[framework]"), "{raw}");
+    assert!(raw.contains("http_addr = \"127.0.0.1:9000\""), "{raw}");
+    assert!(raw.contains("# keep other"), "{raw}");
+    assert!(raw.contains("[apps.other]"), "{raw}");
+    assert!(raw.contains("root = \"/tmp/other\""), "{raw}");
+    assert!(raw.contains("# trailing comment"), "{raw}");
+    assert!(!raw.contains("[apps.mock]"), "{raw}");
+    assert!(!raw.contains("theme = \"dark\""), "{raw}");
+    assert!(!raw.contains("id = \"old\""), "{raw}");
+
+    let cfg = store.load().unwrap();
+    assert!(!cfg.apps.contains_key("mock"));
+    assert_eq!(cfg.apps["other"]["root"].as_str(), Some("/tmp/other"));
+}
+
+#[test]
 fn concurrent_writers_are_serialized() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

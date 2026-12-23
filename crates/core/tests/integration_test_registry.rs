@@ -1,6 +1,6 @@
 use bytehive_core::app::{App, AppContext, AppManifest};
 use bytehive_core::bus::MessageBus;
-use bytehive_core::config::FrameworkSection;
+use bytehive_core::config::{FrameworkConfig, FrameworkSection};
 use bytehive_core::error::CoreError;
 use bytehive_core::http::{HttpRequest, HttpResponse};
 use bytehive_core::registry::{AppRegistry, AppStatus};
@@ -665,4 +665,77 @@ fn catalog_failed_start_retained_as_failed_and_slot_retry_includes_detail() {
     assert_eq!(info.status, AppStatus::Running);
     assert_eq!(info.config_json["theme"], "light");
     assert!(info.status_detail.is_none());
+}
+
+#[test]
+fn clear_app_config_unknown_app_errors_without_touching_config() {
+    let (reg, _app, tmp) = test_setup();
+    let config_path = tmp.path().join("config.toml");
+    let original = "# keep\n[framework]\nhttp_addr = \"127.0.0.1:9000\"\n";
+    std::fs::write(&config_path, original).unwrap();
+
+    let err = reg.clear_app_config("ghost").unwrap_err();
+    assert!(matches!(err, CoreError::AppNotFound(_)));
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+}
+
+#[test]
+fn clear_app_config_stops_and_removes_slot_preserving_other_sections() {
+    let (reg, app, tmp) = test_setup();
+    reg.register(app.clone()).unwrap();
+    let config_path = tmp.path().join("config.toml");
+    let original = "# top comment\n[framework]\nhttp_addr = \"127.0.0.1:9000\"\n\n[apps.mock]\ntheme = \"old\"\n\n# keep other\n[apps.other]\nroot = \"/tmp/other\"\n";
+    std::fs::write(&config_path, original).unwrap();
+    reg.update_config("mock", "theme = \"dark\"").unwrap();
+
+    reg.clear_app_config("mock").unwrap();
+
+    assert!(app.stop_called.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(reg.app_info("mock").is_none());
+    assert!(reg.available_app_info("mock").is_none());
+    assert!(reg.all_app_infos().is_empty());
+    assert!(reg.available_app_infos().is_empty());
+
+    let raw = std::fs::read_to_string(&config_path).unwrap();
+    assert!(raw.contains("# top comment"), "{raw}");
+    assert!(raw.contains("# keep other"), "{raw}");
+    assert!(raw.contains("[apps.other]"), "{raw}");
+    assert!(raw.contains("root = \"/tmp/other\""), "{raw}");
+    assert!(!raw.contains("[apps.mock]"), "{raw}");
+    assert!(!raw.contains("theme = \"dark\""), "{raw}");
+    let cfg = FrameworkConfig::load(&config_path).unwrap();
+    assert!(!cfg.apps.contains_key("mock"));
+    assert_eq!(cfg.apps["other"]["root"].as_str(), Some("/tmp/other"));
+}
+
+#[test]
+fn clear_app_config_removes_catalog_config_and_returns_to_not_configured() {
+    let (reg, app, tmp) = test_setup();
+    define_mock_catalog(&reg, app.clone());
+    reg.update_config("mock", "theme = \"dark\"").unwrap();
+    let config_path = tmp.path().join("config.toml");
+    assert!(std::fs::read_to_string(&config_path)
+        .unwrap()
+        .contains("[apps.mock]"));
+
+    reg.clear_app_config("mock").unwrap();
+
+    assert!(reg.all_app_infos().is_empty());
+    let info = reg
+        .available_app_info("mock")
+        .expect("catalog entry remains");
+    assert_eq!(info.status, AppStatus::NotConfigured);
+    assert_eq!(info.status_detail.as_deref(), Some("Not configured"));
+    assert_eq!(info.config_json, serde_json::json!({}));
+    let raw = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!raw.contains("[apps.mock]"), "{raw}");
+    assert!(!raw.contains("theme = \"dark\""), "{raw}");
+    let cfg = FrameworkConfig::load(&config_path).unwrap();
+    assert!(!cfg.apps.contains_key("mock"));
+
+    // Catalog app can be configured and started again after clearing.
+    reg.update_config("mock", "theme = \"light\"").unwrap();
+    reg.start_app("mock").unwrap();
+    assert_eq!(reg.app_info("mock").unwrap().status, AppStatus::Running);
+    assert_eq!(reg.app_info("mock").unwrap().config_json["theme"], "light");
 }
