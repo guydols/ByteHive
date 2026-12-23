@@ -72,7 +72,12 @@
       saved: null,
       raw: null,
       notice: false,
-      saveError: ''
+      saveError: '',
+      baseDirs: [],
+      savedBaseDirs: [],
+      serverShares: [],
+      savedServerShares: [],
+      fsServerError: ''
     };
   }
 
@@ -133,6 +138,8 @@
       metaError: '',
       shares: [],
       sharesError: '',
+      base_dirs: [],
+      spacesError: '',
       saving: false,
       scopes: {
         framework: makeScopeState(),
@@ -2685,6 +2692,235 @@
     };
   }
 
+  /* ---------- Share / space helpers (shared by Settings and wizard) ---------- */
+
+  var SHARE_NAME_BAD_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+
+  function normalizeLiveShares(list) {
+    if (!Array.isArray(list)) return [];
+    return list.filter(isPlainObject).map(function (s) {
+      return {
+        id: str(s.id != null ? s.id : s.share_id),
+        name: str(s.name),
+        path: str(s.path),
+        owner: str(s.owner)
+      };
+    }).filter(function (s) { return s.id || s.name; });
+  }
+
+  function normalizeBaseDirsData(list) {
+    if (!Array.isArray(list)) return [];
+    return list.filter(function (v) { return typeof v === 'string' || typeof v === 'number'; }).map(String);
+  }
+
+  function validateShareName(raw) {
+    var name = trim(raw);
+    if (!name) return 'Share name is required.';
+    if (SHARE_NAME_BAD_RE.test(name)) return 'Share name must not contain control characters.';
+    if (Array.from(name).length > 64) return 'Share name must be at most 64 characters.';
+    if (name.indexOf('/') !== -1 || name.indexOf('\\') !== -1) return 'Share name must not contain / or \\.';
+    if (name.indexOf('..') !== -1) return 'Share name must not contain "..".';
+    if (name.charAt(0) === '.') return 'Share name must not start with ".".';
+    return '';
+  }
+
+  function normalizeAbsPath(raw) {
+    var s = trim(raw);
+    if (!s) return { ok: false, error: 'Path is required.' };
+    if (CONTROL_RE.test(s) || s.indexOf('\0') !== -1) return { ok: false, error: 'Path must not contain control characters.' };
+    if (s.charAt(0) !== '/') return { ok: false, error: 'Path must be absolute (start with /).' };
+    var parts = s.split('/');
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i];
+      if (!part) continue;
+      if (part === '.' || part === '..') return { ok: false, error: 'Path must be normalized (no "." or ".." components).' };
+      if (part === '.bh_filesync') return { ok: false, error: 'Path must not contain .bh_filesync.' };
+      out.push(part);
+    }
+    return { ok: true, path: out.length ? '/' + out.join('/') : '/', root: out.length === 0 };
+  }
+
+  function pathIsUnder(child, parent) {
+    if (child === parent) return true;
+    if (parent === '/') return child.charAt(0) === '/';
+    return child.indexOf(parent + '/') === 0;
+  }
+
+  function pathsOverlap(a, b) {
+    return pathIsUnder(a, b) || pathIsUnder(b, a);
+  }
+
+  function parentDirOf(normPath) {
+    if (!normPath || normPath === '/') return '/';
+    var i = normPath.lastIndexOf('/');
+    return i <= 0 ? '/' : normPath.slice(0, i);
+  }
+
+  function findShareRef(ref, shares) {
+    var s = trim(ref);
+    if (!s) return null;
+    var list = Array.isArray(shares) ? shares : [];
+    var i;
+    for (i = 0; i < list.length; i++) {
+      if (str(list[i].id) === s) return list[i];
+    }
+    for (i = 0; i < list.length; i++) {
+      if (str(list[i].name) === s) return list[i];
+    }
+    var lower = s.toLowerCase();
+    for (i = 0; i < list.length; i++) {
+      if (str(list[i].name).toLowerCase() === lower) return list[i];
+    }
+    return null;
+  }
+
+  function shareOptionValue(current, shares) {
+    var m = findShareRef(current, shares);
+    if (m && m.id) return str(m.id);
+    return current == null ? '' : String(current);
+  }
+
+  function shareLabelFor(ref, shares) {
+    var m = findShareRef(ref, shares);
+    if (m) return m.name || m.id || str(ref);
+    return trim(ref);
+  }
+
+  function normalizeShareSelectionInDraft(scope, draft, shares) {
+    if (scope !== 'notes' || !draft || !trim(draft.share_id)) return;
+    var m = findShareRef(draft.share_id, shares);
+    if (m && m.id) draft.share_id = str(m.id);
+  }
+
+  function normalizeNotesShareDraftPair(s, shares) {
+    if (!s) return;
+    var list = Array.isArray(shares) ? shares : (Array.isArray(st.settings.shares) ? st.settings.shares : []);
+    if (s.draft) normalizeShareSelectionInDraft('notes', s.draft, list);
+    if (s.saved) normalizeShareSelectionInDraft('notes', s.saved, list);
+  }
+
+  function normalizeNotesSettingsShareRefs() {
+    normalizeNotesShareDraftPair(st.settings.scopes.notes, st.settings.shares);
+  }
+
+  function serverRowsFromShares(shares) {
+    var list = Array.isArray(shares) ? shares : [];
+    return list.map(function (s) {
+      return {
+        id: str(s.id),
+        name: str(s.name),
+        path: str(s.path),
+        owner: str(s.owner),
+        existing: true,
+        removed: false
+      };
+    });
+  }
+
+  function fsServerDraftSnapshot(holder) {
+    holder = holder || {};
+    var bases = (holder.baseDirs || []).map(function (raw) {
+      var r = normalizeAbsPath(raw);
+      return r.ok ? r.path : '!' + trim(raw);
+    });
+    var rows = (holder.serverShares || []).map(function (r) {
+      if (!r) return null;
+      return {
+        id: str(r.id),
+        name: trim(r.name),
+        path: trim(r.path),
+        existing: !!r.existing,
+        removed: !!r.removed
+      };
+    });
+    return JSON.stringify({ baseDirs: bases, serverShares: rows });
+  }
+
+  function validateFilesyncServerShares(baseDirs, serverRows, opts) {
+    opts = opts || {};
+    var e = {};
+    if (opts.loadError) e.fs_server = 'Could not load existing shares or base directories: ' + opts.loadError;
+    var seenBase = {};
+    var validBases = [];
+    (baseDirs || []).forEach(function (raw, i) {
+      var r = normalizeAbsPath(raw);
+      if (!r.ok) { e['base_dirs.' + i] = r.error; return; }
+      if (!seenBase[r.path]) {
+        seenBase[r.path] = true;
+        validBases.push(r.path);
+      }
+    });
+    var active = [];
+    (serverRows || []).forEach(function (row, i) {
+      if (!row || row.removed) return;
+      var nameErr = validateShareName(row.name);
+      if (nameErr) e['server_shares.' + i + '.name'] = nameErr;
+      var np = normalizeAbsPath(row.path);
+      var pathErr = '';
+      if (!np.ok) pathErr = np.error;
+      else if (np.root) pathErr = 'Share path must not be /.';
+      if (pathErr) e['server_shares.' + i + '.path'] = pathErr;
+      active.push({ index: i, name: trim(row.name), nameOk: !nameErr, path: np.ok && !np.root ? np.path : '', pathOk: !pathErr });
+    });
+    if (opts.requireShare && !active.length) {
+      e.server_shares = 'Add at least one share so FileSync has something to serve.';
+    }
+    var seenNames = {};
+    active.forEach(function (item) {
+      if (!item.nameOk) return;
+      var key = item.name.toLowerCase();
+      if (seenNames[key]) e['server_shares.' + item.index + '.name'] = 'Share name "' + item.name + '" is already used.';
+      else seenNames[key] = true;
+    });
+    var placed = [];
+    active.forEach(function (item) {
+      if (!item.pathOk) return;
+      var covered = validBases.some(function (b) { return pathIsUnder(item.path, b); });
+      if (!covered) e['server_shares.' + item.index + '.path'] = 'Share path must be under an allowed base directory.';
+      for (var k = 0; k < placed.length; k++) {
+        if (pathsOverlap(item.path, placed[k].path)) {
+          e['server_shares.' + item.index + '.path'] = 'Share path overlaps share "' + (placed[k].name || ('row ' + (placed[k].index + 1))) + '".';
+          break;
+        }
+      }
+      placed.push({ path: item.path, name: item.name, index: item.index });
+    });
+    return e;
+  }
+
+  function validateFilesyncClientShares(shares) {
+    var e = {};
+    var rows = Array.isArray(shares) ? shares : [];
+    if (!rows.length) e.shares = 'Add at least one client share binding.';
+    var seenNames = {};
+    var locals = [];
+    rows.forEach(function (row, i) {
+      row = isPlainObject(row) ? row : {};
+      var nameErr = validateShareName(row.name);
+      if (nameErr) e['shares.' + i + '.name'] = nameErr;
+      else {
+        var key = trim(row.name).toLowerCase();
+        if (seenNames[key]) e['shares.' + i + '.name'] = 'Duplicate client share name.';
+        else seenNames[key] = true;
+      }
+      if (!trim(row.server_addr)) e['shares.' + i + '.server_addr'] = 'Server address is required.';
+      var lp = normalizeAbsPath(row.local);
+      if (!lp.ok) {
+        e['shares.' + i + '.local'] = lp.error;
+      } else {
+        for (var k = 0; k < locals.length; k++) {
+          if (pathsOverlap(lp.path, locals[k].path)) {
+            e['shares.' + i + '.local'] = 'Local folder overlaps "' + (locals[k].name || ('binding ' + (locals[k].index + 1))) + '".';
+            break;
+          }
+        }
+        locals.push({ path: lp.path, name: trim(row.name), index: i });
+      }
+    });
+    return e;
+  }
+
   function initScopeDraft(scope, raw) {
     var cfg = isPlainObject(raw) ? raw : {};
     if (scope === 'framework') return frameworkDraftFromConfig(cfg);
@@ -2695,7 +2931,16 @@
         exclude_patterns: arrToLines(cfg.exclude_patterns),
         exclude_regex: arrToLines(cfg.exclude_regex),
         trash_expiry_days: cfg.trash_expiry_days != null ? String(cfg.trash_expiry_days) : '0',
-        full_scan_interval_secs: cfg.full_scan_interval_secs != null ? String(cfg.full_scan_interval_secs) : '3600'
+        full_scan_interval_secs: cfg.full_scan_interval_secs != null ? String(cfg.full_scan_interval_secs) : '3600',
+        shares: (Array.isArray(cfg.shares) ? cfg.shares : []).filter(isPlainObject).map(function (row) {
+          return {
+            name: row.name != null ? String(row.name) : '',
+            server_addr: row.server_addr != null ? String(row.server_addr) : '',
+            local: row.local != null ? String(row.local) : '',
+            share_id: row.share_id != null ? String(row.share_id) : '',
+            adopt: !!row.adopt
+          };
+        })
       };
     }
     if (scope === 'filebrowser') {
@@ -2733,7 +2978,16 @@
         exclude_patterns: cleanLines(d.exclude_patterns),
         exclude_regex: cleanLines(d.exclude_regex),
         trash_expiry_days: trim(d.trash_expiry_days),
-        full_scan_interval_secs: trim(d.full_scan_interval_secs)
+        full_scan_interval_secs: trim(d.full_scan_interval_secs),
+        shares: (Array.isArray(d.shares) ? d.shares : []).filter(isPlainObject).map(function (row) {
+          return {
+            name: trim(row.name),
+            server_addr: trim(row.server_addr),
+            local: trim(row.local),
+            share_id: trim(row.share_id),
+            adopt: !!row.adopt
+          };
+        })
       };
     }
     if (scope === 'filebrowser') {
@@ -2751,9 +3005,33 @@
     };
   }
 
-  function validateSettings(scope, draft) {
+  function mergeErrors(dst, src) {
+    if (!src) return;
+    Object.keys(src).forEach(function (k) { dst[k] = src[k]; });
+  }
+
+  function settingsValidationCtx(scope) {
+    if (scope === 'filesync') {
+      var sf = st.settings.scopes.filesync || {};
+      return {
+        baseDirs: sf.baseDirs || [],
+        serverShares: sf.serverShares || [],
+        serverLoadError: sf.fsServerError || '',
+        requireServerShare: false
+      };
+    }
+    return { shares: st.settings.shares || [] };
+  }
+
+  function settingsValidate(scope, draft) {
+    return validateSettings(scope, draft, settingsValidationCtx(scope));
+  }
+
+  function validateSettings(scope, draft, ctx) {
     var e = {};
     var d = draft || {};
+    var c = ctx || {};
+    var liveShares = Array.isArray(c.shares) ? c.shares : (Array.isArray(st.settings.shares) ? st.settings.shares : []);
     if (scope === 'framework') {
       var addr = trim(d.http_addr);
       if (!addr) e.http_addr = 'HTTP listen address is required.';
@@ -2764,25 +3042,41 @@
       var token = d.http_token == null ? '' : String(d.http_token);
       if (token && (CONTROL_RE.test(token) || /[\r\n]/.test(token))) e.http_token = 'Token must not contain control characters or newlines.';
     } else if (scope === 'filesync') {
-      if (['server', 'client'].indexOf(trim(d.mode)) === -1) e.mode = 'Choose server or client.';
-      if (trim(d.mode) === 'server') {
+      var fsMode = trim(d.mode);
+      if (['server', 'client'].indexOf(fsMode) === -1) e.mode = 'Choose server or client.';
+      if (fsMode === 'server') {
         var bind = trim(d.bind_addr);
         if (!bind) e.bind_addr = 'Bind address is required in server mode.';
         else if (!isValidHostPort(bind)) e.bind_addr = 'Enter a valid host:port, e.g. 0.0.0.0:7878.';
+        var sf = st.settings.scopes.filesync || {};
+        var serverRows = Array.isArray(c.serverShares) ? c.serverShares : (sf.serverShares || []);
+        var baseDirs = Array.isArray(c.baseDirs) ? c.baseDirs : (sf.baseDirs || []);
+        var loadErr = c.serverLoadError != null ? c.serverLoadError : (sf.fsServerError || '');
+        mergeErrors(e, validateFilesyncServerShares(baseDirs, serverRows, {
+          requireShare: c.requireServerShare === true,
+          loadError: loadErr
+        }));
+      } else if (fsMode === 'client') {
+        mergeErrors(e, validateFilesyncClientShares(d.shares));
       }
       if (!isWholeNumber(d.trash_expiry_days) || Number(trim(d.trash_expiry_days)) < 0) e.trash_expiry_days = 'Enter a whole number of days (0 or more).';
       if (!isPositiveWhole(d.full_scan_interval_secs)) e.full_scan_interval_secs = 'Enter a whole number of seconds greater than 0.';
     } else if (scope === 'filebrowser') {
       var root = trim(d.root);
-      if (!root) e.root = 'Root directory is required.';
-      else if (root.charAt(0) !== '/') e.root = 'Root must be an absolute path starting with /.';
-      else if (CONTROL_RE.test(root)) e.root = 'Root must not contain control characters or newlines.';
+      if (root) {
+        if (root.charAt(0) !== '/') e.root = 'Root must be an absolute path starting with /.';
+        else if (CONTROL_RE.test(root)) e.root = 'Root must not contain control characters or newlines.';
+      } else if (!liveShares.length) {
+        e.root = 'Root directory is required because no shares are configured. Set an absolute path or configure a FileSync server share first.';
+      }
       if (!isPositiveWhole(d.max_upload_mb)) e.max_upload_mb = 'Enter a whole number greater than 0.';
     } else if (scope === 'notes') {
       var mode = trim(d.storage_mode);
       if (['cloud', 'share'].indexOf(mode) === -1) e.storage_mode = 'Choose Cloud or Share-backed.';
       if (mode === 'share') {
-        if (!trim(d.share_id)) e.share_id = 'Choose a share for Share-backed notes.';
+        var sel = trim(d.share_id);
+        if (!sel) e.share_id = 'Choose a share for Share-backed notes.';
+        else if (!findShareRef(sel, liveShares)) e.share_id = 'Share "' + sel + '" was not found. Choose an existing share.';
         var folder = trim(d.folder);
         if (folder) {
           if (folder.charAt(0) === '/') e.folder = 'Enter a path relative to the share root.';
@@ -2807,22 +3101,45 @@
       if (a.token_clear && b.token_set) return true;
       return false;
     }
+    if (scope === 'filesync') {
+      var aApp = cloneJson(a);
+      var bApp = cloneJson(b);
+      if (aApp.mode !== 'client') delete aApp.shares;
+      if (bApp.mode !== 'client') delete bApp.shares;
+      if (JSON.stringify(aApp) !== JSON.stringify(bApp)) return true;
+      if (a.mode === 'client') return false;
+      return fsServerDraftSnapshot({ baseDirs: s.baseDirs, serverShares: s.serverShares }) !==
+        fsServerDraftSnapshot({ baseDirs: s.savedBaseDirs || [], serverShares: s.savedServerShares || [] });
+    }
     return JSON.stringify(a) !== JSON.stringify(b);
   }
 
-  function settingsHelp(scope, field, draft) {
+  function settingsHelp(scope, field, draft, shares) {
     var s = st.settings.scopes[scope];
     var d = draft || (s && s.draft ? s.draft : {});
+    var shareList = Array.isArray(shares) ? shares : (Array.isArray(st.settings.shares) ? st.settings.shares : []);
     if (scope === 'filesync' && field === 'bind_addr') {
       return trim(d.mode) === 'client' ? 'Ignored in client mode — the client connects out to a server.' : SETTINGS_HELP['filesync.bind_addr'];
     }
+    if (scope === 'filesync' && field === 'mode') {
+      return 'Server mode serves the framework shares listed below. Client mode ignores them and syncs the client bindings below to a remote server.';
+    }
+    if (scope === 'filebrowser' && field === 'root') {
+      if (shareList.length) {
+        var names = shareList.slice(0, 5).map(function (sh) { return str(sh.name || sh.id); }).filter(Boolean);
+        return 'Optional while shares exist — leave empty to expose the configured shares: <code>' +
+          esc(names.join(', ')) + (shareList.length > 5 ? ', …' : '') +
+          '</code>. A non-empty root must be an absolute path.';
+      }
+      return 'Root directory is required because no shares are configured. Set an absolute path, or add a share under FileSync server shares first.';
+    }
     if (scope === 'notes' && field === 'storage_mode') {
       return trim(d.storage_mode) === 'share'
-        ? 'Notes are stored under the selected share and folder.'
+        ? 'Notes are stored under the selected framework share and folder.'
         : 'Notes are kept in <code>notes.json</code> next to <code>config.toml</code>.';
     }
     if (scope === 'notes' && field === 'share_id') {
-      return trim(d.storage_mode) === 'share' ? SETTINGS_HELP['notes.share_id'] : 'Only used with Share-backed storage. Ignored in Cloud mode.';
+      return trim(d.storage_mode) === 'share' ? 'Choose an existing framework share (from FileSync server shares) to hold the notes folder.' : 'Only used with Share-backed storage. Ignored in Cloud mode.';
     }
     if (scope === 'notes' && field === 'folder') {
       return trim(d.storage_mode) === 'share' ? SETTINGS_HELP['notes.folder'] : 'Only used with Share-backed storage. Ignored in Cloud mode.';
@@ -3023,11 +3340,20 @@
 
     var extra = {};
     Object.keys(raw).forEach(function (k) {
-      if (knownKeys.indexOf(k) === -1 && !(scope === 'filesync' && k === 'shares')) extra[k] = cloneJson(raw[k]);
+      if (knownKeys.indexOf(k) === -1) extra[k] = cloneJson(raw[k]);
     });
     var shareRows = [];
-    if (scope === 'filesync' && Array.isArray(raw.shares)) {
-      shareRows = raw.shares.filter(isPlainObject).map(function (row) { return cloneJson(row); });
+    if (scope === 'filesync' && norm.mode === 'client' && Array.isArray(norm.shares)) {
+      shareRows = norm.shares.map(function (row) {
+        var out = {
+          name: row.name,
+          server_addr: row.server_addr,
+          local: row.local
+        };
+        if (row.share_id) out.share_id = row.share_id;
+        if (row.adopt) out.adopt = true;
+        return out;
+      });
     }
     return serializeWithExtra(knownObj, shareRows, extra);
   }
@@ -3037,10 +3363,104 @@
     return !!(st.active && st.tab === 'settings' && st.host && st.host.isConnected);
   }
 
+  function buildLiveFromResponses(sharesRes, spacesRes) {
+    var sharesOk = !!(sharesRes && sharesRes.ok && sharesRes.data);
+    var spacesOk = !!(spacesRes && spacesRes.ok && spacesRes.data);
+    var live = {
+      sharesOk: sharesOk,
+      spacesOk: spacesOk,
+      shares: sharesOk ? normalizeLiveShares(sharesRes.data.shares) : null,
+      baseDirs: spacesOk ? normalizeBaseDirsData(spacesRes.data.base_dirs) : null,
+      sharesErr: sharesOk ? '' : (sharesRes ? errorText(sharesRes) : 'Shares request failed.'),
+      spacesErr: spacesOk ? '' : (spacesRes ? errorText(spacesRes) : 'Spaces request failed.'),
+      ok: sharesOk && spacesOk,
+      error: ''
+    };
+    live.error = live.sharesErr || live.spacesErr || '';
+    return live;
+  }
+
+  function storeLiveShares(live) {
+    if (!live) return;
+    if (live.sharesOk && Array.isArray(live.shares)) st.settings.shares = normalizeLiveShares(live.shares);
+    if (typeof live.sharesErr === 'string' && (live.sharesOk || live.sharesErr)) st.settings.sharesError = live.sharesErr;
+    if (live.spacesOk && Array.isArray(live.baseDirs)) st.settings.base_dirs = normalizeBaseDirsData(live.baseDirs);
+    if (typeof live.spacesErr === 'string' && (live.spacesOk || live.spacesErr)) st.settings.spacesError = live.spacesErr;
+  }
+
+  async function fetchSharesAndSpaces() {
+    var results = await Promise.all([
+      apiCall('GET', '/api/core/shares'),
+      apiCall('GET', '/api/core/spaces')
+    ]);
+    return buildLiveFromResponses(results[0], results[1]);
+  }
+
+  async function reconcileServerShares(holder) {
+    holder = holder || {};
+    if (!Array.isArray(holder.baseDirs)) holder.baseDirs = [];
+    if (!Array.isArray(holder.serverShares)) holder.serverShares = [];
+    function snap(ok, error, live) {
+      return {
+        ok: !!ok,
+        error: error || '',
+        baseDirs: holder.baseDirs.slice(),
+        serverShares: cloneJson(holder.serverShares),
+        live: live || null
+      };
+    }
+    var normBase = [];
+    holder.baseDirs.forEach(function (raw) {
+      var r = normalizeAbsPath(raw);
+      if (r.ok && normBase.indexOf(r.path) === -1) normBase.push(r.path);
+    });
+    // Delete removed existing shares first (so paths/names are freed before creates).
+    for (var i = holder.serverShares.length - 1; i >= 0; i--) {
+      var row = holder.serverShares[i];
+      if (!row || !row.existing || !row.removed) continue;
+      var delId = str(row.id || row.name);
+      if (!delId) { holder.serverShares.splice(i, 1); continue; }
+      var del = await apiCall('DELETE', '/api/core/shares/' + encodeURIComponent(delId));
+      if (!del.ok) return snap(false, del.error || 'Could not remove share.', null);
+      holder.serverShares.splice(i, 1);
+    }
+    // Persist base directories (created on the server if missing).
+    var putSpaces = await apiCall('PUT', '/api/core/spaces', { base_dirs: normBase });
+    if (!putSpaces.ok) return snap(false, putSpaces.error || 'Could not save base directories.', null);
+    holder.baseDirs = putSpaces.data && Array.isArray(putSpaces.data.base_dirs)
+      ? normalizeBaseDirsData(putSpaces.data.base_dirs)
+      : normBase.slice();
+    // Create new shares in order.
+    for (var j = 0; j < holder.serverShares.length; j++) {
+      var r2 = holder.serverShares[j];
+      if (!r2 || r2.existing || r2.removed) continue;
+      var np = normalizeAbsPath(r2.path);
+      var post = await apiCall('POST', '/api/core/shares', {
+        name: trim(r2.name),
+        path: np.ok ? np.path : trim(r2.path)
+      });
+      if (!post.ok) return snap(false, post.error || 'Could not create share.', null);
+      var sh = post.data && post.data.share ? post.data.share : null;
+      r2.existing = true;
+      r2.removed = false;
+      if (sh) {
+        r2.id = str(sh.id || r2.id);
+        r2.name = str(sh.name || r2.name);
+        r2.path = str(sh.path || r2.path);
+        r2.owner = str(sh.owner || r2.owner);
+      }
+    }
+    var live = await fetchSharesAndSpaces();
+    if (!live.ok) return snap(false, live.error || 'Could not refresh shares.', live);
+    holder.baseDirs = live.baseDirs.slice();
+    holder.serverShares = serverRowsFromShares(live.shares);
+    return snap(true, '', live);
+  }
+
   async function ensureSettingsMeta(force) {
     var m = st.settings;
     if (m.metaLoading) return;
-    if (m.metaLoaded && !force && !m.metaError && !m.sharesError) return;
+    if (m.metaLoaded && !force && !m.metaError && !m.sharesError && !m.spacesError) return;
     m.metaLoading = true;
     if (isSettingsActive()) {
       updateSettingsHead();
@@ -3049,10 +3469,12 @@
     var seq = st.seq;
     var results = await Promise.all([
       apiCall('GET', '/api/core/status'),
-      apiCall('GET', '/api/core/shares')
+      apiCall('GET', '/api/core/shares'),
+      apiCall('GET', '/api/core/spaces')
     ]);
     var statusRes = results[0];
     var sharesRes = results[1];
+    var spacesRes = results[2];
 
     if (statusRes.ok && statusRes.data) {
       m.status = {
@@ -3063,23 +3485,59 @@
     } else {
       m.metaError = errorText(statusRes);
     }
-    if (sharesRes.ok && sharesRes.data) {
-      m.shares = Array.isArray(sharesRes.data.shares) ? sharesRes.data.shares : [];
-      m.sharesError = '';
-    } else {
-      m.sharesError = errorText(sharesRes);
-    }
+    var live = buildLiveFromResponses(sharesRes, spacesRes);
+    storeLiveShares(live);
+    m.shares = st.settings.shares;
+    m.base_dirs = st.settings.base_dirs;
+    m.sharesError = live.sharesErr;
+    m.spacesError = live.spacesErr;
     m.metaLoaded = true;
     m.metaLoading = false;
 
-    if (st.seq === seq && isSettingsActive()) {
+    normalizeNotesSettingsShareRefs();
+
+    if (isSettingsActive()) {
       updateSettingsNav();
       updateSettingsHead();
       updateNotesShareSelect();
-    } else if (isSettingsActive()) {
-      updateSettingsNav();
-      updateSettingsHead();
-      updateNotesShareSelect();
+      if (st.settings.scope === 'filesync') {
+        var sf = st.settings.scopes.filesync;
+        if (sf && sf.loaded) {
+          var loadErr = [m.sharesError, m.spacesError].filter(Boolean).join(' · ');
+          sf.fsServerError = loadErr;
+          if (!loadErr && !settingsDirty('filesync')) {
+            var bases = cloneJson(m.base_dirs || []);
+            var rows = serverRowsFromShares(m.shares || []);
+            if (fsServerDraftSnapshot({ baseDirs: sf.baseDirs, serverShares: sf.serverShares }) !==
+                fsServerDraftSnapshot({ baseDirs: bases, serverShares: rows })) {
+              sf.baseDirs = bases;
+              sf.savedBaseDirs = cloneJson(bases);
+              sf.serverShares = rows;
+              sf.savedServerShares = cloneJson(rows);
+              fsReplaceBlocks('set');
+            }
+          }
+        }
+      }
+      if (st.settings.scope === 'notes' || st.settings.scope === 'filebrowser') {
+        normalizeNotesSettingsShareRefs();
+      }
+      if (!st.settings.saving && st.settings.scopes[st.settings.scope] && st.settings.scopes[st.settings.scope].loaded) {
+        refreshSettingsUI();
+      }
+    } else if (st.seq === seq) {
+      // Keep cached scope metadata coherent for the next Settings visit.
+      var sf2 = st.settings.scopes.filesync;
+      if (sf2 && sf2.loaded && !settingsDirty('filesync')) {
+        var loadErr2 = [m.sharesError, m.spacesError].filter(Boolean).join(' · ');
+        sf2.fsServerError = loadErr2;
+        if (!loadErr2) {
+          sf2.baseDirs = cloneJson(m.base_dirs || []);
+          sf2.savedBaseDirs = cloneJson(m.base_dirs || []);
+          sf2.serverShares = serverRowsFromShares(m.shares || []);
+          sf2.savedServerShares = cloneJson(sf2.serverShares);
+        }
+      }
     }
   }
 
@@ -3109,7 +3567,17 @@
         s.error = res.ok ? 'Unexpected framework config response.' : res.error;
       }
     } else {
-      var r = await apiCall('GET', '/api/core/apps/' + encodeURIComponent(scope));
+      var reqs = [
+        apiCall('GET', '/api/core/apps/' + encodeURIComponent(scope)),
+        apiCall('GET', '/api/core/shares')
+      ];
+      if (scope === 'filesync') reqs.push(apiCall('GET', '/api/core/spaces'));
+      var results = await Promise.all(reqs);
+      var r = results[0];
+      var sharesRes = results[1];
+      var spacesRes = results[2] || null;
+      var live = buildLiveFromResponses(sharesRes, spacesRes);
+      storeLiveShares(live);
       s.loading = false;
       if (r.ok && r.data) {
         var rawCfg = parseConfigJson(r.data.config_json);
@@ -3124,6 +3592,17 @@
           s.loaded = true;
           s.error = '';
           s.saveError = '';
+          s.notice = false;
+          if (scope === 'notes') normalizeNotesShareDraftPair(s, st.settings.shares);
+          if (scope === 'filesync') {
+            var baseForFs = live.spacesOk ? live.baseDirs : (st.settings.base_dirs || []);
+            var sharesForFs = live.sharesOk ? live.shares : (st.settings.shares || []);
+            s.baseDirs = cloneJson(baseForFs);
+            s.savedBaseDirs = cloneJson(baseForFs);
+            s.serverShares = serverRowsFromShares(sharesForFs);
+            s.savedServerShares = cloneJson(s.serverShares);
+            s.fsServerError = live.ok ? '' : (live.error || 'Could not load shares or base directories.');
+          }
           updateMetaAppFromInfo(r.data);
         }
       } else {
@@ -3227,16 +3706,411 @@
       var label = name ? (name !== id ? name + ' (' + id + ')' : name) : id;
       out.push([id, label]);
     });
-    if (current && !out.some(function (o) { return String(o[0]) === String(current); })) {
-      out.push([current, current + ' (not found)']);
+    if (current && !findShareRef(current, list) && !out.some(function (o) { return String(o[0]) === String(current); })) {
+      out.push([String(current), String(current) + ' (not found)']);
     }
     return out;
   }
 
   function shareOptionsHtml(current, shareList) {
-    return shareOptions(current, shareList).map(function (o) {
-      return '<option value="' + esc(o[0]) + '"' + (String(current) === String(o[0]) ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
+    var list = Array.isArray(shareList) ? shareList : (Array.isArray(st.settings.shares) ? st.settings.shares : []);
+    var sel = shareOptionValue(current, list);
+    return shareOptions(current, list).map(function (o) {
+      return '<option value="' + esc(o[0]) + '"' + (String(sel) === String(o[0]) ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
     }).join('');
+  }
+
+  function refreshNotesSelectEl(el, draft, shares, extraDisabled) {
+    if (!el || !draft) return;
+    var cur = draft.share_id || '';
+    el.innerHTML = shareOptionsHtml(cur, shares);
+    el.value = shareOptionValue(cur, shares);
+    el.disabled = !!extraDisabled;
+  }
+
+  /* ---------- FileSync share UI (server spaces/shares + client bindings) ---------- */
+
+  var fsAutoBaseTimers = { set: null, wiz: null };
+
+  function fsIdp(kind) { return kind === 'wiz' ? 'wiz' : 'set'; }
+  function fsActionAttr(kind) { return kind === 'wiz' ? 'data-wiz-action' : 'data-ops-action'; }
+  function fsFsAttr(kind) { return kind === 'wiz' ? 'data-wiz-fs' : 'data-ops-fs'; }
+
+  function fsFormRoot(kind) {
+    return document.getElementById(kind === 'wiz' ? 'wizRoot' : 'settingsForm');
+  }
+
+  function fsDraft(kind) {
+    if (kind === 'wiz') return wiz && wiz.drafts ? wiz.drafts.filesync : null;
+    var s = st.settings.scopes.filesync;
+    return s ? s.draft : null;
+  }
+
+  function fsArrays(kind) {
+    if (kind === 'wiz') {
+      if (!wiz || !wiz.drafts || !wiz.drafts.filesync) return { baseDirs: [], serverShares: [], clientShares: [] };
+      if (!Array.isArray(wiz.baseDirs)) wiz.baseDirs = [];
+      if (!Array.isArray(wiz.serverShares)) wiz.serverShares = [];
+      if (!Array.isArray(wiz.drafts.filesync.shares)) wiz.drafts.filesync.shares = [];
+      return { baseDirs: wiz.baseDirs, serverShares: wiz.serverShares, clientShares: wiz.drafts.filesync.shares };
+    }
+    var s = st.settings.scopes.filesync;
+    if (!s) return { baseDirs: [], serverShares: [], clientShares: [] };
+    if (!Array.isArray(s.baseDirs)) s.baseDirs = [];
+    if (!Array.isArray(s.serverShares)) s.serverShares = [];
+    if (s.draft && !Array.isArray(s.draft.shares)) s.draft.shares = [];
+    return {
+      baseDirs: s.baseDirs,
+      serverShares: s.serverShares,
+      clientShares: s.draft ? s.draft.shares : []
+    };
+  }
+
+  function fsSetServerState(kind, baseDirs, serverShares) {
+    if (kind === 'wiz') {
+      wiz.baseDirs = Array.isArray(baseDirs) ? baseDirs : [];
+      wiz.serverShares = Array.isArray(serverShares) ? serverShares : [];
+      return;
+    }
+    var s = st.settings.scopes.filesync;
+    if (!s) return;
+    s.baseDirs = Array.isArray(baseDirs) ? baseDirs : [];
+    s.serverShares = Array.isArray(serverShares) ? serverShares : [];
+  }
+
+  function fsClearSaveError(kind) {
+    if (kind === 'set') {
+      var s = st.settings.scopes.filesync;
+      if (s) s.saveError = '';
+    }
+  }
+
+  function fsClearAutoTimer(kind) {
+    var t = fsAutoBaseTimers[kind];
+    if (t) {
+      clearTimeout(t);
+      fsAutoBaseTimers[kind] = null;
+    }
+  }
+
+  function fsBaseDirsInnerHtml(kind) {
+    var idp = fsIdp(kind);
+    var actionAttr = fsActionAttr(kind);
+    var fsAttr = fsFsAttr(kind);
+    var rows = fsArrays(kind).baseDirs;
+    if (!rows.length) {
+      return '<div class="bh-fs-empty">No base directories yet. Add one, or type a share path below and its parent directory will be added automatically.</div>';
+    }
+    return rows.map(function (raw, i) {
+      return '<div class="bh-fs-base-row" data-fs-base-row="' + i + '">' +
+        '<input class="inp set-inp" id="' + idp + '-filesync-base-' + i + '" type="text" ' + fsAttr + '="base" data-index="' + i + '" value="' + esc(raw == null ? '' : raw) + '" placeholder="/srv/bytehive" autocomplete="off" spellcheck="false" aria-label="Allowed base directory ' + (i + 1) + '">' +
+        '<button class="icon-btn" type="button" ' + actionAttr + '="fs-base-remove" data-index="' + i + '" aria-label="Remove base directory ' + (i + 1) + '" title="Remove base directory">' + ic('x') + '</button>' +
+        '<p class="set-err" role="alert" data-fs-err-key="base_dirs.' + i + '" hidden></p>' +
+      '</div>';
+    }).join('');
+  }
+
+  function fsServerSharesInnerHtml(kind) {
+    var idp = fsIdp(kind);
+    var actionAttr = fsActionAttr(kind);
+    var fsAttr = fsFsAttr(kind);
+    var rows = fsArrays(kind).serverShares;
+    if (!rows.length) {
+      return '<div class="bh-fs-empty">No server shares yet. Add a share with a name and an absolute path under a base directory.</div>';
+    }
+    return rows.map(function (row, i) {
+      row = row || {};
+      if (row.existing) {
+        var removed = !!row.removed;
+        return '<div class="bh-fs-share-row' + (removed ? ' is-removed' : '') + '" data-fs-server-row="' + i + '">' +
+          '<div class="bh-fs-existing">' +
+            '<div class="bh-fs-existing-main">' +
+              '<div class="bh-fs-existing-name"><b>' + esc(row.name || '(unnamed share)') + '</b>' +
+                (row.owner ? '<span class="pill">' + esc(row.owner) + '</span>' : '') +
+                (removed ? '<span class="pill err">Removed on save</span>' : '') +
+                (row.id ? '<span class="mono" style="color:var(--t3);font-size:10px">' + esc(row.id) + '</span>' : '') +
+              '</div>' +
+              '<span class="bh-fs-existing-meta">' + esc(row.path || '') + '</span>' +
+            '</div>' +
+            (removed
+              ? '<button class="btn btn-secondary sm" type="button" ' + actionAttr + '="fs-share-restore" data-index="' + i + '">Undo</button>'
+              : '<button class="btn btn-ghost sm danger" type="button" ' + actionAttr + '="fs-share-remove" data-index="' + i + '">Remove</button>') +
+          '</div>' +
+          '<p class="set-err" role="alert" data-fs-err-key="server_shares.' + i + '.name" hidden></p>' +
+          '<p class="set-err" role="alert" data-fs-err-key="server_shares.' + i + '.path" hidden></p>' +
+        '</div>';
+      }
+      return '<div class="bh-fs-share-row" data-fs-server-row="' + i + '">' +
+        '<div class="bh-fs-share-grid">' +
+          '<label class="bh-fs-field"><span class="cap">Name</span>' +
+            '<input class="inp set-inp" id="' + idp + '-filesync-share-' + i + '-name" type="text" ' + fsAttr + '="server-name" data-index="' + i + '" value="' + esc(row.name == null ? '' : row.name) + '" placeholder="Docs" autocomplete="off" spellcheck="false">' +
+            '<span class="set-err" role="alert" data-fs-err-key="server_shares.' + i + '.name" hidden></span></label>' +
+          '<label class="bh-fs-field"><span class="cap">Path</span>' +
+            '<input class="inp set-inp" id="' + idp + '-filesync-share-' + i + '-path" type="text" ' + fsAttr + '="server-path" data-index="' + i + '" value="' + esc(row.path == null ? '' : row.path) + '" placeholder="/srv/bytehive/docs" autocomplete="off" spellcheck="false">' +
+            '<span class="set-err" role="alert" data-fs-err-key="server_shares.' + i + '.path" hidden></span></label>' +
+          '<button class="icon-btn bh-fs-rowbtn" type="button" ' + actionAttr + '="fs-share-remove" data-index="' + i + '" aria-label="Remove share row ' + (i + 1) + '" title="Remove share">' + ic('x') + '</button>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+  }
+
+  function fsClientSharesInnerHtml(kind) {
+    var idp = fsIdp(kind);
+    var actionAttr = fsActionAttr(kind);
+    var fsAttr = fsFsAttr(kind);
+    var rows = fsArrays(kind).clientShares;
+    if (!rows.length) {
+      return '<div class="bh-fs-empty">No client bindings yet. Add at least one to sync a local folder with a remote ByteHive FileSync server.</div>';
+    }
+    return rows.map(function (row, i) {
+      row = row || {};
+      function field(cap, name, value, ph, errKey) {
+        return '<label class="bh-fs-field"><span class="cap">' + esc(cap) + '</span>' +
+          '<input class="inp set-inp" id="' + idp + '-filesync-client-' + i + '-' + name + '" type="text" ' + fsAttr + '="client-' + name + '" data-index="' + i + '" value="' + esc(value == null ? '' : value) + '" placeholder="' + esc(ph || '') + '" autocomplete="off" spellcheck="false">' +
+          '<span class="set-err" role="alert" data-fs-err-key="' + errKey + '" hidden></span></label>';
+      }
+      return '<div class="bh-fs-share-row" data-fs-client-row="' + i + '">' +
+        '<div class="bh-fs-client-grid">' +
+          field('Name', 'name', row.name, 'docs', 'shares.' + i + '.name') +
+          field('Server address', 'server_addr', row.server_addr, 'server.example:7878', 'shares.' + i + '.server_addr') +
+          field('Local folder', 'local', row.local, '/srv/bytehive/sync', 'shares.' + i + '.local') +
+          field('Share ID (optional)', 'share_id', row.share_id, 'cached id', 'shares.' + i + '.share_id') +
+          '<label class="bh-fs-check"><span class="cap">Adopt</span><input class="cb" type="checkbox" id="' + idp + '-filesync-client-' + i + '-adopt" ' + fsAttr + '="client-adopt" data-index="' + i + '"' + (row.adopt ? ' checked' : '') + ' aria-label="Adopt existing local state for binding ' + (i + 1) + '"></label>' +
+          '<button class="icon-btn bh-fs-rowbtn" type="button" ' + actionAttr + '="fs-client-remove" data-index="' + i + '" aria-label="Remove client binding ' + (i + 1) + '" title="Remove binding">' + ic('x') + '</button>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+  }
+
+  function filesyncShareBlocksHtml(kind, draft) {
+    kind = kind === 'wiz' ? 'wiz' : 'set';
+    draft = draft || fsDraft(kind) || {};
+    var idp = fsIdp(kind);
+    var actionAttr = fsActionAttr(kind);
+    var mode = trim(draft.mode);
+    var serverHidden = mode === 'client';
+    var clientHidden = mode !== 'client';
+    var arrays = fsArrays(kind);
+    var activeCount = (arrays.serverShares || []).filter(function (r) { return r && !r.removed; }).length;
+    var zeroWarn = kind === 'set' && activeCount === 0;
+    return '<div class="bh-fs-blocks" id="' + idp + '-filesync-share-blocks" data-fs-blocks="' + kind + '">' +
+      '<div class="bh-fs-block" data-fs-block="server"' + (serverHidden ? ' hidden' : '') + '>' +
+        '<div class="bh-fs-block-head"><div class="bh-fs-block-title"><b>Server shares</b><span>FileSync serves these framework shares. Share paths must live under an allowed base directory.</span></div></div>' +
+        '<p class="set-err bh-fs-sec-err" role="alert" data-fs-err-key="fs_server" hidden></p>' +
+        '<div class="bh-fs-subhead"><span class="cap">Allowed base directories</span><button class="btn btn-secondary sm" type="button" ' + actionAttr + '="fs-base-add">' + ic('plus') + 'Add base directory</button></div>' +
+        '<div class="bh-fs-list" id="' + idp + '-filesync-base-dirs">' + fsBaseDirsInnerHtml(kind) + '</div>' +
+        '<p class="set-help">Directories are created on save if missing. Share paths must live under one of these roots.</p>' +
+        '<div class="bh-fs-subhead"><span class="cap">Shares</span><button class="btn btn-secondary sm" type="button" ' + actionAttr + '="fs-share-add">' + ic('plus') + 'Add share</button></div>' +
+        '<div class="bh-fs-list" id="' + idp + '-filesync-server-shares">' + fsServerSharesInnerHtml(kind) + '</div>' +
+        '<p class="set-err bh-fs-sec-err" role="alert" data-fs-err-key="server_shares" hidden></p>' +
+        (kind === 'set' ? '<div class="bh-fs-warn" data-fs-zero-warn' + (zeroWarn ? '' : ' hidden') + '>' + ic('info') + '<span>No server shares yet. FileSync will not serve anything until you add and save at least one share.</span></div>' : '') +
+      '</div>' +
+      '<div class="bh-fs-block" data-fs-block="client"' + (clientHidden ? ' hidden' : '') + '>' +
+        '<div class="bh-fs-block-head"><div class="bh-fs-block-title"><b>Client share bindings</b><span>Each binding syncs a local folder on this server to a share on a remote ByteHive FileSync server.</span></div>' +
+          '<button class="btn btn-secondary sm" type="button" ' + actionAttr + '="fs-client-add">' + ic('plus') + 'Add binding</button></div>' +
+        '<p class="set-err bh-fs-sec-err" role="alert" data-fs-err-key="shares" hidden></p>' +
+        '<div class="bh-fs-list" id="' + idp + '-filesync-client-shares">' + fsClientSharesInnerHtml(kind) + '</div>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function fsSyncModeVisibility(kind, mode, rootOpt) {
+    var root = rootOpt || fsFormRoot(kind);
+    if (!root) return;
+    var serverBlock = root.querySelector('[data-fs-blocks="' + kind + '"] [data-fs-block="server"]');
+    if (serverBlock) serverBlock.hidden = trim(mode) === 'client';
+    var clientBlock = root.querySelector('[data-fs-blocks="' + kind + '"] [data-fs-block="client"]');
+    if (clientBlock) clientBlock.hidden = trim(mode) !== 'client';
+  }
+
+  function fsUpdateZeroWarning(kind, rootOpt) {
+    if (kind !== 'set') return;
+    var root = rootOpt || fsFormRoot('set');
+    if (!root) return;
+    var el = root.querySelector('[data-fs-zero-warn]');
+    if (!el) return;
+    var rows = fsArrays('set').serverShares || [];
+    var n = rows.filter(function (r) { return r && !r.removed; }).length;
+    el.hidden = n > 0;
+  }
+
+  function fsApplyErrors(kind, errors, rootOpt) {
+    var root = rootOpt || fsFormRoot(kind);
+    if (!root) return;
+    var blocks = root.querySelector('[data-fs-blocks="' + kind + '"]');
+    if (!blocks) return;
+    var nodes = blocks.querySelectorAll('[data-fs-err-key]');
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      var key = node.getAttribute('data-fs-err-key');
+      var msg = (errors && errors[key]) ? errors[key] : '';
+      node.textContent = msg;
+      node.hidden = !msg;
+      var wrap = node.closest ? node.closest('.bh-fs-field, .bh-fs-base-row') : null;
+      if (wrap) {
+        var ctrl = wrap.querySelector('input, select, textarea');
+        if (ctrl) {
+          if (msg) ctrl.setAttribute('aria-invalid', 'true');
+          else ctrl.removeAttribute('aria-invalid');
+        }
+      }
+    }
+  }
+
+  function fsUpdateBaseDirsDom(kind) {
+    var el = document.getElementById(fsIdp(kind) + '-filesync-base-dirs');
+    if (el) el.innerHTML = fsBaseDirsInnerHtml(kind);
+  }
+
+  function fsUpdateServerListDom(kind) {
+    var el = document.getElementById(fsIdp(kind) + '-filesync-server-shares');
+    if (el) el.innerHTML = fsServerSharesInnerHtml(kind);
+  }
+
+  function fsUpdateClientListDom(kind) {
+    var el = document.getElementById(fsIdp(kind) + '-filesync-client-shares');
+    if (el) el.innerHTML = fsClientSharesInnerHtml(kind);
+  }
+
+  function fsReplaceBlocks(kind) {
+    var root = fsFormRoot(kind);
+    if (!root) return;
+    var old = root.querySelector('[data-fs-blocks="' + kind + '"]');
+    if (!old || !old.parentNode) return;
+    var tmp = document.createElement('div');
+    tmp.innerHTML = filesyncShareBlocksHtml(kind, fsDraft(kind));
+    if (tmp.firstChild) old.parentNode.replaceChild(tmp.firstChild, old);
+  }
+
+  function fsAutoAddBaseDir(kind, index) {
+    var arrays = fsArrays(kind);
+    var row = arrays.serverShares[index];
+    if (!row || row.existing || row.removed) return false;
+    var np = normalizeAbsPath(row.path);
+    if (!np.ok || np.root) return false;
+    var covered = (arrays.baseDirs || []).some(function (raw) {
+      var bn = normalizeAbsPath(raw);
+      return bn.ok && pathIsUnder(np.path, bn.path);
+    });
+    if (covered) return false;
+    var parent = parentDirOf(np.path);
+    if (parent === '/') return false;
+    var exists = (arrays.baseDirs || []).some(function (raw) {
+      var bn = normalizeAbsPath(raw);
+      return bn.ok && bn.path === parent;
+    });
+    if (exists) return false;
+    arrays.baseDirs.push(parent);
+    fsUpdateBaseDirsDom(kind);
+    return true;
+  }
+
+  function fsHandleInput(kind, el, fromChange) {
+    if (!el || !el.getAttribute) return false;
+    var field = el.getAttribute(fsFsAttr(kind));
+    if (!field) return false;
+    var idx = parseInt(el.getAttribute('data-index') || '', 10);
+    var arrays = fsArrays(kind);
+    var draft = fsDraft(kind);
+    if (!draft) return true;
+    var val = el.value == null ? '' : String(el.value);
+    if (field === 'base') {
+      if (idx >= 0) arrays.baseDirs[idx] = val;
+      return true;
+    }
+    if (field === 'server-name') {
+      if (arrays.serverShares[idx]) arrays.serverShares[idx].name = val;
+      return true;
+    }
+    if (field === 'server-path') {
+      if (arrays.serverShares[idx]) arrays.serverShares[idx].path = val;
+      fsClearAutoTimer(kind);
+      if (fromChange) {
+        fsAutoAddBaseDir(kind, idx);
+      } else {
+        fsAutoBaseTimers[kind] = setTimeout(function () {
+          fsAutoBaseTimers[kind] = null;
+          if (kind === 'wiz') {
+            if (!wiz.open || wizCurrentFormScope() !== 'filesync') return;
+          } else if (!isSettingsActive() || st.settings.scope !== 'filesync') {
+            return;
+          }
+          if (fsAutoAddBaseDir(kind, idx)) {
+            if (kind === 'wiz') refreshWizardUI();
+            else refreshSettingsUI();
+          }
+        }, 260);
+      }
+      return true;
+    }
+    if (field.indexOf('client-') === 0) {
+      var cf = field.slice(7);
+      var row = arrays.clientShares[idx];
+      if (!row) return true;
+      if (cf === 'adopt') row.adopt = !!el.checked;
+      else row[cf] = val;
+      return true;
+    }
+    return true;
+  }
+
+  function fsRowAction(kind, action, el) {
+    var arrays = fsArrays(kind);
+    var draft = fsDraft(kind);
+    if (!draft) return;
+    var idx = parseInt(el.getAttribute('data-index') || '', 10);
+    var idp = fsIdp(kind);
+    var focusId = '';
+    if (action === 'fs-base-add') {
+      arrays.baseDirs.push('');
+      fsUpdateBaseDirsDom(kind);
+      focusId = idp + '-filesync-base-' + (arrays.baseDirs.length - 1);
+    } else if (action === 'fs-base-remove') {
+      if (idx >= 0 && idx < arrays.baseDirs.length) arrays.baseDirs.splice(idx, 1);
+      fsUpdateBaseDirsDom(kind);
+      if (arrays.baseDirs.length) focusId = idp + '-filesync-base-' + Math.min(idx, arrays.baseDirs.length - 1);
+    } else if (action === 'fs-share-add') {
+      arrays.serverShares.push({ id: '', name: '', path: '', owner: '', existing: false, removed: false });
+      fsUpdateServerListDom(kind);
+      focusId = idp + '-filesync-share-' + (arrays.serverShares.length - 1) + '-name';
+    } else if (action === 'fs-share-remove') {
+      var row = arrays.serverShares[idx];
+      if (!row) return;
+      if (row.existing) row.removed = true;
+      else arrays.serverShares.splice(idx, 1);
+      fsUpdateServerListDom(kind);
+    } else if (action === 'fs-share-restore') {
+      var r2 = arrays.serverShares[idx];
+      if (r2) r2.removed = false;
+      fsUpdateServerListDom(kind);
+    } else if (action === 'fs-client-add') {
+      arrays.clientShares.push({ name: '', server_addr: '', local: '', share_id: '', adopt: false });
+      fsUpdateClientListDom(kind);
+      focusId = idp + '-filesync-client-' + (arrays.clientShares.length - 1) + '-name';
+    } else if (action === 'fs-client-remove') {
+      if (idx >= 0 && idx < arrays.clientShares.length) arrays.clientShares.splice(idx, 1);
+      fsUpdateClientListDom(kind);
+    } else {
+      return;
+    }
+    fsClearSaveError(kind);
+    if (kind === 'wiz') {
+      wizTouchScope('filesync');
+      wizClearActionError();
+      refreshWizardUI();
+    } else if (isSettingsActive()) {
+      refreshSettingsUI();
+      updateSettingsNav();
+    }
+    if (focusId) {
+      var f = document.getElementById(focusId);
+      if (f && typeof f.focus === 'function') {
+        try { f.focus({ preventScroll: true }); } catch (e) { try { f.focus(); } catch (e2) {} }
+        if (typeof f.scrollIntoView === 'function') {
+          try { f.scrollIntoView({ block: 'nearest' }); } catch (e3) {}
+        }
+      }
+    }
   }
 
   function settingsFieldsHtml(scope, ctx) {
@@ -3248,7 +4122,7 @@
     var storageAction = (ctx && ctx.storageAction) || 'settings-storage';
     var toggleAction = (ctx && ctx.toggleAction) || 'settings-toggle';
     var idsFor = function (field) { return fieldIds(scope, field, ctx); };
-    var help = function (field) { return settingsHelp(scope, field, d); };
+    var help = function (field) { return settingsHelp(scope, field, d, shareList); };
     if (scope === 'framework') {
       var tokenPh = (saved && saved.token_set) ? 'Set — leave blank to keep' : 'Not set — disabled';
       var tokenCtl = sInput('framework', 'http_token', d.http_token, { type: 'password', placeholder: tokenPh, autocomplete: 'new-password' }, ctx);
@@ -3263,12 +4137,14 @@
     }
     if (scope === 'filesync') {
       var client = trim(d.mode) === 'client';
+      var fsKind = (ctx && ctx.fsKind) ? ctx.fsKind : (ctx && ctx.idp === 'wiz' ? 'wiz' : 'set');
       return sRow('filesync', 'mode', 'mode', help('mode'), sSelect('filesync', 'mode', d.mode, [['server', 'server'], ['client', 'client']], {}, ctx), { ctrlCls: 'is-narrow' }, ctx) +
         sRow('filesync', 'bind_addr', 'bind_addr', help('bind_addr'), sInput('filesync', 'bind_addr', d.bind_addr, { placeholder: '0.0.0.0:7878', disabled: client }, ctx), { ctrlCls: 'is-mid', rowCls: client ? 'is-disabled' : '' }, ctx) +
         sRow('filesync', 'exclude_patterns', 'exclude_patterns', help('exclude_patterns'), sTextarea('filesync', 'exclude_patterns', d.exclude_patterns, 'set-patterns', 8, ctx), {}, ctx) +
         sRow('filesync', 'exclude_regex', 'exclude_regex', help('exclude_regex'), sTextarea('filesync', 'exclude_regex', d.exclude_regex, 'set-regex', 3, ctx), {}, ctx) +
         sRow('filesync', 'trash_expiry_days', 'trash_expiry_days', help('trash_expiry_days'), sInput('filesync', 'trash_expiry_days', d.trash_expiry_days, { type: 'number', min: 0, step: 1, inputmode: 'numeric' }, ctx), { ctrlCls: 'is-narrow' }, ctx) +
-        sRow('filesync', 'full_scan_interval_secs', 'full_scan_interval_secs', help('full_scan_interval_secs'), sInput('filesync', 'full_scan_interval_secs', d.full_scan_interval_secs, { type: 'number', min: 1, step: 1, inputmode: 'numeric' }, ctx), { ctrlCls: 'is-narrow' }, ctx);
+        sRow('filesync', 'full_scan_interval_secs', 'full_scan_interval_secs', help('full_scan_interval_secs'), sInput('filesync', 'full_scan_interval_secs', d.full_scan_interval_secs, { type: 'number', min: 1, step: 1, inputmode: 'numeric' }, ctx), { ctrlCls: 'is-narrow' }, ctx) +
+        filesyncShareBlocksHtml(fsKind, d);
     }
     if (scope === 'filebrowser') {
       var swIds = idsFor('allow_delete');
@@ -3286,7 +4162,7 @@
       '<button class="seg-btn" type="button" ' + actionAttr + '="' + esc(storageAction) + '" data-value="share" aria-pressed="' + (cloud ? 'false' : 'true') + '">Share-backed</button>' +
     '</div>';
     return sRow('notes', 'storage_mode', 'storage_mode', help('storage_mode'), seg, { labelledBy: modeIds.label, ctrlCls: 'is-mid' }, ctx) +
-      sRow('notes', 'share_id', 'share_id', help('share_id'), sSelect('notes', 'share_id', d.share_id, shareOptions(d.share_id, shareList), { disabled: cloud }, ctx), { ctrlCls: 'is-narrow', rowCls: cloud ? 'is-disabled' : '' }, ctx) +
+      sRow('notes', 'share_id', 'share_id', help('share_id'), sSelect('notes', 'share_id', shareOptionValue(d.share_id, shareList), shareOptions(d.share_id, shareList), { disabled: cloud }, ctx), { ctrlCls: 'is-narrow', rowCls: cloud ? 'is-disabled' : '' }, ctx) +
       sRow('notes', 'folder', 'folder', help('folder'), sInput('notes', 'folder', d.folder, { placeholder: 'Notes', disabled: cloud }, ctx), { ctrlCls: 'is-mid', rowCls: cloud ? 'is-disabled' : '' }, ctx) +
       sRow('notes', 'max_note_bytes', 'max_note_bytes', help('max_note_bytes'), sInput('notes', 'max_note_bytes', d.max_note_bytes, { type: 'number', min: 1, step: 1, inputmode: 'numeric' }, ctx), { ctrlCls: 'is-narrow' }, ctx);
   }
@@ -3294,7 +4170,7 @@
   function settingsFootInnerHtml(scope) {
     var s = st.settings.scopes[scope];
     var dirty = settingsDirty(scope);
-    var errors = validateSettings(scope, s.draft);
+    var errors = settingsValidate(scope, s.draft);
     var invalid = Object.keys(errors).length > 0;
     var notice = !!s.notice;
     var saving = !!st.settings.saving;
@@ -3343,7 +4219,8 @@
     var s = st.settings.scopes[scope];
     var problems = [];
     if (st.settings.metaError) problems.push('Status: ' + st.settings.metaError);
-    if (scope === 'notes' && st.settings.sharesError) problems.push('Shares: ' + st.settings.sharesError);
+    if (scope !== 'framework' && st.settings.sharesError) problems.push('Shares: ' + st.settings.sharesError);
+    if (scope === 'filesync' && st.settings.spacesError) problems.push('Base dirs: ' + st.settings.spacesError);
     var errHtml = problems.length
       ? '<p class="set-err" role="alert">' + esc(problems.join(' · ')) + ' <button class="tt" type="button" data-ops-action="settings-retry-meta">Retry</button></p>'
       : '';
@@ -3441,10 +4318,7 @@
     if (!el) return;
     var s = st.settings.scopes.notes;
     if (!s || !s.draft) return;
-    var cur = s.draft.share_id || '';
-    el.innerHTML = shareOptionsHtml(cur);
-    el.value = cur;
-    el.disabled = trim(s.draft.storage_mode) === 'cloud';
+    refreshNotesSelectEl(el, s.draft, st.settings.shares, trim(s.draft.storage_mode) === 'cloud');
   }
 
   function refreshSettingsUI() {
@@ -3464,12 +4338,14 @@
         var bindRow = bind.closest('.set-row');
         if (bindRow) bindRow.classList.toggle('is-disabled', client);
       }
+      fsSyncModeVisibility('set', d.mode, form);
+      fsUpdateZeroWarning('set', form);
     } else if (scope === 'notes') {
       var cloud = trim(d.storage_mode) === 'cloud';
       var shareSel = document.getElementById('set-notes-share_id');
       var folder = document.getElementById('set-notes-folder');
       if (shareSel) {
-        shareSel.disabled = cloud;
+        refreshNotesSelectEl(shareSel, d, st.settings.shares, cloud);
         var sr = shareSel.closest('.set-row');
         if (sr) sr.classList.toggle('is-disabled', cloud);
       }
@@ -3506,10 +4382,10 @@
       var f = row.getAttribute('data-set-row');
       if (!f) continue;
       var help = row.querySelector('.set-help');
-      if (help) help.innerHTML = settingsHelp(scope, f);
+      if (help) help.innerHTML = settingsHelp(scope, f, d, st.settings.shares);
     }
 
-    var errors = validateSettings(scope, d);
+    var errors = settingsValidate(scope, d);
     for (var k = 0; k < rows.length; k++) {
       var row2 = rows[k];
       var field = row2.getAttribute('data-set-row');
@@ -3525,6 +4401,7 @@
         else ctrl.removeAttribute('aria-invalid');
       }
     }
+    fsApplyErrors('set', errors, form);
 
     var nav = document.getElementById('settingsScopeNav');
     if (nav) {
@@ -3547,6 +4424,7 @@
       if (focus) focusScopeButton(scope);
       return;
     }
+    fsClearAutoTimer('set');
     st.settings.scope = scope;
     renderSettings();
     ensureSettingsMeta();
@@ -3614,6 +4492,16 @@
     updateSettingDraft(field, value, { change: !!fromChange });
   }
 
+  function handleSettingsFsField(el, fromChange) {
+    if (!st.active || st.tab !== 'settings' || st.settings.scope !== 'filesync') return;
+    var s = st.settings.scopes.filesync;
+    if (!s || !s.loaded || !s.draft) return;
+    var changed = fsHandleInput('set', el, fromChange);
+    if (!changed) return;
+    s.saveError = '';
+    refreshSettingsUI();
+  }
+
   function setSettingStorage(value) {
     if (!st.active || st.tab !== 'settings' || st.settings.scope !== 'notes') return;
     if (value !== 'cloud' && value !== 'share') return;
@@ -3659,7 +4547,7 @@
     var scope = st.settings.scope;
     var s = st.settings.scopes[scope];
     if (!s || !s.loaded || !s.draft) return;
-    var errors = validateSettings(scope, s.draft);
+    var errors = settingsValidate(scope, s.draft);
     if (Object.keys(errors).length) { refreshSettingsUI(); return; }
     if (!settingsDirty(scope)) return;
 
@@ -3698,6 +4586,33 @@
         savedOk = true;
         toast('Framework settings saved · restart the server to apply');
       } else {
+        if (scope === 'notes') normalizeShareSelectionInDraft('notes', s.draft, st.settings.shares);
+
+        if (scope === 'filesync' && trim(s.draft.mode) === 'server') {
+          if (s.fsServerError) {
+            s.saveError = 'Could not load existing shares or base directories: ' + s.fsServerError;
+            toast(s.saveError, 'err');
+            return;
+          }
+          var rec = await reconcileServerShares({
+            baseDirs: cloneJson(s.baseDirs || []),
+            serverShares: cloneJson(s.serverShares || [])
+          });
+          s.baseDirs = cloneJson(rec.baseDirs);
+          s.serverShares = cloneJson(rec.serverShares);
+          if (rec.live) storeLiveShares(rec.live);
+          if (!rec.ok) {
+            s.saveError = rec.error || 'Could not save server shares.';
+            toast(s.saveError, 'err');
+            return;
+          }
+          s.savedBaseDirs = cloneJson(rec.baseDirs);
+          s.savedServerShares = cloneJson(rec.serverShares);
+          s.baseDirs = cloneJson(rec.baseDirs);
+          s.serverShares = cloneJson(rec.serverShares);
+          s.fsServerError = '';
+        }
+
         var toml;
         try {
           toml = buildAppToml(scope, s.draft, s.raw);
@@ -3730,11 +4645,32 @@
         } else {
           fallbackSaveLocal(scope, s);
         }
+        // Refresh shares/spaces + status meta so Notes/FileBrowser see new shares.
+        await ensureSettingsMeta(true);
+        if (scope === 'filesync') {
+          if (trim(s.draft && s.draft.mode) === 'server') {
+            s.baseDirs = cloneJson(st.settings.base_dirs || []);
+            s.savedBaseDirs = cloneJson(st.settings.base_dirs || []);
+            s.serverShares = serverRowsFromShares(st.settings.shares || []);
+            s.savedServerShares = cloneJson(s.serverShares);
+            s.fsServerError = '';
+          }
+        }
+        if (scope === 'notes') {
+          normalizeNotesSettingsShareRefs();
+          updateNotesShareSelect();
+        }
         savedOk = true;
         toast(scopeDef(scope).label + ' settings saved · restart ' + RESTART_LABEL[scope] + ' to apply');
       }
     } finally {
       st.settings.saving = false;
+      if (scope === 'filesync' && st.settings.scope === scope) {
+        if (!savedOk) {
+          // Rebuild dynamic share rows after partial reconcile/failure state changes.
+          fsReplaceBlocks('set');
+        }
+      }
       if (savedOk && isSettingsActive()) {
         if (st.settings.scope === scope) renderSettings();
         else { updateSettingsNav(); updateSettingsHead(); }
@@ -3752,6 +4688,10 @@
     var s = st.settings.scopes[scope];
     if (!s || !s.saved || !settingsDirty(scope)) return;
     s.draft = cloneJson(s.saved);
+    if (scope === 'filesync') {
+      s.baseDirs = cloneJson(s.savedBaseDirs || []);
+      s.serverShares = cloneJson(s.savedServerShares || []);
+    }
     s.saveError = '';
     renderSettings();
     toast('Changes discarded · ' + scopeDef(scope).label + ' reverted to saved values');
@@ -3763,10 +4703,56 @@
   var WIZ_SCOPES = ['filesync', 'filebrowser', 'notes'];
 
   var WIZ_APP_TIPS = {
-    filesync: 'Works out of the box as a server on 0.0.0.0:7878 — no extra setup needed.',
-    filebrowser: 'Needs an existing absolute folder path on this server, such as /srv/bytehive/files.',
-    notes: 'Cloud mode stores notes on the server and works immediately.'
+    filesync: 'Server mode serves the framework shares you configure below. Client mode syncs local folders to a remote ByteHive FileSync server.',
+    filebrowser: 'Root is optional when shares exist; otherwise it needs an existing absolute folder path such as /srv/bytehive/files.',
+    notes: 'Cloud mode stores notes on the server and works immediately. Share-backed mode stores notes inside a configured share.'
   };
+
+  var FS_CSS =
+    '.bh-fs-blocks{display:flex;flex-direction:column;gap:18px;margin-top:18px}' +
+    '.bh-fs-block{border-top:1px solid var(--line);padding-top:14px;display:flex;flex-direction:column;gap:9px;min-width:0}' +
+    '.bh-fs-block[hidden]{display:none!important}' +
+    '.bh-fs-block-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px 14px;flex-wrap:wrap}' +
+    '.bh-fs-block-title{display:flex;flex-direction:column;gap:4px;min-width:0}' +
+    '.bh-fs-block-title b{font:600 12.5px/1.2 var(--sans);color:var(--t1);letter-spacing:-.005em}' +
+    '.bh-fs-block-title span{font-size:11.5px;line-height:1.5;color:var(--t3);max-width:68ch}' +
+    '.bh-fs-subhead{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:2px}' +
+    '.bh-fs-list{display:flex;flex-direction:column;gap:6px;min-width:0}' +
+    '.bh-fs-base-row{display:grid;grid-template-columns:minmax(0,1fr) 26px;gap:4px 6px;align-items:center}' +
+    '.bh-fs-base-row .set-err{grid-column:1 / -1;margin:0}' +
+    '.bh-fs-share-row{display:flex;flex-direction:column;gap:5px;border:1px solid var(--line-soft);border-radius:var(--r);padding:8px 9px;background:rgba(255,255,255,.012);min-width:0}' +
+    '.bh-fs-share-row.is-removed{opacity:.66;border-color:var(--red-line);background:var(--red-wash)}' +
+    '.bh-fs-share-row.is-removed .bh-fs-existing-name b{text-decoration:line-through;color:var(--t2)}' +
+    '.bh-fs-share-grid{display:grid;grid-template-columns:minmax(120px,190px) minmax(0,1fr) 26px;gap:7px 8px;align-items:start}' +
+    '.bh-fs-client-grid{display:grid;grid-template-columns:minmax(105px,1.05fr) minmax(115px,1fr) minmax(140px,1.3fr) minmax(90px,.8fr) auto 26px;gap:7px 8px;align-items:start}' +
+    '.bh-fs-field{display:flex;flex-direction:column;gap:4px;min-width:0;margin:0}' +
+    '.bh-fs-field>.cap{font-size:8.5px;letter-spacing:.09em;line-height:1.1}' +
+    '.bh-fs-field .set-err{margin:0}' +
+    '.bh-fs-check{display:flex;flex-direction:column;gap:4px;align-items:flex-start;min-width:0;margin:0;font:600 8.5px/1.1 var(--sans);letter-spacing:.09em;text-transform:uppercase;color:var(--t3)}' +
+    '.bh-fs-check .cb{margin-top:5px}' +
+    '.bh-fs-rowbtn{align-self:end;margin-bottom:1px}' +
+    '.bh-fs-existing{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;min-width:0}' +
+    '.bh-fs-existing-main{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1}' +
+    '.bh-fs-existing-name{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}' +
+    '.bh-fs-existing-name b{font:600 12px/1.25 var(--mono);color:var(--t1);word-break:break-word}' +
+    '.bh-fs-existing-meta{font:400 11px/1.45 var(--mono);color:var(--t3);word-break:break-all}' +
+    '.bh-fs-empty{font-size:11.5px;line-height:1.5;color:var(--t3);padding:9px 10px;border:1px dashed var(--line);border-radius:var(--r);background:rgba(255,255,255,.01)}' +
+    '.bh-fs-warn{display:flex;align-items:flex-start;gap:7px;padding:8px 9px;border:1px solid var(--amber-line);border-radius:var(--r);background:var(--amber-wash);font-size:11.5px;line-height:1.5;color:var(--t2)}' +
+    '.bh-fs-warn .ic{flex:none;width:13px;height:13px;margin-top:2px;color:var(--amber)}' +
+    '.bh-fs-sec-err{margin:0}' +
+    '@media (max-width:1000px){' +
+      '.bh-fs-client-grid{grid-template-columns:repeat(2,minmax(0,1fr)) 26px}' +
+      '.bh-fs-client-grid .bh-fs-rowbtn{grid-column:3;grid-row:1 / span 5}' +
+    '}' +
+    '@media (max-width:720px){' +
+      '.bh-fs-share-grid{grid-template-columns:minmax(0,1fr) 26px}' +
+      '.bh-fs-share-grid .bh-fs-field{grid-column:1}' +
+      '.bh-fs-share-grid .bh-fs-rowbtn{grid-column:2;grid-row:1 / span 2}' +
+      '.bh-fs-client-grid{grid-template-columns:minmax(0,1fr) 26px}' +
+      '.bh-fs-client-grid .bh-fs-field,.bh-fs-client-grid .bh-fs-check{grid-column:1}' +
+      '.bh-fs-client-grid .bh-fs-rowbtn{grid-column:2;grid-row:1 / span 5}' +
+      '.bh-fs-block-title span{font-size:11px}' +
+    '}';
 
   var WIZ_CSS =
     '.wiz-modal{width:min(760px,100%);max-width:760px}' +
@@ -3788,6 +4774,8 @@
     '.wiz-step.active .wiz-step-n{border-color:var(--accent);background:var(--accent);color:var(--accent-ink)}' +
     '.wiz-step.done{color:var(--t2)}' +
     '.wiz-step.done .wiz-step-n{border-color:var(--accent-line);background:var(--accent-wash);color:var(--accent)}' +
+    '.wiz-step.saved{color:var(--t2)}' +
+    '.wiz-step.saved .wiz-step-n{border-color:var(--ok-line);background:var(--ok-wash);color:var(--ok)}' +
     '.wiz-step.fail{color:var(--red)}' +
     '.wiz-step.fail .wiz-step-n{border-color:var(--red-line);background:var(--red-wash);color:var(--red)}' +
     '.wiz-step-sep{flex:none;width:14px;height:1px;margin:0 5px;background:var(--line)}' +
@@ -3878,6 +4866,11 @@
     raw: {},
     shares: [],
     sharesErr: '',
+    baseDirs: [],
+    spacesErr: '',
+    serverLoadError: '',
+    serverShares: [],
+    savedScopes: {},
     results: {},
     touched: {},
     initialRunning: false,
@@ -3932,6 +4925,7 @@
   function wizFieldCtx(scope) {
     return {
       idp: 'wiz',
+      fsKind: 'wiz',
       draft: wiz.drafts[scope],
       saved: null,
       shares: wiz.shares || [],
@@ -3941,6 +4935,34 @@
       toggleAction: 'toggle',
       rowAttr: 'data-wiz-row'
     };
+  }
+
+  function wizValidationCtx(scope) {
+    if (scope === 'filesync') {
+      return {
+        baseDirs: wiz.baseDirs || [],
+        serverShares: wiz.serverShares || [],
+        serverLoadError: wiz.serverLoadError || '',
+        requireServerShare: true
+      };
+    }
+    return { shares: wiz.shares || [] };
+  }
+
+  function wizValidateDraft(scope, draft) {
+    return validateSettings(scope, draft || {}, wizValidationCtx(scope));
+  }
+
+  function wizAppTip(scope) {
+    if (scope === 'filebrowser') {
+      var shares = wiz.shares || [];
+      if (shares.length) {
+        var names = shares.slice(0, 5).map(function (sh) { return str(sh.name || sh.id); }).filter(Boolean);
+        return 'Root is optional — leave it empty to expose the configured shares: ' + names.join(', ') + (shares.length > 5 ? ', …' : '') + '. Set a root only to expose a different absolute folder.';
+      }
+      return 'Needs an existing absolute folder path on this server, such as /srv/bytehive/files, or add a server share in FileSync first.';
+    }
+    return WIZ_APP_TIPS[scope] || '';
   }
 
   function wizStepList() {
@@ -3966,7 +4988,8 @@
     return step && step.type === 'app' ? step.scope : '';
   }
 
-  function wizInitState(mode, scope, appsList, sharesRes) {
+  function wizInitState(mode, scope, appsList, sharesRes, spacesRes) {
+    fsClearAutoTimer('wiz');
     wiz.mode = mode;
     wiz.scope = scope || '';
     wiz.step = 0;
@@ -3976,6 +4999,11 @@
     wiz.raw = {};
     wiz.results = {};
     wiz.touched = {};
+    wiz.savedScopes = {};
+    wiz.baseDirs = [];
+    wiz.spacesErr = '';
+    wiz.serverShares = [];
+    wiz.serverLoadError = '';
     wiz.initialRunning = false;
     wiz.initialStatus = '';
     wiz.busy = false;
@@ -3994,13 +5022,15 @@
       wiz.drafts[s] = wizDraftFor(s, rawCfg || {});
       wiz.selected[s] = false;
     });
-    if (sharesRes && sharesRes.ok && sharesRes.data && Array.isArray(sharesRes.data.shares)) {
-      wiz.shares = sharesRes.data.shares;
-      wiz.sharesErr = '';
-    } else {
-      wiz.shares = [];
-      wiz.sharesErr = sharesRes && !sharesRes.ok ? errorText(sharesRes) : '';
-    }
+    var sharesOk = !!(sharesRes && sharesRes.ok && sharesRes.data);
+    wiz.shares = sharesOk ? normalizeLiveShares(sharesRes.data.shares) : [];
+    wiz.sharesErr = sharesOk ? '' : (sharesRes ? errorText(sharesRes) : '');
+    var spacesOk = !!(spacesRes && spacesRes.ok && spacesRes.data);
+    wiz.baseDirs = spacesOk ? normalizeBaseDirsData(spacesRes.data.base_dirs) : [];
+    wiz.spacesErr = spacesOk ? '' : (spacesRes ? errorText(spacesRes) : '');
+    wiz.serverLoadError = [wiz.sharesErr, wiz.spacesErr].filter(Boolean).join(' · ');
+    wiz.serverShares = serverRowsFromShares(wiz.shares);
+    normalizeShareSelectionInDraft('notes', wiz.drafts.notes, wiz.shares);
     if (mode === 'app' && scope) {
       var info = wiz.apps[scope];
       wiz.selected[scope] = true;
@@ -4015,17 +5045,19 @@
     wiz.launching = true;
     var results = await Promise.all([
       apiCall('GET', '/api/core/apps'),
-      apiCall('GET', '/api/core/shares')
+      apiCall('GET', '/api/core/shares'),
+      apiCall('GET', '/api/core/spaces')
     ]);
     wiz.launching = false;
     if (!wizIsAdmin() || wiz.open) return false;
     var appsRes = results[0];
     var sharesRes = results[1];
+    var spacesRes = results[2];
     if (!appsRes || !appsRes.ok || !appsRes.data || !Array.isArray(appsRes.data.apps)) {
       toast('Could not load apps for setup' + (appsRes ? ': ' + errorText(appsRes) : '.'), 'err');
       return false;
     }
-    wizInitState('onboarding', '', appsRes.data.apps, sharesRes);
+    wizInitState('onboarding', '', appsRes.data.apps, sharesRes, spacesRes);
     WIZ_SCOPES.forEach(function (scope) {
       var info = wiz.apps[scope];
       var running = info && str(info.status).toLowerCase() === 'running';
@@ -4042,23 +5074,25 @@
     var results = await pendingCall('wizard:open:' + name, btn, function () {
       return Promise.all([
         apiCall('GET', '/api/core/apps/' + encodeURIComponent(name)),
-        apiCall('GET', '/api/core/shares')
+        apiCall('GET', '/api/core/shares'),
+        apiCall('GET', '/api/core/spaces')
       ]);
     });
     wiz.launching = false;
     if (!wizIsAdmin() || wiz.open) return;
     if (!results || results.skipped) return;
-    if (!results[0] || !results[1]) {
+    if (!results[0] || !results[1] || !results[2]) {
       toast('Could not load ' + scopeDef(name).label + ' settings.', 'err');
       return;
     }
     var infoRes = results[0];
     var sharesRes = results[1];
+    var spacesRes = results[2];
     if (!infoRes.ok || !infoRes.data) {
       toast('Could not load ' + scopeDef(name).label + ' settings: ' + errorText(infoRes), 'err');
       return;
     }
-    wizInitState('app', name, [infoRes.data], sharesRes);
+    wizInitState('app', name, [infoRes.data], sharesRes, spacesRes);
     wizOpenModal();
   }
 
@@ -4173,6 +5207,7 @@
   }
 
   function wizCleanupDom() {
+    fsClearAutoTimer('wiz');
     if (wiz.captureAttached) {
       document.removeEventListener('keydown', wizOnDocKeydownCapture, true);
       document.removeEventListener('click', wizOnDocClickCapture, true);
@@ -4191,6 +5226,7 @@
       var num = String(idx + 1);
       var rs = st.type === 'app' && wiz.results[st.scope] ? wiz.results[st.scope].state : '';
       if (rs === 'ok') { cls += ' done'; num = ic('check'); }
+      else if (rs === 'saved') { cls += ' saved'; num = ic('check'); }
       else if (rs === 'err') { cls += ' fail'; num = '!'; }
       if (idx === wiz.step) cls += ' active';
       else if (idx < wiz.step && cls.indexOf('done') === -1 && cls.indexOf('fail') === -1) { cls += ' done'; num = ic('check'); }
@@ -4263,7 +5299,7 @@
       '<span class="wiz-app-main">' +
         '<span class="wiz-app-name"><b>' + esc(def.label) + '</b>' + pill + '</span>' +
         '<span class="wiz-app-desc">' + esc(wizAppDesc(scope)) + '</span>' +
-        '<span class="wiz-app-tip">' + esc(WIZ_APP_TIPS[scope] || '') + '</span>' +
+        '<span class="wiz-app-tip">' + esc(wizAppTip(scope)) + '</span>' +
       '</span>' +
       '<input class="cb wiz-app-cb" type="checkbox" data-wiz-app="' + esc(scope) + '"' + (on ? ' checked' : '') + ' aria-label="' + esc('Run ' + def.label) + '">' +
     '</label>';
@@ -4285,15 +5321,18 @@
     var statusInfo = appStatusInfo(statusRaw);
     var showDetail = detail && detail.toLowerCase() !== statusInfo.label.toLowerCase();
     var alert = '';
-    if (wiz.mode === 'app' && wiz.actionError) {
-      alert = wizAlertHtml(wiz.actionError, (wiz.initialRunning ? 'Apply & restart failed.' : 'Save & start failed.'));
+    if (wiz.actionError) {
+      var alertHeading = wiz.mode === 'app'
+        ? (wiz.initialRunning ? 'Apply & restart failed.' : 'Save & start failed.')
+        : ('Could not save ' + def.label + '.');
+      alert = wizAlertHtml(wiz.actionError, alertHeading);
     }
     var sharesNote = '';
     if (scope === 'notes') {
       if (wiz.sharesErr) {
         sharesNote = '<div class="wiz-note warn">' + ic('alert') + '<span>Could not load shares: ' + esc(wiz.sharesErr) + ' Share-backed notes need a share; Cloud mode still works.</span></div>';
       } else if (!(wiz.shares || []).length) {
-        sharesNote = '<div class="wiz-note">' + ic('info') + '<span>No shares exist yet. Cloud mode works without one; create a share in Files first to use Share-backed notes.</span></div>';
+        sharesNote = '<div class="wiz-note">' + ic('info') + '<span>No shares exist yet. Cloud mode works without one; add a server share in FileSync to use Share-backed notes.</span></div>';
       }
     }
     return '<div class="wiz-body">' +
@@ -4310,7 +5349,7 @@
           '</p>' +
         '</div>' +
       '</div>' +
-      '<div class="wiz-note">' + ic('info') + '<span>' + esc(WIZ_APP_TIPS[scope] || '') + '</span></div>' +
+      '<div class="wiz-note">' + ic('info') + '<span>' + esc(wizAppTip(scope)) + '</span></div>' +
       '<div class="set-form wiz-form" id="wizForm">' + settingsFieldsHtml(scope, wizFieldCtx(scope)) + '</div>' +
       sharesNote +
     '</div>';
@@ -4320,7 +5359,23 @@
     var d = normalizeDraft(scope, wiz.drafts[scope] || {});
     if (scope === 'filesync') {
       var facts = [['mode', d.mode]];
-      if (d.mode === 'server') facts.push(['bind_addr', d.bind_addr]);
+      if (d.mode === 'client') {
+        var bindings = d.shares || [];
+        facts.push(['client_bindings', bindings.length ? bindings.map(function (r) {
+          var txt = (trim(r.name) || '(unnamed)') + ' → ' + trim(r.local) + ' @ ' + trim(r.server_addr);
+          if (trim(r.share_id)) txt += ' · share ' + trim(r.share_id);
+          if (r.adopt) txt += ' · adopt';
+          return txt;
+        }).join(' · ') : '(none)']);
+      } else {
+        facts.push(['bind_addr', d.bind_addr]);
+        var srows = (wiz.serverShares || []).filter(function (r) { return r && !r.removed; });
+        facts.push(['server_shares', srows.length ? srows.map(function (r) {
+          return (trim(r.name) || '(unnamed)') + ' → ' + trim(r.path);
+        }).join(' · ') : '(none)']);
+        var bases = (wiz.baseDirs || []).map(function (x) { return trim(x); }).filter(Boolean);
+        facts.push(['base_dirs', bases.length ? bases.join(' · ') : '(none)']);
+      }
       facts.push(['trash_expiry_days', d.trash_expiry_days]);
       facts.push(['full_scan_interval_secs', d.full_scan_interval_secs]);
       var pat = linesToArray(d.exclude_patterns).length;
@@ -4332,16 +5387,26 @@
       return facts;
     }
     if (scope === 'filebrowser') {
+      var shares = wiz.shares || [];
+      var rootFact = d.root;
+      if (!rootFact) {
+        rootFact = shares.length
+          ? 'Optional — exposes shares: ' + shares.map(function (s) { return str(s.name || s.id); }).filter(Boolean).join(', ')
+          : '(required — no shares configured)';
+      }
       return [
-        ['root', d.root],
+        ['root', rootFact],
         ['max_upload_mb', d.max_upload_mb + ' MiB'],
         ['allow_delete', d.allow_delete ? 'On' : 'Off']
       ];
     }
     if (d.storage_mode === 'share') {
+      var sel = d.share_id;
+      var sm = findShareRef(sel, wiz.shares || []);
+      var shareFact = sm ? (str(sm.name || sm.id) + (sm.name && sm.id && sm.name !== sm.id ? ' (' + sm.id + ')' : '')) : (sel || '(none)');
       return [
         ['storage', 'Share-backed'],
-        ['share_id', d.share_id],
+        ['share_id', shareFact],
         ['folder', d.folder || '(share root)'],
         ['max_note_bytes', d.max_note_bytes + ' bytes']
       ];
@@ -4357,6 +5422,7 @@
     if (stt === 'saving') return '<span class="pill hold"><i class="dot warn pulse" aria-hidden="true"></i>Saving…</span>';
     if (stt === 'starting') return '<span class="pill hold"><i class="dot warn pulse" aria-hidden="true"></i>Starting…</span>';
     if (stt === 'ok') return '<span class="pill ok">' + ic('check') + 'Started</span>';
+    if (stt === 'saved') return '<span class="pill">' + ic('check') + 'Saved — not started</span>';
     if (stt === 'err') return '<span class="pill err">' + ic('alert') + 'Failed</span>';
     return '<span class="pill">Ready to apply</span>';
   }
@@ -4425,7 +5491,7 @@
       right = '<button class="btn btn-primary" type="button" data-wiz-action="skip-cancel"' + dis + '>Keep setting up</button>';
     } else if (wiz.mode === 'app') {
       var scope = wiz.scope;
-      var errors = validateSettings(scope, wiz.drafts[scope] || {});
+      var errors = wizValidateDraft(scope, wiz.drafts[scope] || {});
       var invalid = Object.keys(errors).length > 0;
       left = '<button class="btn btn-secondary" type="button" data-wiz-action="cancel"' + dis + '>Cancel</button>';
       var label = wiz.initialRunning ? 'Apply & restart' : 'Save & start';
@@ -4445,13 +5511,15 @@
         left = '<button class="btn btn-ghost sm wiz-skip" type="button" data-wiz-action="skip"' + dis + '>' + esc(skipText) + '</button>';
         right = '<button class="btn btn-primary" type="button" data-wiz-action="next"' + dis + '>Continue' + ic('arrowRight') + '</button>';
       } else if (step.type === 'app') {
-        var appErrors = validateSettings(step.scope, wiz.drafts[step.scope] || {});
+        var appErrors = wizValidateDraft(step.scope, wiz.drafts[step.scope] || {});
         var bad = Object.keys(appErrors).length > 0;
         var appIdx = -1;
         steps.forEach(function (s, i) { if (s.type === 'app' && s.scope === step.scope) appIdx = i; });
         var nextIsReview = appIdx >= 0 && appIdx === steps.length - 2;
         left = '<button class="btn btn-secondary" type="button" data-wiz-action="back"' + dis + '>Back</button>';
-        right = '<button class="btn btn-primary" type="button" data-wiz-action="next"' + ((bad || busy) ? ' disabled' : '') + '>' + esc(nextIsReview ? 'Review' : 'Next') + ic('arrowRight') + '</button>';
+        var nextLabel = nextIsReview ? 'Review' : 'Next';
+        right = '<button class="btn btn-primary" type="button" data-wiz-action="next"' + ((bad || busy) ? ' disabled' : '') + '>' +
+          (busy ? '<span class="dot warn pulse" aria-hidden="true"></span>' + esc(wiz.phase === 'removing' ? 'Removing…' : 'Saving…') : esc(nextLabel) + ic('arrowRight')) + '</button>';
         if (bad) note = 'Resolve errors to continue.';
       } else {
         left = '<button class="btn btn-secondary" type="button" data-wiz-action="back"' + dis + '>Back</button>' +
@@ -4551,6 +5619,7 @@
         var bindRow = bind.closest('.set-row');
         if (bindRow) bindRow.classList.toggle('is-disabled', clientMode);
       }
+      fsSyncModeVisibility('wiz', d.mode, form);
     } else if (scope === 'filebrowser') {
       var sw = document.getElementById('wiz-filebrowser-allow_delete');
       if (sw) {
@@ -4562,7 +5631,7 @@
       var cloud = trim(d.storage_mode) === 'cloud';
       var shareSel = document.getElementById('wiz-notes-share_id');
       if (shareSel) {
-        shareSel.disabled = cloud || wiz.busy;
+        refreshNotesSelectEl(shareSel, d, wiz.shares, cloud || wiz.busy);
         var sr = shareSel.closest('.set-row');
         if (sr) sr.classList.toggle('is-disabled', cloud);
       }
@@ -4578,13 +5647,13 @@
       }
     }
     var rows = form.querySelectorAll('.set-row');
-    var errors = validateSettings(scope, d);
+    var errors = wizValidateDraft(scope, d);
     for (var r = 0; r < rows.length; r++) {
       var row = rows[r];
       var field = row.getAttribute('data-wiz-row');
       if (!field) continue;
       var help = row.querySelector('.set-help');
-      if (help) help.innerHTML = settingsHelp(scope, field, d);
+      if (help) help.innerHTML = settingsHelp(scope, field, d, wiz.shares);
       var errEl = row.querySelector('.set-err');
       var msg = errors[field] || '';
       if (errEl) { errEl.textContent = msg; errEl.hidden = !msg; }
@@ -4594,17 +5663,27 @@
         else ctrl.removeAttribute('aria-invalid');
       }
     }
+    fsApplyErrors('wiz', errors, form);
   }
 
   function wizFocusFirstInvalid(scope) {
-    var errors = validateSettings(scope, wiz.drafts[scope] || {});
+    var errors = wizValidateDraft(scope, wiz.drafts[scope] || {});
     var keys = Object.keys(errors);
     if (!keys.length) return false;
     var root = document.getElementById('wizRoot');
     if (!root) return false;
+    function findEl(key) {
+      var m;
+      if (/^[a-z_]+$/.test(key)) return document.getElementById('wiz-' + scope + '-' + key);
+      if ((m = /^base_dirs\.(\d+)$/.exec(key)) && scope === 'filesync') return document.getElementById('wiz-filesync-base-' + m[1]);
+      if ((m = /^server_shares\.(\d+)\.(name|path)$/.exec(key)) && scope === 'filesync') return document.getElementById('wiz-filesync-share-' + m[1] + '-' + m[2]);
+      if ((m = /^shares\.(\d+)\.(name|server_addr|local)$/.exec(key)) && scope === 'filesync') return document.getElementById('wiz-filesync-client-' + m[1] + '-' + m[2]);
+      return null;
+    }
     for (var i = 0; i < keys.length; i++) {
-      var el = root.querySelector('#wiz-' + scope + '-' + keys[i]);
-      if (el && !el.disabled && typeof el.focus === 'function') {
+      var el = findEl(keys[i]);
+      if (!el || el.disabled) continue;
+      if (typeof el.focus === 'function') {
         try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
         if (typeof el.scrollIntoView === 'function') {
           try { el.scrollIntoView({ block: 'nearest' }); } catch (e3) {}
@@ -4631,6 +5710,63 @@
     }
   }
 
+  function wizApplySelection(scope, on) {
+    wiz.selected[scope] = on;
+    if (on) {
+      if (!wiz.results[scope]) wiz.results[scope] = { state: 'pending', error: '' };
+    } else {
+      delete wiz.results[scope];
+      delete wiz.savedScopes[scope];
+    }
+    var card = document.querySelector('#wizRoot [data-wiz-app-card="' + scope + '"]');
+    if (card) card.classList.toggle('on', on);
+    updateWizStepper();
+    updateWizChooseNote();
+    updateWizFoot();
+  }
+
+  async function wizRemoveSavedScopeThenDeselect(scope) {
+    if (!wiz.open || wiz.busy) return;
+    var session = wiz.session;
+    var def = scopeDef(scope);
+    wiz.busy = true;
+    wiz.phase = 'removing';
+    renderWizard();
+    var res = await apiCall('DELETE', '/api/core/apps/' + encodeURIComponent(scope) + '/config');
+    if (!wiz.open || session !== wiz.session) return;
+    wiz.busy = false;
+    wiz.phase = '';
+    if (!res.ok) {
+      toast(res.error || 'Could not remove saved ' + def.label + ' configuration', 'err');
+      renderWizard('#wizTitle');
+      return;
+    }
+    wiz.touched[scope] = true;
+    wizApplySelection(scope, false);
+    renderWizard('#wizTitle');
+    toast(def.label + ' configuration removed');
+  }
+
+  function wizSetSelected(scope, on) {
+    if (!wiz.open || wiz.busy) return;
+    if (WIZ_SCOPES.indexOf(scope) === -1) return;
+    on = !!on;
+    if (!on && wiz.savedScopes[scope]) {
+      wizRemoveSavedScopeThenDeselect(scope);
+      return;
+    }
+    wizApplySelection(scope, on);
+  }
+
+  function wizHandleFsField(el, fromChange) {
+    if (!wiz.open || wiz.busy) return;
+    var changed = fsHandleInput('wiz', el, fromChange);
+    if (!changed) return;
+    wizTouchScope('filesync');
+    wizClearActionError();
+    refreshWizardUI();
+  }
+
   function wizHandleSettingChange(el, fromChange) {
     if (!wiz.open || wiz.busy) return;
     var field = el.getAttribute('data-wiz-setting');
@@ -4644,25 +5780,8 @@
     if (d[field] === value) return;
     d[field] = value;
     wizTouchScope(scope);
-    if (wiz.mode === 'app') wizClearActionError();
+    wizClearActionError();
     refreshWizardUI();
-  }
-
-  function wizSetSelected(scope, on) {
-    if (!wiz.open || wiz.busy) return;
-    if (WIZ_SCOPES.indexOf(scope) === -1) return;
-    on = !!on;
-    wiz.selected[scope] = on;
-    if (on) {
-      if (!wiz.results[scope]) wiz.results[scope] = { state: 'pending', error: '' };
-    } else {
-      delete wiz.results[scope];
-    }
-    var card = document.querySelector('#wizRoot [data-wiz-app-card="' + scope + '"]');
-    if (card) card.classList.toggle('on', on);
-    updateWizStepper();
-    updateWizChooseNote();
-    updateWizFoot();
   }
 
   function wizSetStorageValue(value) {
@@ -4673,7 +5792,7 @@
     if (!d || d.storage_mode === value) return;
     d.storage_mode = value;
     wizTouchScope(scope);
-    if (wiz.mode === 'app') wizClearActionError();
+    wizClearActionError();
     refreshWizardUI();
   }
 
@@ -4685,7 +5804,7 @@
     if (!d) return;
     d.allow_delete = !d.allow_delete;
     wizTouchScope(scope);
-    if (wiz.mode === 'app') wizClearActionError();
+    wizClearActionError();
     refreshWizardUI();
   }
 
@@ -4698,27 +5817,146 @@
       return;
     }
     if (step.type === 'app') {
-      var errors = validateSettings(step.scope, wiz.drafts[step.scope] || {});
+      var errors = wizValidateDraft(step.scope, wiz.drafts[step.scope] || {});
       if (Object.keys(errors).length) {
         refreshWizardUI();
         wizFocusFirstInvalid(step.scope);
         return;
       }
-      wiz.step += 1;
-      renderWizard('#wizTitle');
+      if (wiz.mode === 'onboarding') {
+        wizSaveStepAndAdvance(step.scope);
+      } else {
+        wiz.step += 1;
+        renderWizard('#wizTitle');
+      }
       return;
     }
     wizFinishOnboarding();
   }
 
+  async function wizSaveScopeConfig(scope, session) {
+    var draft = wiz.drafts[scope];
+    if (!draft) return { ok: false, error: 'No settings draft.' };
+    if (scope === 'filesync' && trim(draft.mode) === 'server') {
+      var rec = await reconcileServerShares({
+        baseDirs: cloneJson(wiz.baseDirs || []),
+        serverShares: cloneJson(wiz.serverShares || [])
+      });
+      if (!wiz.open || session !== wiz.session) return { ok: false, cancelled: true, error: '' };
+      wiz.baseDirs = cloneJson(rec.baseDirs);
+      wiz.serverShares = cloneJson(rec.serverShares);
+      if (rec.live && rec.live.sharesOk) {
+        wiz.shares = normalizeLiveShares(rec.live.shares || []);
+        wiz.sharesErr = '';
+      }
+      if (rec.live && rec.live.spacesOk) {
+        wiz.baseDirs = normalizeBaseDirsData(rec.live.baseDirs || []);
+        wiz.spacesErr = '';
+      }
+      wiz.serverLoadError = '';
+      normalizeShareSelectionInDraft('notes', wiz.drafts.notes, wiz.shares);
+      if (!rec.ok) return { ok: false, error: rec.error || 'Could not save server shares.' };
+    }
+    if (scope === 'notes') normalizeShareSelectionInDraft('notes', draft, wiz.shares);
+    var toml;
+    try {
+      toml = buildAppToml(scope, draft, wiz.raw[scope] || {});
+    } catch (err) {
+      return { ok: false, error: (err && err.message) ? err.message : 'Could not serialize configuration.' };
+    }
+    var put = await apiCall('PUT', '/api/core/apps/' + encodeURIComponent(scope) + '/config', { toml: toml });
+    if (!wiz.open || session !== wiz.session) return { ok: false, cancelled: true, error: '' };
+    if (!put.ok) return { ok: false, error: put.error || 'Could not save configuration.' };
+    wiz.touched[scope] = true;
+    var results = await Promise.all([
+      apiCall('GET', '/api/core/apps/' + encodeURIComponent(scope)),
+      fetchSharesAndSpaces(),
+      apiCall('GET', '/api/core/status')
+    ]);
+    if (!wiz.open || session !== wiz.session) return { ok: false, cancelled: true, error: '' };
+    var infoRes = results[0];
+    var live = results[1];
+    var statusRes = results[2];
+    if (statusRes && statusRes.ok && statusRes.data && Array.isArray(statusRes.data.apps)) {
+      statusRes.data.apps.forEach(function (info) {
+        var n = str(info && info.name);
+        if (!n || !wiz.apps[n]) return;
+        ['version', 'description', 'status', 'status_detail', 'uptime_secs', 'config_toml', 'config_json'].forEach(function (k) {
+          if (info[k] !== undefined) wiz.apps[n][k] = info[k];
+        });
+      });
+    }
+    if (infoRes && infoRes.ok && infoRes.data) {
+      wiz.apps[scope] = Object.assign({}, wiz.apps[scope] || {}, infoRes.data);
+      var rawCfg = parseConfigJson(infoRes.data.config_json);
+      if (rawCfg) {
+        wiz.raw[scope] = cloneJson(rawCfg);
+        wiz.drafts[scope] = wizDraftFor(scope, rawCfg);
+      }
+    }
+    if (live) {
+      if (live.sharesOk) {
+        wiz.shares = normalizeLiveShares(live.shares || []);
+        wiz.sharesErr = '';
+        wiz.serverShares = serverRowsFromShares(wiz.shares);
+      } else {
+        wiz.sharesErr = live.sharesErr || 'Could not load shares.';
+      }
+      if (live.spacesOk) {
+        wiz.baseDirs = normalizeBaseDirsData(live.baseDirs || []);
+        wiz.spacesErr = '';
+      } else {
+        wiz.spacesErr = live.spacesErr || 'Could not load base directories.';
+      }
+      wiz.serverLoadError = [wiz.sharesErr, wiz.spacesErr].filter(Boolean).join(' · ');
+    }
+    normalizeShareSelectionInDraft('notes', wiz.drafts.notes, wiz.shares);
+    return { ok: true };
+  }
+
+  async function wizSaveStepAndAdvance(scope) {
+    if (!wiz.open || wiz.mode !== 'onboarding' || wiz.busy) return;
+    var session = wiz.session;
+    var r = wiz.results[scope] || { state: 'pending', error: '' };
+    wiz.busy = true;
+    wiz.phase = 'saving';
+    wiz.actionError = '';
+    r.state = 'saving';
+    r.error = '';
+    wiz.results[scope] = r;
+    renderWizard();
+    var res = await wizSaveScopeConfig(scope, session);
+    if (!wiz.open || session !== wiz.session) return;
+    wiz.busy = false;
+    wiz.phase = '';
+    if (!res || res.cancelled) return;
+    if (!res.ok) {
+      r.state = 'err';
+      r.error = res.error || 'Could not save configuration.';
+      wiz.results[scope] = r;
+      wiz.actionError = r.error;
+      renderWizard('#wizTitle');
+      return;
+    }
+    r.state = 'saved';
+    r.error = '';
+    wiz.results[scope] = r;
+    wiz.savedScopes[scope] = true;
+    wiz.actionError = '';
+    wiz.step += 1;
+    renderWizard('#wizTitle');
+  }
+
   function wizBack() {
     if (!wiz.open || wiz.busy) return;
+    fsClearAutoTimer('wiz');
     if (wiz.step > 0) wiz.step -= 1;
     renderWizard('#wizTitle');
   }
 
   function wizChangeApps() {
     if (!wiz.open || wiz.busy) return;
+    fsClearAutoTimer('wiz');
     wiz.step = 0;
     wiz.completeError = '';
     renderWizard('#wizTitle');
@@ -4726,6 +5964,7 @@
 
   function wizEditScope(scope) {
     if (!wiz.open || wiz.busy) return;
+    fsClearAutoTimer('wiz');
     var steps = wizStepList();
     for (var i = 0; i < steps.length; i++) {
       if (steps[i].type === 'app' && steps[i].scope === scope) {
@@ -4781,7 +6020,32 @@
     if (SCOPE_IDS.indexOf(scope) === -1 || scope === 'framework') return;
     var s = st.settings.scopes[scope];
     if (!s || !s.loaded || s.loading) return;
-    var r = await apiCall('GET', '/api/core/apps/' + encodeURIComponent(scope));
+    var reqs = [
+      apiCall('GET', '/api/core/apps/' + encodeURIComponent(scope)),
+      apiCall('GET', '/api/core/shares')
+    ];
+    if (scope === 'filesync') reqs.push(apiCall('GET', '/api/core/spaces'));
+    var results = await Promise.all(reqs);
+    var r = results[0];
+    var sharesRes = results[1];
+    var spacesRes = results[2] || null;
+    var live;
+    if (scope === 'filesync') {
+      live = buildLiveFromResponses(sharesRes, spacesRes);
+    } else {
+      var sOk = !!(sharesRes && sharesRes.ok && sharesRes.data);
+      live = {
+        sharesOk: sOk,
+        spacesOk: true,
+        shares: sOk ? normalizeLiveShares(sharesRes.data.shares) : null,
+        baseDirs: null,
+        sharesErr: sOk ? '' : (sharesRes ? errorText(sharesRes) : 'Shares request failed.'),
+        spacesErr: '',
+        ok: sOk,
+        error: sOk ? '' : (sharesRes ? errorText(sharesRes) : 'Shares request failed.')
+      };
+    }
+    storeLiveShares(live);
     if (!r.ok || !r.data) return;
     var rawCfg = parseConfigJson(r.data.config_json);
     if (!rawCfg) return;
@@ -4793,7 +6057,20 @@
     s.loaded = true;
     s.error = '';
     s.saveError = '';
+    s.notice = false;
     updateMetaAppFromInfo(r.data);
+    if (scope === 'notes') normalizeNotesSettingsShareRefs();
+    if (scope === 'filesync') {
+      var bases = cloneJson(live.spacesOk ? (live.baseDirs || []) : (st.settings.base_dirs || []));
+      var rows = serverRowsFromShares(live.sharesOk ? (live.shares || []) : (st.settings.shares || []));
+      s.savedBaseDirs = cloneJson(bases);
+      s.savedServerShares = cloneJson(rows);
+      if (!wasDirty) {
+        s.baseDirs = cloneJson(bases);
+        s.serverShares = cloneJson(rows);
+      }
+      s.fsServerError = live.ok ? '' : (live.error || [live.sharesErr, live.spacesErr].filter(Boolean).join(' · '));
+    }
     if (isSettingsActive()) {
       if (st.settings.scope === scope) renderSettings();
       else updateSettingsNav();
@@ -4827,41 +6104,41 @@
         if (lo && typeof lo.catch === 'function') lo.catch(function () {});
       } catch (e4) { /* ignore */ }
     }
-    if ((st.active && st.tab === 'settings') || st.settings.metaLoaded) {
-      Promise.resolve()
-        .then(function () { return ensureSettingsMeta(true); })
-        .then(function () {
-          return Promise.all(touched.map(function (scope) {
-            return refreshSettingsScopeAfterWizard(scope);
-          }));
-        })
-        .then(function () {
-          if (!isSettingsActive()) return;
-          var active = document.activeElement;
-          if (!active || active === document.body) {
-            var btn = document.querySelector('#settingsHead [data-ops-action="app-wizard"]');
-            if (btn && typeof btn.focus === 'function') {
-              try { btn.focus({ preventScroll: true }); } catch (e5) {}
-            } else {
-              focusScopeButton(st.settings.scope);
-            }
+    Promise.resolve()
+      .then(function () { return ensureSettingsMeta(true); })
+      .then(function () {
+        return Promise.all(touched.map(function (scope) {
+          return refreshSettingsScopeAfterWizard(scope);
+        }));
+      })
+      .then(function () {
+        storeLiveShares({ sharesOk: true, spacesOk: true, shares: st.settings.shares, baseDirs: st.settings.base_dirs, sharesErr: st.settings.sharesError || '', spacesErr: st.settings.spacesError || '' });
+        normalizeNotesSettingsShareRefs();
+        if (!isSettingsActive()) return;
+        updateSettingsNav();
+        updateSettingsHead();
+        updateNotesShareSelect();
+        var cs = st.settings.scope;
+        if (st.settings.scopes[cs] && st.settings.scopes[cs].loaded) refreshSettingsUI();
+        var active = document.activeElement;
+        if (!active || active === document.body) {
+          var btn = document.querySelector('#settingsHead [data-ops-action="app-wizard"]');
+          if (btn && typeof btn.focus === 'function') {
+            try { btn.focus({ preventScroll: true }); } catch (e5) {}
+          } else {
+            focusScopeButton(cs);
           }
-        })
-        .catch(function () {});
-    }
+        }
+      })
+      .catch(function () {});
   }
 
   async function wizApplyAppScope(scope, session, onPhase) {
-    var toml;
-    try {
-      toml = buildAppToml(scope, wiz.drafts[scope], wiz.raw[scope] || {});
-    } catch (err) {
-      return { ok: false, error: (err && err.message) ? err.message : 'Could not serialize configuration.' };
-    }
-    var put = await apiCall('PUT', '/api/core/apps/' + encodeURIComponent(scope) + '/config', { toml: toml });
+    if (typeof onPhase === 'function') onPhase('saving');
+    var saved = await wizSaveScopeConfig(scope, session);
     if (!wiz.open || session !== wiz.session) return { ok: false, cancelled: true, error: '' };
-    if (!put.ok) return { ok: false, error: put.error || 'Could not save configuration.' };
-    wiz.touched[scope] = true;
+    if (!saved || saved.cancelled) return { ok: false, cancelled: true, error: '' };
+    if (!saved.ok) return { ok: false, error: saved.error || 'Could not save configuration.' };
     if (typeof onPhase === 'function') onPhase('starting');
     var restart = await apiCall('POST', '/api/core/apps/' + encodeURIComponent(scope) + '/restart');
     if (!wiz.open || session !== wiz.session) return { ok: false, cancelled: true, error: '' };
@@ -4872,7 +6149,7 @@
   async function wizApplyApp() {
     if (!wiz.open || wiz.mode !== 'app' || wiz.busy) return;
     var scope = wiz.scope;
-    var errors = validateSettings(scope, wiz.drafts[scope] || {});
+    var errors = wizValidateDraft(scope, wiz.drafts[scope] || {});
     if (Object.keys(errors).length) {
       refreshWizardUI();
       wizFocusFirstInvalid(scope);
@@ -4908,6 +6185,23 @@
     wiz.phase = 'skipping';
     wiz.completeError = '';
     renderWizard();
+    // Remove configs saved earlier in this wizard run so skipping really leaves apps off.
+    var saved = Object.keys(wiz.savedScopes || {});
+    for (var i = 0; i < saved.length; i++) {
+      var scope = saved[i];
+      if (!wiz.savedScopes[scope]) continue;
+      var del = await apiCall('DELETE', '/api/core/apps/' + encodeURIComponent(scope) + '/config');
+      if (!wiz.open || session !== wiz.session) return;
+      if (!del.ok) {
+        wiz.busy = false;
+        wiz.phase = '';
+        wiz.completeError = del.error || ('Could not remove saved ' + scopeDef(scope).label + ' configuration.');
+        renderWizard('#wizTitle');
+        return;
+      }
+      delete wiz.savedScopes[scope];
+      wiz.touched[scope] = true;
+    }
     var res = await apiCall('POST', '/api/core/onboarding/complete', {});
     if (!wiz.open || session !== wiz.session) return;
     wiz.busy = false;
@@ -4950,7 +6244,7 @@
     if (!wiz.open || wiz.mode !== 'onboarding' || wiz.busy) return;
     var selected = wizEnabledScopes();
     for (var v = 0; v < selected.length; v++) {
-      var vErrs = validateSettings(selected[v], wiz.drafts[selected[v]] || {});
+      var vErrs = wizValidateDraft(selected[v], wiz.drafts[selected[v]] || {});
       if (Object.keys(vErrs).length) {
         var steps = wizStepList();
         for (var si = 0; si < steps.length; si++) {
@@ -5029,6 +6323,18 @@
       case 'apply': e.preventDefault(); wizApplyApp(); break;
       case 'storage': e.preventDefault(); wizSetStorageValue(el.getAttribute('data-value') || ''); break;
       case 'toggle': e.preventDefault(); wizToggleAllowDelete(); break;
+      case 'fs-base-add':
+      case 'fs-base-remove':
+      case 'fs-share-add':
+      case 'fs-share-remove':
+      case 'fs-share-restore':
+      case 'fs-client-add':
+      case 'fs-client-remove': {
+        e.preventDefault();
+        if (wizCurrentFormScope() !== 'filesync') break;
+        fsRowAction('wiz', action, el);
+        break;
+      }
       default: break;
     }
   }
@@ -5037,6 +6343,13 @@
     if (!wiz.open) return;
     var t = e.target;
     if (!t || !t.getAttribute) return;
+    if (t.getAttribute('data-wiz-fs')) {
+      var fsType = String(t.type || '').toLowerCase();
+      var fsTag = String(t.tagName || '').toUpperCase();
+      if (fsType === 'checkbox' || fsType === 'radio' || fsTag === 'SELECT') return;
+      wizHandleFsField(t, false);
+      return;
+    }
     if (!t.getAttribute('data-wiz-setting')) return;
     var type = String(t.type || '').toLowerCase();
     if (type === 'checkbox' || type === 'radio' || String(t.tagName || '').toUpperCase() === 'SELECT') return;
@@ -5051,6 +6364,10 @@
       wizSetSelected(t.getAttribute('data-wiz-app'), !!t.checked);
       return;
     }
+    if (t.getAttribute('data-wiz-fs')) {
+      wizHandleFsField(t, true);
+      return;
+    }
     if (!t.getAttribute('data-wiz-setting')) return;
     var type = String(t.type || '').toLowerCase();
     var tag = String(t.tagName || '').toUpperCase();
@@ -5062,6 +6379,12 @@
   function injectWizardStyle() {
     try {
       if (typeof BH.addStyle === 'function') BH.addStyle(WIZ_CSS, 'bh-ops-wizard-css');
+    } catch (e) { /* ignore */ }
+  }
+
+  function injectFsStyle() {
+    try {
+      if (typeof BH.addStyle === 'function') BH.addStyle(FS_CSS, 'bh-ops-fs-css');
     } catch (e) { /* ignore */ }
   }
 
@@ -5110,6 +6433,13 @@
       if (st.tab === 'events') updateEventsResults();
       return;
     }
+    if (el.hasAttribute && el.hasAttribute('data-ops-fs')) {
+      var fsType = String(el.type || '').toLowerCase();
+      var fsTag = String(el.tagName || '').toUpperCase();
+      if (fsType === 'checkbox' || fsType === 'radio' || fsTag === 'SELECT') return;
+      handleSettingsFsField(el, false);
+      return;
+    }
     if (el.hasAttribute && el.hasAttribute('data-ops-setting')) {
       var type = String(el.type || '').toLowerCase();
       if (type === 'checkbox' || type === 'radio' || el.tagName === 'SELECT') return;
@@ -5124,6 +6454,10 @@
     if (el.getAttribute('data-ops-field') === 'ev-search') {
       st.events.search = el.value == null ? '' : String(el.value);
       if (st.tab === 'events') updateEventsResults();
+      return;
+    }
+    if (el.hasAttribute && el.hasAttribute('data-ops-fs')) {
+      handleSettingsFsField(el, true);
       return;
     }
     if (el.hasAttribute && el.hasAttribute('data-ops-setting')) {
@@ -5156,6 +6490,7 @@
 
   function detachDoc() {
     if (!st.docAttached) return;
+    fsClearAutoTimer('set');
     document.removeEventListener('click', onDocClick);
     document.removeEventListener('submit', onDocSubmit);
     document.removeEventListener('input', onDocInput);
@@ -5389,6 +6724,18 @@
         toggleSettingBoolean(el.getAttribute('data-field') || '');
         break;
       }
+      case 'fs-base-add':
+      case 'fs-base-remove':
+      case 'fs-share-add':
+      case 'fs-share-remove':
+      case 'fs-share-restore':
+      case 'fs-client-add':
+      case 'fs-client-remove': {
+        if (e) e.preventDefault();
+        if (st.settings.scope !== 'filesync') break;
+        fsRowAction('set', action, el);
+        break;
+      }
       case 'settings-save': {
         if (e) e.preventDefault();
         saveSettings();
@@ -5431,6 +6778,7 @@
      Init
      ========================================================================== */
   injectStyle();
+  injectFsStyle();
   injectWizardStyle();
   initWizard();
   BH.maybeStartOnboarding = maybeStartOnboarding;
