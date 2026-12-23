@@ -42,7 +42,7 @@ All settings live under `[apps.filesync]` in the main ByteHive `config.toml`:
 mode      = "server"          # or "client"
 bind_addr = "0.0.0.0:7878"   # server only
 
-# Server roots come from [[shares]] / the /spaces API.
+# Server roots come from ShareStore: `[spaces] base_dirs` + `[[shares]]`.
 # Client mode uses one or more per-share entries:
 [[apps.filesync.shares]]
 name        = "Docs"
