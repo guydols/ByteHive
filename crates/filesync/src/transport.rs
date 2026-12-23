@@ -83,6 +83,22 @@ impl Write for TlsStream {
     }
 }
 
+/// Best-effort TLS close_notify + flush so the peer sees a clean shutdown
+/// instead of a raw TCP EOF ("peer closed connection without sending TLS
+/// close_notify").
+fn close_notify_and_flush(tls: &mut TlsStream) {
+    match tls {
+        TlsStream::Server(s) => {
+            s.conn.send_close_notify();
+            let _ = s.flush();
+        }
+        TlsStream::Client(c) => {
+            c.conn.send_close_notify();
+            let _ = c.flush();
+        }
+    }
+}
+
 struct FrameReader {
     hdr: [u8; 4],
     hdr_pos: usize,
@@ -186,12 +202,13 @@ fn io_loop(
                 }
                 Ok(None) => {
                     debug!("tls-io: shutdown signal received, flushing and exiting");
-                    let _ = tls.flush();
+                    close_notify_and_flush(&mut tls);
                     return;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     debug!("tls-io: send_rx disconnected, exiting");
+                    close_notify_and_flush(&mut tls);
                     return;
                 }
             }
