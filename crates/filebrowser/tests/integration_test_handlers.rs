@@ -1,4 +1,5 @@
-use bytehive_core::{FrameworkConfig, HttpRequest, HttpResponse};
+use bytehive_core::users::{AuthContext, AuthMethod};
+use bytehive_core::{FrameworkConfig, HttpRequest, HttpResponse, ShareDef};
 use bytehive_filebrowser::{hash_password, now_ms, FileBrowserApp, Inner, PublicLink};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -27,14 +28,28 @@ fn make_app_with_limit(
     allow_delete: bool,
     max_upload_bytes: u64,
 ) -> std::sync::Arc<FileBrowserApp> {
-    let app = FileBrowserApp::new(&make_fw_config());
+    let mut cfg = make_fw_config();
+    cfg.shares = vec![ShareDef {
+        id: "s1".into(),
+        name: "Docs".into(),
+        path: tmp.path().to_string_lossy().into_owned(),
+        owner: "alice".into(),
+    }];
+    let app = FileBrowserApp::new(&cfg);
     *app.inner.write() = Some(Inner {
-        root: tmp.path().to_path_buf(),
         max_upload_bytes,
         allow_delete,
-        trash_manager: bytehive_core::TrashManager::new(tmp.path().to_path_buf(), None),
     });
     app
+}
+
+fn test_auth() -> AuthContext {
+    AuthContext {
+        username: "admin".into(),
+        display_name: "Admin".into(),
+        groups: vec!["admin".into(), "user".into()],
+        method: AuthMethod::Session,
+    }
 }
 
 fn stopped_app() -> std::sync::Arc<FileBrowserApp> {
@@ -48,7 +63,7 @@ fn req(method: &str, query: &str) -> HttpRequest {
         query: query.to_string(),
         headers: HashMap::new(),
         body: vec![],
-        auth: None,
+        auth: Some(test_auth()),
     }
 }
 
@@ -59,7 +74,7 @@ fn req_body(method: &str, query: &str, body: Vec<u8>) -> HttpRequest {
         query: query.to_string(),
         headers: HashMap::new(),
         body,
-        auth: None,
+        auth: Some(test_auth()),
     }
 }
 
@@ -166,7 +181,7 @@ fn status_counts_only_active_shares() {
         "expired".into(),
         PublicLink {
             token: "expired".into(),
-            share_id: String::new(),
+            share_id: "s1".into(),
             prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
@@ -184,7 +199,7 @@ fn status_counts_only_active_shares() {
         "active".into(),
         PublicLink {
             token: "active".into(),
-            share_id: String::new(),
+            share_id: "s1".into(),
             prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
@@ -580,7 +595,7 @@ fn rename_traversal_rejected() {
 #[test]
 fn create_share_not_running() {
     let app = stopped_app();
-    let r = req_body("POST", "", json_body(serde_json::json!({"path": "f.txt"})));
+    let r = req_body("POST", "", json_body(serde_json::json!({"share": "s1", "prefix": "f.txt"})));
     assert!(is_500(&app.handle_create_share(&r, "alice")));
 }
 
@@ -599,7 +614,7 @@ fn create_share_file_not_found() {
     let r = req_body(
         "POST",
         "",
-        json_body(serde_json::json!({"path": "ghost.txt"})),
+        json_body(serde_json::json!({"share": "s1", "prefix": "ghost.txt"})),
     );
     assert!(is_404(&app.handle_create_share(&r, "alice")));
 }
@@ -612,7 +627,7 @@ fn create_share_file_success() {
     let r = req_body(
         "POST",
         "",
-        json_body(serde_json::json!({"path": "share_me.txt"})),
+        json_body(serde_json::json!({"share": "s1", "prefix": "share_me.txt"})),
     );
     let resp = app.handle_create_share(&r, "alice");
     assert!(is_ok(&resp));
@@ -631,7 +646,7 @@ fn create_share_with_password() {
     let r = req_body(
         "POST",
         "",
-        json_body(serde_json::json!({"path": "secret.txt", "password": "hunter2"})),
+        json_body(serde_json::json!({"share": "s1", "prefix": "secret.txt", "password": "hunter2"})),
     );
     let resp = app.handle_create_share(&r, "alice");
     assert!(is_ok(&resp));
@@ -650,7 +665,7 @@ fn create_share_with_expiry() {
     let r = req_body(
         "POST",
         "",
-        json_body(serde_json::json!({"path": "exp.txt", "expires_hours": 1})),
+        json_body(serde_json::json!({"share": "s1", "prefix": "exp.txt", "expires_hours": 1})),
     );
     let before = now_ms();
     let resp = app.handle_create_share(&r, "alice");
@@ -668,7 +683,7 @@ fn create_share_url_format() {
     let tmp = TempDir::new().unwrap();
     write_file(&tmp, "f.txt", b"");
     let app = make_app(&tmp, true);
-    let r = req_body("POST", "", json_body(serde_json::json!({"path": "f.txt"})));
+    let r = req_body("POST", "", json_body(serde_json::json!({"share": "s1", "prefix": "f.txt"})));
     let j = body_json(&app.handle_create_share(&r, "alice"));
     let url = j["url"].as_str().unwrap();
     assert!(url.starts_with("/s/"));
@@ -692,7 +707,7 @@ fn list_shares_excludes_expired() {
         "tok1".into(),
         PublicLink {
             token: "tok1".into(),
-            share_id: String::new(),
+            share_id: "s1".into(),
             prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
@@ -709,7 +724,7 @@ fn list_shares_excludes_expired() {
         "tok2".into(),
         PublicLink {
             token: "tok2".into(),
-            share_id: String::new(),
+            share_id: "s1".into(),
             prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
@@ -752,7 +767,7 @@ fn delete_share_unauthorized_other_user() {
         "tok".into(),
         PublicLink {
             token: "tok".into(),
-            share_id: String::new(),
+            share_id: "s1".into(),
             prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
@@ -778,7 +793,7 @@ fn delete_share_own_share() {
         "tok".into(),
         PublicLink {
             token: "tok".into(),
-            share_id: String::new(),
+            share_id: "s1".into(),
             prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
@@ -805,7 +820,7 @@ fn delete_share_admin_can_delete_anybodys() {
         "tok".into(),
         PublicLink {
             token: "tok".into(),
-            share_id: String::new(),
+            share_id: "s1".into(),
             prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
@@ -827,7 +842,7 @@ fn insert_share(app: &FileBrowserApp, token: &str, path: &str, password: Option<
         token.into(),
         PublicLink {
             token: token.into(),
-            share_id: String::new(),
+            share_id: "s1".into(),
             prefix: String::new(),
             path: path.into(),
             is_dir: false,
@@ -869,7 +884,7 @@ fn share_access_expired_returns_html_error() {
         "tok".into(),
         PublicLink {
             token: "tok".into(),
-            share_id: String::new(),
+            share_id: "s1".into(),
             prefix: String::new(),
             path: "f.txt".into(),
             is_dir: false,
@@ -1126,7 +1141,7 @@ fn write_missing_path() {
 fn write_missing_content() {
     let tmp = TempDir::new().unwrap();
     let app = make_app(&tmp, true);
-    let r = req_body("POST", "", json_body(serde_json::json!({"path": "f.txt"})));
+    let r = req_body("POST", "", json_body(serde_json::json!({"share": "s1", "prefix": "f.txt"})));
     assert!(is_400(&app.handle_write(&r)));
 }
 
@@ -1544,7 +1559,7 @@ fn symlinks_omitted_and_rejected_in_handlers() {
     let r = req_body(
         "POST",
         "",
-        json_body(serde_json::json!({"path": "link.txt"})),
+        json_body(serde_json::json!({"share": "s1", "prefix": "link.txt"})),
     );
     assert!(is_400(&app.handle_create_share(&r, "alice")));
 }
@@ -1555,12 +1570,17 @@ fn symlink_share_root_rejected_by_handlers() {
     let tmp = TempDir::new().unwrap();
     let root_link = tmp.path().join("rootlink");
     symlink(tmp.path(), &root_link).unwrap();
-    let app = FileBrowserApp::new(&make_fw_config());
+    let mut cfg = make_fw_config();
+    cfg.shares = vec![ShareDef {
+        id: "s1".into(),
+        name: "Docs".into(),
+        path: root_link.to_string_lossy().into_owned(),
+        owner: "alice".into(),
+    }];
+    let app = FileBrowserApp::new(&cfg);
     *app.inner.write() = Some(Inner {
-        root: root_link,
         max_upload_bytes: 10 * 1024 * 1024,
         allow_delete: true,
-        trash_manager: bytehive_core::TrashManager::new(tmp.path().to_path_buf(), None),
     });
     assert!(is_400(&app.handle_ls(&req("GET", ""))));
     assert!(is_400(&app.handle_download(&req("GET", "path=f.txt"))));

@@ -12,10 +12,9 @@ fn ctx(username: &str, groups: &[&str]) -> AuthContext {
     }
 }
 
-fn scope(legacy: bool, share_id: Option<&str>, auth: Option<AuthContext>) -> RequestScope {
+fn scope(share_id: Option<&str>, auth: Option<AuthContext>) -> RequestScope {
     RequestScope {
         root: PathBuf::from("/tmp"),
-        legacy,
         share_id: share_id.map(|s| s.to_string()),
         auth,
     }
@@ -25,14 +24,7 @@ fn scope(legacy: bool, share_id: Option<&str>, auth: Option<AuthContext>) -> Req
 fn scope_helper_edge_branches() {
     let app = FileBrowserApp::new(&FrameworkConfig::default());
 
-    let legacy = scope(true, None, None);
-    assert!(app.scope_is_owner_or_admin(&legacy));
-    assert!(app.scope_can_access_share(&legacy));
-    assert_eq!(app.scope_role(&legacy, None), Role::Editor);
-    assert!(app.check_read(&legacy, None).is_ok());
-    assert!(app.check_write(&legacy, None, true).is_ok());
-
-    let no_auth = scope(false, Some("s1"), None);
+    let no_auth = scope(Some("s1"), None);
     assert!(!app.scope_is_owner_or_admin(&no_auth));
     assert!(!app.scope_can_access_share(&no_auth));
     assert_eq!(app.scope_role(&no_auth, None), Role::None);
@@ -42,12 +34,12 @@ fn scope_helper_edge_branches() {
         403
     );
 
-    let no_share = scope(false, None, Some(ctx("bob", &["user"])));
+    let no_share = scope(None, Some(ctx("bob", &["user"])));
     assert!(!app.scope_is_owner_or_admin(&no_share));
     assert!(!app.scope_can_access_share(&no_share));
     assert_eq!(app.scope_role(&no_share, None), Role::None);
 
-    let admin_scope = scope(false, Some("missing"), Some(ctx("admin", &["admin"])));
+    let admin_scope = scope(Some("missing"), Some(ctx("admin", &["admin"])));
     assert!(app.scope_is_owner_or_admin(&admin_scope));
     assert!(app.scope_can_access_share(&admin_scope));
 
@@ -69,12 +61,12 @@ fn scope_helper_edge_branches() {
         ..Default::default()
     };
     let app = FileBrowserApp::new(&cfg);
-    let admin_scope = scope(false, Some("s1"), Some(ctx("admin", &["admin", "user"])));
+    let admin_scope = scope(Some("s1"), Some(ctx("admin", &["admin", "user"])));
     let rp = RelPath::parse("dir").unwrap();
     assert!(app.check_write(&admin_scope, Some(&rp), true).is_ok());
     assert!(app
         .check_write(
-            &scope(false, Some("s1"), Some(ctx("bob", &["user"]))),
+            &scope(Some("s1"), Some(ctx("bob", &["user"]))),
             Some(&rp),
             false
         )

@@ -1,6 +1,7 @@
 use bytehive_core::users::{AuthContext, AuthMethod, UserStore};
 use bytehive_core::{
-    App, AppRegistry, CoreError, FrameworkConfig, HttpRequest, HttpResponse, MessageBus, ShareStore,
+    App, AppRegistry, CoreError, FrameworkConfig, HttpRequest, HttpResponse, MessageBus, ShareDef,
+    ShareStore,
 };
 use bytehive_filebrowser::app::{PasswordAttempt, SHARE_PASSWORD_WINDOW_MS};
 use bytehive_filebrowser::{now_ms, FileBrowserApp, Inner, PublicLink};
@@ -14,6 +15,7 @@ struct Running {
     registry: Arc<AppRegistry>,
     app: Arc<FileBrowserApp>,
     _shares: Arc<ShareStore>,
+    _config_dir: TempDir,
 }
 
 impl Drop for Running {
@@ -26,11 +28,13 @@ fn start_from_toml(raw: &str) -> Result<Running, CoreError> {
     let cfg = FrameworkConfig::from_toml(raw)?;
     let shares = ShareStore::from_config(&cfg, None);
     let bus = MessageBus::new();
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("config.toml");
     let registry = AppRegistry::new(
         Arc::clone(&bus),
         Arc::new(cfg.clone()),
         UserStore::empty(),
-        PathBuf::from("/tmp/opencode/bytehive-test.toml"),
+        config_path,
         Arc::clone(&shares),
     );
     let app = FileBrowserApp::new(&cfg);
@@ -39,16 +43,23 @@ fn start_from_toml(raw: &str) -> Result<Running, CoreError> {
         registry,
         app,
         _shares: shares,
+        _config_dir: config_dir,
     })
 }
 
-fn make_app(root: &Path, cfg: FrameworkConfig) -> Arc<FileBrowserApp> {
+fn make_app(root: &Path, mut cfg: FrameworkConfig) -> Arc<FileBrowserApp> {
+    if cfg.shares.is_empty() {
+        cfg.shares.push(ShareDef {
+            id: "s1".into(),
+            name: "Docs".into(),
+            path: root.to_string_lossy().into_owned(),
+            owner: "alice".into(),
+        });
+    }
     let app = FileBrowserApp::new(&cfg);
     *app.inner.write() = Some(Inner {
-        root: root.to_path_buf(),
         max_upload_bytes: 10 * 1024 * 1024,
         allow_delete: true,
-        trash_manager: bytehive_core::TrashManager::new(root.to_path_buf(), None),
     });
     app
 }
@@ -125,8 +136,9 @@ fn accessors_dir_size_handle_and_share_store_swap() {
     app.set_share_store(Arc::clone(&store));
     assert!(Arc::ptr_eq(&app.share_store(), &store));
     assert_eq!(app.share_store().shares().len(), 1);
-    // Put the app back in legacy mode.
+    // Empty share store means share-scoped endpoints reject with 409.
     app.set_share_store(ShareStore::from_config(&FrameworkConfig::default(), None));
+    assert!(app.share_store().shares().is_empty());
 }
 
 #[test]
@@ -386,7 +398,7 @@ fn http_routes_mutation_and_share_success_paths() {
         "POST",
         "/api/filebrowser/share",
         "",
-        Some(json!({"path": "a.txt"})),
+        Some(json!({"share": "s1", "prefix": "a.txt"})),
         None,
         &user,
     );
@@ -489,44 +501,56 @@ fn http_trash_routes_flow_and_delete_method_gate() {
 }
 
 #[test]
-fn start_no_root_returns_error() {
-    let err = start_from_toml("[apps.filebrowser]\nmax_upload_mb = 1\n")
-        .err()
-        .expect("start without root must fail");
-    assert!(
-        err.to_string().contains("no root configured"),
-        "err: {err}"
-    );
+fn start_without_shares_succeeds_and_share_endpoints_conflict() {
+    let running = start_from_toml("[apps.filebrowser]\nmax_upload_mb = 1\n")
+        .expect("start without shares must succeed");
+    assert!(running.app.root().is_none());
+    let status = body_json(&running.app.handle_status());
+    assert_eq!(status["root"], "");
+    assert_eq!(status["max_upload_mb"], 1);
+
+    let admin = get_user_header("admin", "admin");
+    let r = req("GET", "/api/filebrowser/ls", "", None, None, &admin);
+    let resp = running.app.handle_http(&r).unwrap();
+    assert_eq!(resp.status, 409);
+    assert_eq!(body_json(&resp)["error"], "no shares configured");
+
+    let r = req("GET", "/api/filebrowser/spaces-defs", "", None, None, &admin);
+    let resp = running.app.handle_http(&r).unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(body_json(&resp)["shares"].as_array().unwrap().len(), 0);
 }
 
 #[test]
-fn start_creates_configured_root_and_applies_settings() {
+fn start_creates_configured_share_root_and_applies_settings() {
     let tmp = TempDir::new().unwrap();
     let new_root = tmp.path().join("newroot");
     let raw = format!(
-        "[apps.filebrowser]\nroot = {:?}\nmax_upload_mb = 2\nallow_delete = false\n",
+        "[apps.filebrowser]\nroot = \"/ignored/legacy\"\nmax_upload_mb = 2\nallow_delete = false\n\n\
+         [[shares]]\nid = \"s1\"\nname = \"Docs\"\npath = {:?}\nowner = \"admin\"\n",
         new_root.to_string_lossy()
     );
     let running = start_from_toml(&raw).unwrap();
     assert_eq!(running.app.root().unwrap(), new_root);
     assert!(new_root.is_dir());
     let status = body_json(&running.app.handle_status());
+    assert_eq!(status["root"], new_root.to_string_lossy().as_ref());
     assert_eq!(status["max_upload_mb"], 2);
     assert_eq!(status["allow_delete"], false);
-    // Second start with existing root also works.
+    // Second start with existing share root also works.
     let running2 = start_from_toml(&raw).unwrap();
     assert_eq!(running2.app.root().unwrap(), new_root);
 }
 
 #[test]
-fn start_symlink_root_returns_error() {
+fn start_symlink_share_root_returns_error() {
     let tmp = TempDir::new().unwrap();
     let real = tmp.path().join("real");
     std::fs::create_dir_all(&real).unwrap();
     let link = tmp.path().join("link");
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let raw = format!(
-        "[apps.filebrowser]\nroot = {:?}\n",
+        "[[shares]]\nid = \"s1\"\nname = \"Docs\"\npath = {:?}\nowner = \"admin\"\n",
         link.to_string_lossy()
     );
     assert!(start_from_toml(&raw).is_err());
@@ -550,20 +574,27 @@ fn start_filesync_root_fallback_bus_publish_and_trash_gc() {
     let rx_added = bus.sub("grant_added");
     let rx_revoked = bus.sub("grant_revoked");
     let rx_deleted = bus.sub("share.deleted");
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("config.toml");
     let registry = AppRegistry::new(
         Arc::clone(&bus),
         Arc::new(cfg.clone()),
         UserStore::empty(),
-        PathBuf::from("/tmp/opencode/config.toml"),
+        config_path,
         Arc::clone(&shares),
     );
     let app = FileBrowserApp::new(&cfg);
     registry.register(app.clone()).unwrap();
-    let _running = Running { registry, app: app.clone(), _shares: shares };
+    let _running = Running {
+        registry,
+        app: app.clone(),
+        _shares: shares,
+        _config_dir: config_dir,
+    };
 
-    // Root came from [apps.filesync].root and was created.
-    assert_eq!(app.root().unwrap(), fs_root);
-    assert!(fs_root.is_dir());
+    // Legacy [apps.filesync].root is ignored; no shares configured.
+    assert!(app.root().is_none());
+    assert!(!fs_root.exists());
 
     let admin = user_ctx("admin", &["admin", "user"]);
     let resp = app
@@ -577,6 +608,7 @@ fn start_filesync_root_fallback_bus_publish_and_trash_gc() {
         ))
         .unwrap();
     assert_eq!(resp.status, 200);
+    assert_eq!(app.root().unwrap(), base.join("busdocs"));
     let sid = body_json(&resp)["share"]["id"].as_str().unwrap().to_string();
     let msg = rx_created.try_recv().expect("share.created published");
     assert_eq!(msg.source, "filebrowser");
@@ -806,11 +838,11 @@ fn share_scope_resolution_selection_and_error_branches() {
 }
 
 #[test]
-fn share_scope_resolution_by_root_branch() {
+fn share_scope_resolution_without_legacy_root_branch() {
     let fx = scope_fixture();
     let bob = user_ctx("bob", &["user"]);
 
-    // by_root branch: inner root equals a share path -> selected without param.
+    // Selection is ACL based (no legacy inner-root matching).
     let cfg2 = FrameworkConfig::from_toml(&fx.raw).unwrap();
     let by_root_app = make_app(&fx.share_a, cfg2);
     let resp = by_root_app.handle_ls(&req(
