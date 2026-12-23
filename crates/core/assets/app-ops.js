@@ -662,15 +662,15 @@
     var tab = opts && typeof opts.tab === 'string' && TAB_IDS.indexOf(opts.tab) !== -1 ? opts.tab : 'overview';
     st.tab = tab;
 
-    if (opts && typeof opts.scope === 'string' && SCOPE_IDS.indexOf(opts.scope) !== -1) {
-      st.settings.scope = opts.scope;
-    }
-    if (opts && typeof opts.secTab === 'string' && SEC_TAB_IDS.indexOf(opts.secTab) !== -1) {
-      st.secTab = opts.secTab;
-    }
-    if (opts && typeof opts.usersTab === 'string' && USERS_TAB_IDS.indexOf(opts.usersTab) !== -1) {
-      st.usersTab = opts.usersTab;
-    }
+    var hasScopeOpt = opts && typeof opts.scope === 'string' && SCOPE_IDS.indexOf(opts.scope) !== -1;
+    var hasSecOpt = opts && typeof opts.secTab === 'string' && SEC_TAB_IDS.indexOf(opts.secTab) !== -1;
+    var hasUsersOpt = opts && typeof opts.usersTab === 'string' && USERS_TAB_IDS.indexOf(opts.usersTab) !== -1;
+    if (hasScopeOpt) st.settings.scope = opts.scope;
+    if (hasSecOpt) st.secTab = opts.secTab;
+    if (hasUsersOpt) st.usersTab = opts.usersTab;
+    if (tab === 'settings' && !hasScopeOpt) st.settings.scope = SCOPE_IDS[0];
+    if (tab === 'security' && !hasSecOpt) st.secTab = SEC_TAB_IDS[0];
+    if (tab === 'users' && !hasUsersOpt) st.usersTab = USERS_TAB_IDS[0];
     if (opts && typeof opts.topic === 'string') st.events.topic = opts.topic || 'all';
     if (opts && typeof opts.search === 'string') st.events.search = opts.search;
 
@@ -717,15 +717,27 @@
     st.host = null;
   }
 
+  function routeOptsForTab(tab) {
+    var opts = { tab: tab };
+    if (tab === 'settings') opts.scope = st.settings.scope;
+    else if (tab === 'security') opts.secTab = st.secTab;
+    else if (tab === 'users') opts.usersTab = st.usersTab;
+    return opts;
+  }
+  function pushOpsRoute() {
+    if (typeof BH.pushRoute !== 'function') return;
+    try { BH.pushRoute('ops', routeOptsForTab(st.tab)); } catch (e) { /* ignore */ }
+  }
   function gotoOpsTab(tab, focus) {
     if (TAB_IDS.indexOf(tab) === -1) return;
     if (tab === st.tab) {
       if (focus) focusActiveOpsTab();
       return;
     }
+    var opts = routeOptsForTab(tab);
     var beforeSeq = st.seq;
     if (typeof BH.go === 'function') {
-      try { BH.go('ops', { tab: tab }); } catch (e) { /* fall through */ }
+      try { BH.go('ops', opts); } catch (e) { /* fall through */ }
     }
     if (st.seq === beforeSeq && st.active && st.host && st.host.isConnected) {
       // Core did not re-render (for example while running as an embedded test stub).
@@ -734,6 +746,7 @@
       syncShellClasses();
       updateOpsBarMarks();
       enterCurrentTab();
+      pushOpsRoute();
     }
     if (focus) focusActiveOpsTab();
   }
@@ -2655,8 +2668,10 @@
 
   function selectSecTab(tab, focus) {
     if (SEC_TAB_IDS.indexOf(tab) === -1) return;
+    var changed = st.secTab !== tab;
     st.secTab = tab;
     renderSecurity();
+    if (changed) pushOpsRoute();
     if (focus) focusEl('sec-tab-' + tab);
   }
 
@@ -2710,8 +2725,10 @@
 
   function selectUsersTab(tab, focus) {
     if (USERS_TAB_IDS.indexOf(tab) === -1) return;
+    var changed = st.usersTab !== tab;
     st.usersTab = tab;
     renderUsersGroups();
+    if (changed) pushOpsRoute();
     if (focus) focusEl('ug-tab-' + tab);
   }
 
@@ -4975,6 +4992,7 @@
     fsClearAutoTimer('set');
     st.settings.scope = scope;
     renderSettings();
+    pushOpsRoute();
     ensureSettingsMeta();
     ensureScope(scope);
     var view = document.getElementById('view');

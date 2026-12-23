@@ -77,6 +77,7 @@
     treeOpen: {},
     treeCache: {},
     treeLoading: {},
+    treeReqSeq: {},
     activeShares: [],
     sharesLoaded: false,
     sharesError: null,
@@ -92,6 +93,13 @@
     modalCtx: null,
     detachers: []
   };
+
+  var LIVE_DEBOUNCE_MS = 220;
+  var liveSource = null;
+  var liveTimer = null;
+  var liveBusy = false;
+  var liveEpoch = 0;
+  var livePending = { sharesDirty: false, paths: {}, renames: [] };
 
   /* ---------- Small helpers ---------- */
   function esc(v) {
@@ -125,6 +133,11 @@
   function currentSpace() {
     for (var i = 0; i < S.spaces.length; i++) if (spaceId(S.spaces[i]) === S.shareId) return S.spaces[i];
     return null;
+  }
+  function hasSpaceId(id) {
+    if (!id) return false;
+    for (var i = 0; i < S.spaces.length; i++) if (spaceId(S.spaces[i]) === id) return true;
+    return false;
   }
   function username() { return (BH.user && BH.user.username) || ''; }
   function isAdmin() {
@@ -490,7 +503,8 @@
   }
 
   /* ---------- Loading: spaces, listings, shares ---------- */
-  async function bootstrap() {
+  async function bootstrap(bootOpts) {
+    bootOpts = bootOpts || {};
     var token = ++S.initToken;
     S.loadingSpaces = true;
     if (!S.spacesLoaded) {
@@ -506,8 +520,8 @@
         paint();
         return;
       }
-      toast('Could not refresh spaces: ' + errText(r), 'warn');
-      if (!S.spaces.length) { paint(); return; }
+      if (!bootOpts.silent) toast('Could not refresh spaces: ' + errText(r), 'warn');
+      if (!S.spaces.length) { paint(); replaceFilesRoute(); return; }
     } else {
       var shares = (r.data && Array.isArray(r.data.shares)) ? r.data.shares : [];
       S.spaces = shares;
@@ -531,6 +545,7 @@
         S.uploadShare = '';
         paint();
         loadActiveShares();
+        replaceFilesRoute();
         return;
       }
       var exists = false;
@@ -541,7 +556,9 @@
     markAncestorsOpen(S.shareId, S.path);
     loadActiveShares();
     await loadListing();
+    if (token !== S.initToken || !isMounted()) return;
     ensureTreePath(S.shareId, S.path);
+    replaceFilesRoute();
   }
   function resetLocation(shareId, path) {
     S.shareId = shareId || '';
@@ -571,6 +588,7 @@
     var token = ++S.listingToken;
     var share = S.shareId;
     var path = S.path;
+    var focusInfo = opts.preserveFocus ? captureFocus() : null;
     S.listing = true;
     S.listingError = null;
     if (!opts.started) paint();
@@ -588,11 +606,21 @@
         S.entriesPath = '';
         S.path = '';
         S.treeOpen[treeKey(share, '')] = true;
+        invalidateTreePath(share, path);
+        invalidateTreePath(share, dirname(path));
+        invalidateTreePath(share, '');
         renderPreview(true);
-        return loadListing({ _retriedRoot: true });
+        replaceFilesRoute();
+        await loadListing({ _retriedRoot: true, preserveFocus: opts.preserveFocus });
+        if (!isMounted() || S.shareId !== share) return;
+        refreshOpenTreePaths(share, [path, dirname(path), '']);
+        replaceFilesRoute();
+        if (focusInfo) restoreFocus(focusInfo);
+        return;
       }
       S.listingError = errText(r);
       paint();
+      if (focusInfo) restoreFocus(focusInfo);
       return;
     }
     if (share !== S.shareId || path !== S.path) return;
@@ -603,6 +631,7 @@
     pruneAfterListing(share, path);
     paint();
     if (!opts.silent) ensureTreePath(share, path);
+    if (focusInfo) restoreFocus(focusInfo);
   }
   function pruneAfterListing(share, path) {
     var valid = {};
@@ -645,14 +674,46 @@
       S.treeCache[key] = S.entries;
       return;
     }
+    var seq = (S.treeReqSeq[key] || 0) + 1;
+    S.treeReqSeq[key] = seq;
     S.treeLoading[key] = true;
     refreshTree();
     var r = await api('GET', apiUrl('/api/filebrowser/ls?path=' + encodeURIComponent(path), share));
+    if (seq !== S.treeReqSeq[key]) return;
     delete S.treeLoading[key];
     if (!isMounted()) return;
     if (r.ok && r.data && Array.isArray(r.data.entries)) S.treeCache[key] = r.data.entries;
     else S.treeCache[key] = [];
     refreshTree();
+  }
+  function invalidateTreePath(share, path) {
+    var key = treeKey(share, normRel(path));
+    delete S.treeCache[key];
+    S.treeReqSeq[key] = (S.treeReqSeq[key] || 0) + 1;
+    delete S.treeLoading[key];
+  }
+  function refreshOpenTreePaths(share, paths) {
+    if (!isMounted() || !Array.isArray(paths)) return;
+    var seen = {};
+    for (var i = 0; i < paths.length; i++) {
+      var p = normRel(paths[i]);
+      var key = treeKey(share, p);
+      if (seen[key]) continue;
+      seen[key] = true;
+      if (!S.treeOpen[key]) continue;
+      if (p) {
+        var parentKey = treeKey(share, dirname(p));
+        if (Object.prototype.hasOwnProperty.call(S.treeCache, parentKey)) {
+          var siblings = S.treeCache[parentKey] || [];
+          var existsDir = false;
+          for (var j = 0; j < siblings.length; j++) {
+            if (siblings[j] && siblings[j].is_dir && normRel(siblings[j].path) === p) { existsDir = true; break; }
+          }
+          if (!existsDir) continue;
+        }
+      }
+      try { loadTreeDir(share, p); } catch (_) {}
+    }
   }
   function ensureTreePath(share, path) {
     var rel = normRel(path);
@@ -681,12 +742,13 @@
       danger: true
     });
   }
-  async function navigate(path, shareOverride) {
+  async function navigate(path, shareOverride, navOpts) {
+    navOpts = navOpts || {};
     var nextShare = shareOverride === undefined ? S.shareId : shareOverride;
     var nextPath = normRel(path);
-    if (nextShare === S.shareId && nextPath === S.path) return;
-    if (!(await confirmDiscard())) return;
-    if (!isMounted()) return;
+    if (nextShare === S.shareId && nextPath === S.path) return true;
+    if (!(await confirmDiscard())) return false;
+    if (!isMounted()) return false;
     S.shareId = nextShare;
     S.path = nextPath;
     S.selected.clear();
@@ -702,10 +764,55 @@
     markAncestorsOpen(S.shareId, nextPath);
     if (isNarrow()) S.tree = false;
     renderPreview(true);
+    if (!navOpts.fromRoute && typeof BH.pushRoute === 'function') {
+      try { BH.pushRoute('files', { share: S.shareId, dir: S.path }); } catch (_) {}
+    }
     paint({ resetScroll: true });
     ensureTreePath(S.shareId, nextPath);
     await loadListing({ started: true });
     if (isMounted()) focusFirstRow();
+    return true;
+  }
+  function replaceFilesRoute() {
+    if (typeof BH.replaceRoute !== 'function') return;
+    if (!S.spacesLoaded) return;
+    if (S.spaces.length && S.shareId && hasSpaceId(S.shareId)) {
+      try { BH.replaceRoute('files', { share: S.shareId, dir: S.path }); } catch (_) {}
+    } else if (!S.spaces.length) {
+      try { BH.replaceRoute('files', {}); } catch (_) {}
+    }
+  }
+  function restoreFilesRoute() {
+    if (typeof BH.pushRoute !== 'function') return;
+    if (!S.spacesLoaded) return;
+    if (S.spaces.length && S.shareId && hasSpaceId(S.shareId)) {
+      try { BH.pushRoute('files', { share: S.shareId, dir: S.path }); } catch (_) {}
+    } else if (!S.spaces.length) {
+      try { BH.pushRoute('files', {}); } catch (_) {}
+    }
+  }
+  function applyRoute(opts) {
+    if (!isMounted()) return Promise.resolve();
+    opts = opts || {};
+    if (!S.spacesLoaded) return Promise.resolve();
+    if (!S.spaces.length) {
+      replaceFilesRoute();
+      return Promise.resolve();
+    }
+    var nextShare = (opts.share !== undefined && opts.share !== null && String(opts.share) !== '')
+      ? String(opts.share)
+      : S.shareId;
+    var nextPath = opts.dir !== undefined && opts.dir !== null ? normRel(opts.dir) : '';
+    if (!nextShare) nextShare = spaceId(S.spaces[0]);
+    if (!hasSpaceId(nextShare)) {
+      nextShare = spaceId(S.spaces[0]);
+      nextPath = '';
+    }
+    return navigate(nextPath, nextShare, { fromRoute: true }).then(function (ok) {
+      if (!isMounted()) return;
+      if (ok) replaceFilesRoute();
+      else restoreFilesRoute();
+    }, function () {});
   }
   function focusFirstRow() {
     if (!S.host) return;
@@ -742,6 +849,60 @@
       if (active) { try { active.focus({ preventScroll: true }); } catch (_) {} return; }
     }
     focusToolbarTreeBtn();
+  }
+  function captureFocus() {
+    var ae = document.activeElement;
+    if (!ae || ae === document.body || ae === document.documentElement) return null;
+    var host = S.host;
+    var pr = document.getElementById('previewRoot');
+    var inHost = !!(host && host.contains && host.contains(ae));
+    var inPreview = !!(pr && pr.contains && pr.contains(ae));
+    if (!inHost && !inPreview) return null;
+    var info = {
+      id: ae.id || '',
+      bhf: ae.getAttribute ? (ae.getAttribute('data-bhf') || '') : '',
+      path: ae.getAttribute ? (ae.getAttribute('data-path') || '') : '',
+      share: ae.getAttribute ? (ae.getAttribute('data-share') || '') : '',
+      field: ae.getAttribute ? (ae.getAttribute('data-field') || '') : '',
+      token: ae.getAttribute ? (ae.getAttribute('data-token') || '') : '',
+      tag: ae.tagName || ''
+    };
+    if (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA') {
+      try {
+        if (typeof ae.selectionStart === 'number') {
+          info.selStart = ae.selectionStart;
+          info.selEnd = ae.selectionEnd;
+        }
+      } catch (_) {}
+    }
+    return info;
+  }
+  function restoreFocus(info) {
+    if (!info) return;
+    var ae = document.activeElement;
+    if (ae && ae !== document.body && ae !== document.documentElement && document.contains(ae)) return;
+    var el = null;
+    if (info.id) {
+      try { el = document.getElementById(info.id); } catch (_) { el = null; }
+    }
+    if (!el && info.bhf) {
+      var nodes = document.querySelectorAll('[data-bhf]');
+      for (var i = 0; i < nodes.length; i++) {
+        var n = nodes[i];
+        if ((n.getAttribute('data-bhf') || '') !== info.bhf) continue;
+        if (info.path && (n.getAttribute('data-path') || '') !== info.path) continue;
+        if (info.share && (n.getAttribute('data-share') || '') !== info.share) continue;
+        if (info.field && (n.getAttribute('data-field') || '') !== info.field) continue;
+        if (info.token && (n.getAttribute('data-token') || '') !== info.token) continue;
+        el = n;
+        break;
+      }
+    }
+    if (!el || typeof el.focus !== 'function' || el.disabled) return;
+    try { el.focus({ preventScroll: true }); } catch (_) { try { el.focus(); } catch (_) {} }
+    if (info.selStart !== undefined && typeof el.setSelectionRange === 'function') {
+      try { el.setSelectionRange(info.selStart, info.selEnd); } catch (_) {}
+    }
   }
 
   /* ---------- Table data ---------- */
@@ -1609,6 +1770,10 @@
   function invalidateTreeShare(share) {
     var prefix = (share || '') + '::';
     Object.keys(S.treeCache).forEach(function (k) { if (k.indexOf(prefix) === 0) delete S.treeCache[k]; });
+    Object.keys(S.treeReqSeq).forEach(function (k) {
+      if (k.indexOf(prefix) === 0) S.treeReqSeq[k] = (S.treeReqSeq[k] || 0) + 1;
+    });
+    Object.keys(S.treeLoading).forEach(function (k) { if (k.indexOf(prefix) === 0) delete S.treeLoading[k]; });
   }
   async function newFolder() {
     if (!canWritePath(S.path)) { toast('You have read-only access here.', 'err'); return; }
@@ -2667,6 +2832,271 @@
     }
   }
 
+  /* ---------- Live share events (SSE) ---------- */
+  function isShareMetaTopic(topic) {
+    if (!topic) return false;
+    if (topic === 'share.created' || topic === 'share.deleted') return true;
+    if (topic === 'grant_added' || topic === 'grant_revoked') return true;
+    if (topic.indexOf('security.share.') === 0) return true;
+    if (topic.indexOf('share.') === 0) return true;
+    if (topic.indexOf('grant_') === 0) return true;
+    return false;
+  }
+  function isRenameTopic(topic) {
+    if (!topic) return false;
+    if (topic === 'filebrowser.rename' || topic === 'filesync.file_renamed' || topic === 'notes.renamed') return true;
+    return /\.renamed?$/.test(topic) || /_renamed$/.test(topic);
+  }
+  function addEventPath(out, seen, raw) {
+    if (typeof raw !== 'string') return;
+    var p = normRel(raw);
+    if (!p || seen[p]) return;
+    seen[p] = true;
+    out.push(p);
+  }
+  function extractEventPaths(payload) {
+    var out = [];
+    var seen = {};
+    if (Object.prototype.hasOwnProperty.call(payload, 'share_path')) {
+      if (typeof payload.share_path !== 'string') return out;
+      addEventPath(out, seen, payload.share_path);
+      if (typeof payload.old_share_path === 'string') addEventPath(out, seen, payload.old_share_path);
+      return out;
+    }
+    if (Array.isArray(payload.paths)) {
+      for (var i = 0; i < payload.paths.length; i++) addEventPath(out, seen, payload.paths[i]);
+    }
+    var keys = ['path', 'from', 'to', 'old_path', 'new_path'];
+    for (var k = 0; k < keys.length; k++) addEventPath(out, seen, payload[keys[k]]);
+    return out;
+  }
+  function extractRenamePair(payload) {
+    var from = '';
+    var to = '';
+    if (Object.prototype.hasOwnProperty.call(payload, 'share_path')) {
+      if (typeof payload.share_path !== 'string') return null;
+      from = typeof payload.old_share_path === 'string' ? normRel(payload.old_share_path) : '';
+      to = normRel(payload.share_path);
+    } else {
+      if (typeof payload.from === 'string') from = normRel(payload.from);
+      else if (typeof payload.old_path === 'string') from = normRel(payload.old_path);
+      if (typeof payload.to === 'string') to = normRel(payload.to);
+      else if (typeof payload.new_path === 'string') to = normRel(payload.new_path);
+      else if (typeof payload.path === 'string') to = normRel(payload.path);
+    }
+    if (!from || !to || from === to) return null;
+    return { from: from, to: to };
+  }
+  function parseLiveEvent(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var topic = String(raw.topic != null ? raw.topic : (raw.name != null ? raw.name : '')).trim();
+    if (!topic) return null;
+    var payload = raw.payload;
+    if (typeof payload === 'string') {
+      try { payload = JSON.parse(payload); } catch (_) { payload = {}; }
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) payload = {};
+    if (isShareMetaTopic(topic)) return { meta: true, topic: topic };
+    if (topic === 'filebrowser.download') return null;
+    var shareId = typeof payload.share_id === 'string' ? payload.share_id
+      : (payload.share_id !== undefined && payload.share_id !== null ? String(payload.share_id) : '');
+    if (!shareId) return null;
+    var paths = extractEventPaths(payload);
+    if (!paths.length) return null;
+    var rename = null;
+    if (isRenameTopic(topic)) rename = extractRenamePair(payload);
+    return { meta: false, topic: topic, shareId: shareId, paths: paths, rename: rename };
+  }
+  function handleLiveMessage(e) {
+    var raw;
+    try { raw = JSON.parse(e.data); } catch (_) { return; }
+    var parsed = parseLiveEvent(raw);
+    if (!parsed) return;
+    if (parsed.meta) {
+      livePending.sharesDirty = true;
+    } else {
+      if (!livePending.paths[parsed.shareId]) livePending.paths[parsed.shareId] = {};
+      var bucket = livePending.paths[parsed.shareId];
+      for (var i = 0; i < parsed.paths.length; i++) bucket[parsed.paths[i]] = true;
+      if (parsed.rename) {
+        livePending.renames.push({
+          share: parsed.shareId,
+          from: parsed.rename.from,
+          to: parsed.rename.to
+        });
+      }
+    }
+    scheduleLiveFlush();
+  }
+  function livePendingHasWork() {
+    if (livePending.sharesDirty) return true;
+    if (livePending.renames && livePending.renames.length) return true;
+    var shares = Object.keys(livePending.paths || {});
+    for (var i = 0; i < shares.length; i++) {
+      if (Object.keys(livePending.paths[shares[i]] || {}).length) return true;
+    }
+    return false;
+  }
+  function scheduleLiveFlush() {
+    if (liveTimer || liveBusy) return;
+    if (!livePendingHasWork()) return;
+    liveTimer = setTimeout(function () {
+      liveTimer = null;
+      flushLive();
+    }, LIVE_DEBOUNCE_MS);
+  }
+  function startLiveEvents() {
+    if (liveSource) return;
+    if (typeof EventSource === 'undefined') return;
+    liveEpoch++;
+    liveBusy = false;
+    livePending = { sharesDirty: false, paths: {}, renames: [] };
+    if (liveTimer) {
+      clearTimeout(liveTimer);
+      liveTimer = null;
+    }
+    var es;
+    try { es = new EventSource('/api/events'); } catch (_) { return; }
+    liveSource = es;
+    es.onmessage = function (e) {
+      if (liveSource !== es) return;
+      handleLiveMessage(e);
+    };
+    es.onerror = function () {
+      if (liveSource !== es) return;
+      // EventSource reconnects automatically; keep the connection open.
+    };
+  }
+  function stopLiveEvents() {
+    liveEpoch++;
+    liveBusy = false;
+    if (liveTimer) {
+      clearTimeout(liveTimer);
+      liveTimer = null;
+    }
+    livePending = { sharesDirty: false, paths: {}, renames: [] };
+    if (liveSource) {
+      var es = liveSource;
+      liveSource = null;
+      try { es.close(); } catch (_) {}
+    }
+  }
+  function listingAffectedBy(pathSet) {
+    if (!S.shareId) return false;
+    var keys = Object.keys(pathSet || {});
+    for (var i = 0; i < keys.length; i++) {
+      var p = keys[i];
+      if (!p) continue;
+      if (p === S.path) return true;
+      if (dirname(p) === S.path) return true;
+      if (S.path && S.path.indexOf(p + '/') === 0) return true;
+    }
+    return false;
+  }
+  function applyLiveViewerRename(renames) {
+    if (!S.viewer || !Array.isArray(renames) || !renames.length) return;
+    for (var i = 0; i < renames.length; i++) {
+      var rn = renames[i];
+      if (!rn || rn.share !== S.shareId) continue;
+      if (!S.viewer || S.viewer.path !== rn.from) continue;
+      var oldPath = S.viewer.path;
+      var keepEditor = S.viewer.kind === 'text' && S.viewer.editing && !!document.getElementById('bhf-editor');
+      S.viewer.path = rn.to;
+      S.viewer.name = basename(rn.to) || S.viewer.name;
+      if (S.selected.has(oldPath)) {
+        S.selected.delete(oldPath);
+        S.selected.add(rn.to);
+      }
+      if (S.inspector === oldPath) S.inspector = rn.to;
+      if (keepEditor) {
+        // Keep the live textarea (and unsaved edits/caret) intact; update
+        // only the visible path metadata to the renamed location.
+        var root = document.getElementById('previewRoot');
+        var pathEl = root ? root.querySelector('.sheet-head .sh-path') : null;
+        if (pathEl) {
+          pathEl.textContent = rn.to;
+          pathEl.title = displayPath(rn.to);
+        }
+        var sheet = root ? root.querySelector('.sheet') : null;
+        if (sheet) sheet.setAttribute('aria-label', 'Preview of ' + (S.viewer.name || basename(rn.to)));
+      } else {
+        renderPreview(true);
+      }
+      break;
+    }
+  }
+  function maybeReloadPreview(changedSet) {
+    if (!S.sheetOpen || !S.viewer || S.viewer.kind !== 'text') return;
+    if (S.listingError) return;
+    var v = S.viewer;
+    if (!v.path || !Object.prototype.hasOwnProperty.call(changedSet || {}, v.path)) return;
+    if (v.dirty || v.editing || S.savingViewer) return;
+    var ae = document.activeElement;
+    if (ae && ae.id === 'bhf-editor') return;
+    if (!isMounted()) return;
+    var entry = findEntry(v.path);
+    if (!entry || entry.is_dir) return;
+    var focusInfo = captureFocus();
+    openPreviewFor(entry, true);
+    restoreFocus(focusInfo);
+  }
+  async function applyLiveBatch(batch, epoch) {
+    var invalidations = {};
+    var shares = Object.keys(batch.paths || {});
+    for (var i = 0; i < shares.length; i++) {
+      var share = shares[i];
+      var set = batch.paths[share] || {};
+      var keys = Object.keys(set);
+      var list = [];
+      var seen = {};
+      for (var k = 0; k < keys.length; k++) {
+        var p = normRel(keys[k]);
+        if (!p) continue;
+        if (!seen[p]) { seen[p] = true; list.push(p); }
+        var parent = dirname(p);
+        if (parent !== p && !seen[parent]) { seen[parent] = true; list.push(parent); }
+      }
+      invalidations[share] = list;
+      for (var j = 0; j < list.length; j++) invalidateTreePath(share, list[j]);
+    }
+    applyLiveViewerRename(batch.renames || []);
+    if (epoch !== liveEpoch || !isMounted()) return;
+    var changedCurrent = S.shareId && batch.paths ? batch.paths[S.shareId] : null;
+    if (batch.sharesDirty) {
+      await bootstrap({ silent: true });
+      if (epoch !== liveEpoch || !isMounted()) return;
+    } else if (changedCurrent && listingAffectedBy(changedCurrent)) {
+      await loadListing({ started: true, silent: true, preserveFocus: true });
+      if (epoch !== liveEpoch || !isMounted()) return;
+    }
+    var invalidShares = Object.keys(invalidations);
+    for (var s = 0; s < invalidShares.length; s++) {
+      refreshOpenTreePaths(invalidShares[s], invalidations[invalidShares[s]]);
+    }
+    if (changedCurrent) maybeReloadPreview(changedCurrent);
+  }
+  async function flushLive() {
+    if (!isMounted()) return;
+    if (liveBusy) { scheduleLiveFlush(); return; }
+    if (!livePendingHasWork()) return;
+    var epoch = liveEpoch;
+    var batch = livePending;
+    livePending = { sharesDirty: false, paths: {}, renames: [] };
+    liveBusy = true;
+    var focusInfo = captureFocus();
+    try {
+      await applyLiveBatch(batch, epoch);
+    } catch (_) {
+      // Live refreshes are best-effort; the next event or manual refresh recovers.
+    } finally {
+      if (epoch === liveEpoch) {
+        liveBusy = false;
+        if (isMounted() && livePendingHasWork()) scheduleLiveFlush();
+        if (isMounted()) restoreFocus(focusInfo);
+      }
+    }
+  }
+
   /* ---------- View lifecycle ---------- */
   function render(host, opts) {
     detach();
@@ -2676,24 +3106,23 @@
     if (typeof BH.setChrome === 'function') {
       try { BH.setChrome({ title: 'Files', folio: '02' }); } catch (_) {}
     }
-    if (opts && opts.dir !== undefined) {
-      // Optional deep-link hint from other modules
-      var wanted = normRel(opts.dir);
-      if (opts.share !== undefined) S.shareId = String(opts.share || '');
-      if (wanted !== S.path) {
-        S.path = wanted;
-        S.selected.clear();
-        S.inspector = null;
-        S.search = '';
-        S.viewer = null;
-        S.sheetOpen = false;
-        S.entries = [];
-        S.entriesPath = '';
-        S.treeOpen[treeKey(S.shareId, '')] = true;
-        markAncestorsOpen(S.shareId, S.path);
-        S.animated = false;
+    if (opts && typeof opts === 'object') {
+      var hasShareOpt = opts.share !== undefined && opts.share !== null;
+      var hasDirOpt = opts.dir !== undefined && opts.dir !== null;
+      if (hasShareOpt || hasDirOpt) {
+        var wantedShare = hasShareOpt ? String(opts.share || '') : S.shareId;
+        var wantedPath = hasDirOpt ? normRel(opts.dir) : (hasShareOpt ? '' : S.path);
+        if (wantedShare !== S.shareId || wantedPath !== S.path) {
+          resetLocation(wantedShare, wantedPath);
+          S.treeOpen[treeKey(S.shareId, '')] = true;
+          markAncestorsOpen(S.shareId, S.path);
+          S.animated = false;
+        } else if (hasShareOpt) {
+          S.shareId = wantedShare;
+        }
       }
     }
+    startLiveEvents();
     if (!S.spacesLoaded) {
       if (!S.loadingSpaces) bootstrap();
       else paint();
@@ -2704,6 +3133,7 @@
   }
   function cleanup() {
     S.mounted = false;
+    stopLiveEvents();
     detach();
     S.host = null;
     S.animated = false;
@@ -2723,6 +3153,6 @@
   }
 
   if (typeof BH.registerView === 'function') {
-    BH.registerView('files', { render: render, cleanup: cleanup });
+    BH.registerView('files', { render: render, cleanup: cleanup, applyRoute: applyRoute });
   }
 })();

@@ -38,6 +38,7 @@
   var searchSeq = 0;
   var searchTimer = null;
   var styleAdded = false;
+  var routedPath = '';
 
   var activeHost = null;
   var hostListeners = null;
@@ -183,6 +184,69 @@
 
   function alive(token) {
     return token === renderSeq && !!activeHost && activeHost.isConnected === true;
+  }
+
+  function pushNoteRoute(path) {
+    var p = path ? String(path) : '';
+    if (routedPath === p) return;
+    routedPath = p;
+    if (BH && typeof BH.pushRoute === 'function') {
+      try { BH.pushRoute('notes', p ? { path: p } : {}); } catch (e) { /* ignore */ }
+    }
+  }
+  function replaceNoteRoute(path) {
+    var p = path ? String(path) : '';
+    routedPath = p;
+    if (BH && typeof BH.replaceRoute === 'function') {
+      try { BH.replaceRoute('notes', p ? { path: p } : {}); } catch (e) { /* ignore */ }
+    }
+  }
+  function clearNoteSelection() {
+    persistDraft();
+    openSeq++;
+    S.loadingNote = false;
+    S.selectedPath = null;
+    S.note = null;
+    S.noteError = null;
+    S.conflict = null;
+    S.dirty = false;
+    S.mode = 'edit';
+    if (alive(renderSeq)) {
+      renderList();
+      renderPane();
+    }
+  }
+  function applyRoute(opts) {
+    opts = opts || {};
+    var path = typeof opts.path === 'string' ? opts.path : '';
+    routedPath = path;
+    if (!path) {
+      clearNoteSelection();
+      return Promise.resolve();
+    }
+    if (!alive(renderSeq)) return Promise.resolve();
+    if (S.note && S.note.path === path && !S.noteError) {
+      if (S.selectedPath !== path) {
+        S.selectedPath = path;
+        renderList();
+      }
+      return Promise.resolve();
+    }
+    if (S.loadingNote && S.selectedPath === path) return Promise.resolve();
+    persistDraft();
+    S.selectedPath = path;
+    S.note = null;
+    S.noteError = null;
+    S.conflict = null;
+    S.dirty = false;
+    S.loadingNote = true;
+    renderList();
+    renderPane();
+    return openNote(path, renderSeq).then(function () {
+      if (!alive(renderSeq)) return;
+      var actual = S.selectedPath || '';
+      if (actual !== path) replaceNoteRoute(actual);
+    }, function () {});
   }
 
   function qs(sel) {
@@ -951,6 +1015,8 @@
       S.selectedPath = want;
       renderList();
       await openNote(want, token);
+      if (!alive(token)) return;
+      replaceNoteRoute(S.selectedPath || '');
     } else {
       openSeq++;
       S.selectedPath = null;
@@ -961,6 +1027,7 @@
       S.dirty = false;
       renderList();
       renderPane();
+      if (alive(token)) replaceNoteRoute('');
     }
   }
 
@@ -1017,6 +1084,7 @@
         if (S.dirty) drafts[newPath] = { content: noteRef.content, baseHash: newHash };
         else delete drafts[newPath];
         S.conflict = null;
+        if (newPath !== path && aliveNow) replaceNoteRoute(newPath);
         if (aliveNow) {
           toast('Saved', 'ok');
           renderPanePreserveEditor();
@@ -1162,6 +1230,8 @@
     await refreshList();
     if (!alive(token)) return;
     await openNote(newPath, token);
+    if (!alive(token)) return;
+    pushNoteRoute(S.selectedPath || newPath);
   }
 
   async function newNote() {
@@ -1212,6 +1282,8 @@
       renderList();
       S.selectedPath = createdPath;
       await openNote(createdPath, token);
+      if (!alive(token)) return;
+      pushNoteRoute(S.selectedPath || createdPath);
       return;
     }
 
@@ -1222,6 +1294,8 @@
       renderList();
       S.selectedPath = path;
       await openNote(path, token);
+      if (!alive(token)) return;
+      pushNoteRoute(S.selectedPath || path);
       return;
     }
 
@@ -1284,6 +1358,9 @@
         S.note.path = newPath;
         S.selectedPath = newPath;
         renderPane();
+        replaceNoteRoute(newPath);
+      } else if (routedPath === oldPath) {
+        replaceNoteRoute(newPath);
       }
       toast('Renamed', 'ok');
       await refreshList();
@@ -1352,15 +1429,19 @@
       if (!listOk && !S.entries.length) {
         renderList();
         renderPane();
+        replaceNoteRoute('');
       } else if (S.entries.length) {
         S.selectedPath = S.entries[0].path;
         renderList();
         toast('Note deleted', 'ok');
         await openNote(S.selectedPath, token);
+        if (!alive(token)) return;
+        replaceNoteRoute(S.selectedPath || '');
         return;
       } else {
         renderList();
         renderPane();
+        replaceNoteRoute('');
       }
       toast('Note deleted', 'ok');
       return;
@@ -1380,10 +1461,13 @@
         S.selectedPath = S.entries[0].path;
         renderList();
         await openNote(S.selectedPath, token);
+        if (!alive(token)) return;
+        replaceNoteRoute(S.selectedPath || '');
         return;
       }
       renderList();
       renderPane();
+      replaceNoteRoute('');
       toast('Note not found', 'err');
       return;
     } else {
@@ -1527,6 +1611,7 @@
       return;
     }
     if (S.note && S.note.path === path && !S.noteError) return;
+    pushNoteRoute(path);
     persistDraft();
     S.selectedPath = path;
     S.note = null;
@@ -1535,6 +1620,9 @@
     renderList();
     renderPane();
     await openNote(path, renderSeq);
+    if (!alive(renderSeq)) return;
+    var actual = S.selectedPath || '';
+    if (actual !== path) replaceNoteRoute(actual);
   }
 
   /* ======================================================================
@@ -1722,6 +1810,9 @@
     S.dirty = false;
     if (opts && typeof opts.path === 'string' && opts.path) {
       S.selectedPath = opts.path;
+      routedPath = opts.path;
+    } else {
+      routedPath = '';
     }
 
     if (BH && typeof BH.setChrome === 'function') {
@@ -1755,5 +1846,5 @@
     unbindHost();
   }
 
-  BH.registerView('notes', { render: render, cleanup: cleanup });
+  BH.registerView('notes', { render: render, cleanup: cleanup, applyRoute: applyRoute });
 })();
