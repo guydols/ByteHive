@@ -233,6 +233,7 @@ fn gui_manager_multiple_engines_statuses_adopt_and_retry() {
         exclude_patterns: vec![],
         exclude_regex: vec![],
         log_level: None,
+        server_url: String::new(),
     };
     manager.start(cfg);
     let mut names = manager.engine_names();

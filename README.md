@@ -48,10 +48,12 @@ TLS 1.3 mutual authentication, modern password hashing, and zero trust-on-first-
 <summary>Details</summary>
 
 - TLS 1.3 with AES-256-GCM and ChaCha20-Poly1305 for all file sync traffic
-- Mutual TLS using ECDSA P-384 certificates with stable identities persisted to disk
-- TOFU server fingerprint pinning; known-clients approval (pending / allowed / rejected)
-- Argon2id password hashing, cookie sessions (8 h TTL), named API keys (UUID v4, optional expiry)
-- Read-only role enforcement, path traversal prevention, and token-based share links with optional password and expiry
+- Mutual TLS using ECDSA P-384 certificates with stable identities persisted to disk; fingerprints are BLAKE3 hashes of the certificate DER
+- TOFU server fingerprint pinning; known-clients approval (pending / allowed / rejected) with optional user binding and logged-in device approval requests
+- Argon2id password hashing, cookie sessions (8 h TTL), named API keys created by admins (UUID v4, optional expiry; each key acts as its `as_user` label with that user's current group membership)
+- Share-scoped access control: viewer (read) / editor (read + write) grants per user or group and path prefix; admin and share owner are implicit editors; anything not granted is denied
+- Public share links with optional password and expiry, persisted server-side as Argon2id hashes (never returned by the API)
+- Audit bus events plus a redacted server log and bus JSONL log on disk
 </details>
 
 ### ✨ Simple
@@ -61,12 +63,14 @@ One binary, one config file, one command to start. First-run wizard gets you goi
 <details>
 <summary>Details</summary>
 
-- Single TOML config with `[framework]`, `[spaces]`/`[[shares]]`, and `[apps.<name>]` sections - auto-persisted with format-preserving splicing
-- Web assets embedded directly into the binary - nothing to deploy separately
-- First-run setup wizard: set the admin password, choose which apps to run, configure them (including FileSync shares), and start them
-- Per-app setup wizards from the Ops page for apps that are not configured, stopped, or failed
-- Built-in web file manager with Monaco editor, file preview, upload/download, and share links
-- Bidirectional file sync that just works - conflict copies are created automatically
+- Single TOML config with `[framework]`, `[logging]`, `[spaces]`/`[[shares]]`/`[[grants]]`, and `[apps.<name>]` sections - auto-persisted atomically with format-preserving splicing and a last-good `.bak`
+- Web assets embedded directly into the binary - nothing to deploy separately: a single-page web app (Files, Notes, Operations), standalone `/setup` page, and password/error pages
+- First-run setup: set the admin password at `/setup`, then the onboarding wizard chooses apps and configures them (including FileSync shares and access across FileBrowser/Notes)
+- Per-app setup and reconfigure wizards from the Ops page for apps that are not configured, stopped, or failed
+- Built-in web file manager with Monaco editor, file previews, upload/download, multi-share browsing, local access grants, and public share links
+- Server-backed Markdown notes (share-backed or local JSON fallback)
+- Bidirectional file sync that just works - conflict copies are created automatically, deletions go to a per-share trash, and large delete bursts can be held for admin review
+- Rotated server and bus logs with an Events ledger and server log viewer in Operations
 </details>
 
 ### 🧩 Extensible
@@ -76,11 +80,11 @@ A plugin architecture that gives each app its own namespace, message topics, and
 <details>
 <summary>Details</summary>
 
-- Apps implement the `App` trait (`manifest()`, `start()`, `stop()`, `handle_http()`, `on_message()`) managed by the `AppRegistry`
+- Apps implement the `App` trait (`manifest()`, `start()`, `stop()`, `handle_http()`, `on_message()`) managed by the `AppRegistry` catalog and lifecycle
 - Pub/sub message bus with dot-separated topics and wildcard subscriptions (`filesync.*`, `*`)
 - SSE event stream at `/api/core/events` - every bus message available to the browser in real time
 - Axum HTTP server with proxy routing under `/api/*` and `/apps/*` - each app gets its own route space
-- Full user, group, and API key management via admin API
+- Full user, group, API key, share, grant, and log query APIs for administration
 </details>
 
 ---
@@ -104,7 +108,7 @@ A plugin architecture that gives each app its own namespace, message topics, and
 cargo build --release
 ./target/release/bytehive --config config.toml
 ```
-On first run with no users, navigate to `http://<host>:9000/`; you will be redirected to `/setup` to set the admin password, then the setup wizard guides you through choosing and configuring apps and FileSync shares.
+On first run with no users, navigate to `http://<host>:9000/`; you will be redirected to `/setup` to set the admin password, then the first-run setup wizard guides you through choosing and configuring apps and FileSync shares.
 
 <details>
 <summary>Example configuration</summary>
@@ -127,6 +131,14 @@ id    = "550e8400-e29b-41d4-a716-446655440001"
 name  = "Docs"
 path  = "/srv/bytehive/docs"
 owner = "admin"
+
+# Optional local access grants (default deny without a grant)
+# [[grants]]
+# share_id       = "550e8400-e29b-41d4-a716-446655440001"
+# principal_type = "user"        # "user" or "group"
+# principal      = "alice"
+# role           = "viewer"      # "viewer" or "editor"
+# prefix         = ""            # "" = whole share
 
 [apps.filesync]
 mode      = "server"          # or "client"
@@ -157,8 +169,8 @@ folder   = "Notes"
 
 - [Architecture](docs/ARCHITECTURE.md) - system design, module map, `App` trait contract
 - [Usage Guide](docs/USAGE.md) - setup and day-to-day usage
-- [FileSync](crates/filesync/README.md) - sync protocol and configuration
-- [FileBrowser](crates/filebrowser/README.md) - file manager details
+- [FileSync](crates/filesync/README.md) - sync protocol, auth, standalone GUI, and configuration
+- [FileBrowser](crates/filebrowser/README.md) - file manager, sharing, and API details
 
 ## License
 

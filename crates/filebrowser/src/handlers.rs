@@ -1,15 +1,15 @@
-use crate::app::FileBrowserApp;
+use crate::app::{FileBrowserApp, RequestScope};
 use crate::crypto::now_ms;
 use crate::file_type::{is_text_file, monaco_language, sniff_is_text_bytes};
 use crate::fs_util::{
     cache_key, cached_dir_size_fast, copy_rel, dir_size_cache_is_stale, invalidate_dir_cache,
     mime_for_file, open_safe_root, parse_rel, resolve_rel, scan_tree_into_cache, search_dir,
-    zip_directory, zip_directory_filtered, zip_paths, zip_paths_filtered,
+    zip_directory_filtered, zip_paths_filtered,
 };
 use crate::http_util::{
     query_param, share_error_page, share_error_page_status, share_password_page,
 };
-use crate::share::PublicLink;
+use crate::share::{token_prefix, PublicLink};
 use bytehive_core::safefs::{EntryKind, RelPath, SafeRoot};
 use bytehive_core::shares::{Role, ShareError, ShareStore};
 use bytehive_core::users::AuthContext;
@@ -47,23 +47,48 @@ struct LinkShareCtx {
 }
 
 impl FileBrowserApp {
-    /// Resolve the share context for public-link creation. `Ok(None)` means
-    /// legacy single-root mode (no shares configured).
+    fn emit_file_op(
+        &self,
+        scope: &RequestScope,
+        topic: &str,
+        mut payload: Value,
+        log_detail: &str,
+    ) {
+        let actor = self.scope_actor(scope);
+        let share_id = self.scope_share_id(scope);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("actor".into(), json!(actor));
+            obj.insert("share_id".into(), json!(share_id));
+        }
+        let line = format!(
+            "{} actor={} share_id={} {}",
+            topic, actor, share_id, log_detail
+        );
+        self.audit(topic, payload, &line);
+    }
+
+    /// Resolve the share context for public-link creation. Public links always
+    /// require an existing share definition and an explicit share selection.
     fn link_share_ctx(
         &self,
         req: &HttpRequest,
         body: &Value,
-    ) -> Result<Option<LinkShareCtx>, HttpResponse> {
+    ) -> Result<LinkShareCtx, HttpResponse> {
+        if self.inner.read().is_none() {
+            return Err(HttpResponse::internal_error("not running"));
+        }
         let store = self.share_store.read().clone();
         if store.shares().is_empty() {
-            return Ok(None);
+            return Err(HttpResponse::conflict("no shares configured"));
         }
         let auth = Self::auth_from_req(req).ok_or_else(HttpResponse::unauthorized)?;
         let sel = body
             .get("share")
+            .or_else(|| body.get("share_id"))
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .or_else(|| query_param(&req.query, "share"))
+            .or_else(|| query_param(&req.query, "share_id"))
             .or_else(|| req.headers.get("x-bytehive-share").cloned())
             .or_else(|| req.headers.get("share").cloned())
             .unwrap_or_default();
@@ -76,12 +101,12 @@ impl FileBrowserApp {
         let share = find_share(&store, sel)
             .ok_or_else(|| HttpResponse::not_found("share not found"))?;
         let root = PathBuf::from(&share.path);
-        Ok(Some(LinkShareCtx {
+        Ok(LinkShareCtx {
             root,
             share_id: share.id,
             auth,
             store,
-        }))
+        })
     }
 
     pub fn handle_create_space(&self, req: &HttpRequest) -> HttpResponse {
@@ -116,7 +141,7 @@ impl FileBrowserApp {
         };
         match result {
             Ok(share) => {
-                self.publish_bus(
+                self.audit(
                     "share.created",
                     json!({
                         "share_id": share.id,
@@ -125,6 +150,10 @@ impl FileBrowserApp {
                         "path": share.path,
                         "owner": share.owner,
                     }),
+                    &format!(
+                        "share.created actor={} share_id={} name={} path={} owner={}",
+                        auth.username, share.id, share.name, share.path, share.owner
+                    ),
                 );
                 HttpResponse::ok_json(json!({ "ok": true, "share": share }))
             }
@@ -160,7 +189,7 @@ impl FileBrowserApp {
         };
         match result {
             Ok(share) => {
-                self.publish_bus(
+                self.audit(
                     "share.created",
                     json!({
                         "share_id": share.id,
@@ -169,6 +198,10 @@ impl FileBrowserApp {
                         "path": share.path,
                         "owner": share.owner,
                     }),
+                    &format!(
+                        "share.created actor={} share_id={} name={} path={} owner={}",
+                        auth.username, share.id, share.name, share.path, share.owner
+                    ),
                 );
                 HttpResponse::ok_json(json!({ "ok": true, "share": share }))
             }
@@ -190,9 +223,14 @@ impl FileBrowserApp {
         }
         match store.delete_share(&share.id) {
             Ok(removed) => {
-                self.publish_bus(
+                self.forget_trash_manager(&removed.id);
+                self.audit(
                     "share.deleted",
                     json!({ "share_id": removed.id, "id": removed.id, "name": removed.name }),
+                    &format!(
+                        "share.deleted actor={} share_id={} name={} path={}",
+                        auth.username, removed.id, removed.name, removed.path
+                    ),
                 );
                 HttpResponse::ok_json(json!({ "ok": true, "share": removed }))
             }
@@ -320,6 +358,16 @@ impl FileBrowserApp {
                         "prefix": grant.prefix,
                     }),
                 );
+                log::info!(
+                    target: "audit",
+                    "grant_added actor={} share_id={} principal_type={} principal={} role={} prefix={}",
+                    auth.username,
+                    share.id,
+                    grant.principal_type,
+                    grant.principal,
+                    grant.role,
+                    grant.prefix
+                );
                 HttpResponse::ok_json(json!({ "ok": true, "grant": grant }))
             }
             Err(e) => share_err_response(e),
@@ -364,10 +412,52 @@ impl FileBrowserApp {
                         "prefix": removed.prefix,
                     }),
                 );
+                log::info!(
+                    target: "audit",
+                    "grant_revoked actor={} share_id={} principal_type={} principal={} role={} prefix={}",
+                    auth.username,
+                    share.id,
+                    removed.principal_type,
+                    removed.principal,
+                    removed.role,
+                    removed.prefix
+                );
                 HttpResponse::ok_json(json!({ "ok": true, "grant": removed }))
             }
             Err(e) => share_err_response(e),
         }
+    }
+
+    pub fn handle_principals(&self, req: &HttpRequest) -> HttpResponse {
+        let Some(auth) = Self::auth_from_req(req) else {
+            return HttpResponse::unauthorized();
+        };
+        let allowed = auth.is_admin()
+            || self
+                .share_store
+                .read()
+                .shares()
+                .iter()
+                .any(|s| s.owner == auth.username);
+        if !allowed {
+            return HttpResponse::forbidden();
+        }
+        let (users, groups) = match self.auth_service.read().as_ref() {
+            Some(store) => (
+                store
+                    .list_users()
+                    .into_iter()
+                    .map(|u| json!({"username": u.username, "display_name": u.display_name}))
+                    .collect::<Vec<_>>(),
+                store
+                    .list_groups()
+                    .into_iter()
+                    .map(|g| json!({"name": g.name, "description": g.description}))
+                    .collect::<Vec<_>>(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        HttpResponse::ok_json(json!({ "users": users, "groups": groups }))
     }
 }
 
@@ -428,6 +518,13 @@ impl FileBrowserApp {
         match guard.as_ref() {
             None => HttpResponse::internal_error("not running"),
             Some(inner) => {
+                let root = self
+                    .share_store
+                    .read()
+                    .shares()
+                    .first()
+                    .map(|s| s.path.clone())
+                    .unwrap_or_default();
                 let share_count = self
                     .shares
                     .read()
@@ -435,7 +532,7 @@ impl FileBrowserApp {
                     .filter(|s| !s.is_expired())
                     .count();
                 HttpResponse::ok_json(json!({
-                    "root":          inner.root.display().to_string(),
+                    "root":          root,
                     "share_count":   share_count,
                     "max_upload_mb": inner.max_upload_bytes / (1024 * 1024),
                     "allow_delete":  inner.allow_delete,
@@ -469,7 +566,7 @@ impl FileBrowserApp {
             if let Err(resp) = self.check_read(&scope, Some(rp)) {
                 return resp;
             }
-        } else if !scope.legacy && !self.scope_can_access_share(&scope) {
+        } else if !self.scope_can_access_share(&scope) {
             return HttpResponse::forbidden();
         }
 
@@ -503,7 +600,7 @@ impl FileBrowserApp {
                     let Some(child_rp) = join_child(dir_rp.as_ref(), &name) else {
                         continue;
                     };
-                    if !scope.legacy && !self.scope_role(&scope, Some(&child_rp)).can_read() {
+                    if !self.scope_role(&scope, Some(&child_rp)).can_read() {
                         continue;
                     }
                     let meta = safe.metadata(&child_rp).ok().flatten();
@@ -623,17 +720,23 @@ impl FileBrowserApp {
                     return resp;
                 }
                 let abs = safe.path().to_path_buf();
-                let resp = if scope.legacy {
-                    zip_directory(&abs, &rel)
-                } else {
-                    let sc = &scope;
-                    let this = self;
-                    zip_directory_filtered(&abs, &rel, &scope.root, &|p| {
-                        RelPath::new(p)
-                            .map(|rp| this.scope_role(sc, Some(&rp)).can_read())
-                            .unwrap_or(false)
-                    })
-                };
+                let zip_root = root.clone();
+                let this = self;
+                let sc = &scope;
+                let resp = zip_directory_filtered(&abs, &rel, &zip_root, &|p| {
+                    RelPath::new(p)
+                        .map(|rp| this.scope_role(sc, Some(&rp)).can_read())
+                        .unwrap_or(false)
+                });
+                if resp.status == 200 {
+                    let path = if rel.is_empty() { "/".to_string() } else { rel.clone() };
+                    this.emit_file_op(
+                        sc,
+                        "filebrowser.download",
+                        json!({"path": path}),
+                        &format!("path={path} kind=zip"),
+                    );
+                }
                 return resp;
             }
             Err(e) => return HttpResponse::bad_request(e),
@@ -653,17 +756,14 @@ impl FileBrowserApp {
             log::info!("handle_download zip dir start path={rel}");
             let start = std::time::Instant::now();
             let abs = safe.abs_path(&rp);
-            let resp = if scope.legacy {
-                zip_directory(&abs, &rel)
-            } else {
-                let sc = &scope;
-                let this = self;
-                zip_directory_filtered(&abs, &rel, &scope.root, &|p| {
-                    RelPath::new(p)
-                        .map(|rp| this.scope_role(sc, Some(&rp)).can_read())
-                        .unwrap_or(false)
-                })
-            };
+            let zip_root = root.clone();
+            let this = self;
+            let sc = &scope;
+            let resp = zip_directory_filtered(&abs, &rel, &zip_root, &|p| {
+                RelPath::new(p)
+                    .map(|rp| this.scope_role(sc, Some(&rp)).can_read())
+                    .unwrap_or(false)
+            });
             log::info!(
                 "handle_download zip dir done path={rel} status={} bytes_out={} elapsed_ms={}",
                 resp.status,
@@ -675,6 +775,14 @@ impl FileBrowserApp {
                     "handle_download zip dir failed path={rel} status={} body={}",
                     resp.status,
                     String::from_utf8_lossy(&resp.body)
+                );
+            }
+            if resp.status == 200 {
+                self.emit_file_op(
+                    &scope,
+                    "filebrowser.download",
+                    json!({"path": rel}),
+                    &format!("path={rel} kind=zip"),
                 );
             }
             return resp;
@@ -698,6 +806,12 @@ impl FileBrowserApp {
                 );
                 let ct = mime_for_file(&rel);
                 let name = rp.file_name().to_string_lossy().to_string();
+                self.emit_file_op(
+                    &scope,
+                    "filebrowser.download",
+                    json!({"path": rel}),
+                    &format!("path={rel} bytes={}", bytes.len()),
+                );
                 HttpResponse {
                     status: 200,
                     content_type: ct.to_string(),
@@ -784,9 +898,20 @@ impl FileBrowserApp {
             Ok(()) => {
                 // New/overwritten file changes this dir and all ancestors.
                 invalidate_dir_cache(&self.dir_size_cache, &dest);
+                let path = if dir.is_empty() {
+                    name
+                } else {
+                    format!("{dir}/{name}")
+                };
+                self.emit_file_op(
+                    &scope,
+                    "filebrowser.upload",
+                    json!({"path": path}),
+                    &format!("path={path} size={}", req.body.len()),
+                );
                 HttpResponse::ok_json(json!({
                     "ok": true,
-                    "path": if dir.is_empty() { name } else { format!("{dir}/{name}") },
+                    "path": path,
                     "size": req.body.len(),
                 }))
             }
@@ -840,6 +965,12 @@ impl FileBrowserApp {
                     None => safe.path().to_path_buf(),
                 };
                 invalidate_dir_cache(&self.dir_size_cache, &parent);
+                self.emit_file_op(
+                    &scope,
+                    "filebrowser.mkdir",
+                    json!({"path": rel}),
+                    &format!("path={rel}"),
+                );
                 HttpResponse::ok_json(json!({"ok": true, "path": rel}))
             }
             Err(e) => HttpResponse::internal_error(e.to_string()),
@@ -851,13 +982,12 @@ impl FileBrowserApp {
             Ok(s) => s,
             Err(r) => return r,
         };
-        let guard = self.inner.read();
-        let inner = match guard.as_ref() {
-            Some(i) => i,
+        let allow_delete = match self.inner.read().as_ref() {
+            Some(inner) => inner.allow_delete,
             None => return HttpResponse::internal_error("not running"),
         };
 
-        if !inner.allow_delete {
+        if !allow_delete {
             return HttpResponse::unauthorized();
         }
 
@@ -880,13 +1010,23 @@ impl FileBrowserApp {
             return resp;
         }
 
+        let share_id = self.scope_share_id(&scope);
+        let Some(trash_manager) = self.trash_manager_for_share(&share_id, &scope.root) else {
+            return HttpResponse::internal_error("not running");
+        };
         let rel_path = rp.as_path().to_path_buf();
-        if let Err(e) = inner.trash_manager.move_to_trash_rel(&rel_path, "filebrowser") {
+        if let Err(e) = trash_manager.move_to_trash_rel(&rel_path, "filebrowser") {
             return HttpResponse::internal_error(e);
         }
         // Removal changes parent + ancestors (purge covers both directions).
         let abs = safe.abs_path(&rp);
         invalidate_dir_cache(&self.dir_size_cache, &abs);
+        self.emit_file_op(
+            &scope,
+            "filebrowser.delete",
+            json!({"path": rel}),
+            &format!("path={rel}"),
+        );
         HttpResponse::ok_json(json!({"ok": true}))
     }
 
@@ -911,25 +1051,23 @@ impl FileBrowserApp {
             None => return HttpResponse::bad_request("paths required"),
         };
 
-        if !scope.legacy {
-            let safe = match open_safe_root(&scope.root) {
-                Ok(s) => s,
-                Err(e) => return HttpResponse::bad_request(e),
-            };
-            for rel in &paths {
-                match resolve_rel(&safe, rel) {
-                    Ok(Some(rp)) => {
-                        if let Err(resp) = self.check_read(&scope, Some(&rp)) {
-                            return resp;
-                        }
+        let safe = match open_safe_root(&scope.root) {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        for rel in &paths {
+            match resolve_rel(&safe, rel) {
+                Ok(Some(rp)) => {
+                    if let Err(resp) = self.check_read(&scope, Some(&rp)) {
+                        return resp;
                     }
-                    Ok(None) => {
-                        if let Err(resp) = self.check_read(&scope, None) {
-                            return resp;
-                        }
-                    }
-                    Err(_) => {}
                 }
+                Ok(None) => {
+                    if let Err(resp) = self.check_read(&scope, None) {
+                        return resp;
+                    }
+                }
+                Err(_) => {}
             }
         }
         log::info!(
@@ -938,17 +1076,13 @@ impl FileBrowserApp {
             paths
         );
         let start = std::time::Instant::now();
-        let zip_result = if scope.legacy {
-            zip_paths(&root, &paths)
-        } else {
-            let sc = &scope;
-            let this = self;
-            zip_paths_filtered(&root, &paths, &|p| {
-                RelPath::new(p)
-                    .map(|rp| this.scope_role(sc, Some(&rp)).can_read())
-                    .unwrap_or(false)
-            })
-        };
+        let sc = &scope;
+        let this = self;
+        let zip_result = zip_paths_filtered(&root, &paths, &|p| {
+            RelPath::new(p)
+                .map(|rp| this.scope_role(sc, Some(&rp)).can_read())
+                .unwrap_or(false)
+        });
         let resp = match zip_result {
             Ok(resp) => resp,
             Err(e) => {
@@ -975,6 +1109,15 @@ impl FileBrowserApp {
                 String::from_utf8_lossy(&resp.body)
             );
         }
+        if resp.status == 200 {
+            let joined = paths.join(",");
+            self.emit_file_op(
+                &scope,
+                "filebrowser.download",
+                json!({"path": joined, "count": paths.len()}),
+                &format!("paths={} count={}", joined, paths.len()),
+            );
+        }
         resp
     }
 
@@ -983,13 +1126,12 @@ impl FileBrowserApp {
             Ok(s) => s,
             Err(r) => return r,
         };
-        let guard = self.inner.read();
-        let inner = match guard.as_ref() {
-            Some(i) => i,
+        let allow_delete = match self.inner.read().as_ref() {
+            Some(inner) => inner.allow_delete,
             None => return HttpResponse::internal_error("not running"),
         };
 
-        if !inner.allow_delete {
+        if !allow_delete {
             return HttpResponse::unauthorized();
         }
 
@@ -1025,18 +1167,20 @@ impl FileBrowserApp {
             Ok(s) => s,
             Err(e) => return HttpResponse::bad_request(e),
         };
-        if !scope.legacy {
-            // Preflight all paths before mutating anything: 403 for a denied
-            // path, 409 when a directory contains a <editor descendant.
-            for rel in &paths {
-                if let Ok(Some(rp)) = resolve_rel(&safe, rel) {
-                    let is_dir = matches!(safe.kind(&rp), Ok(Some(EntryKind::Dir)));
-                    if let Err(resp) = self.check_write(&scope, Some(&rp), is_dir) {
-                        return resp;
-                    }
+        // Preflight all paths before mutating anything: 403 for a denied
+        // path, 409 when a directory contains a <editor descendant.
+        for rel in &paths {
+            if let Ok(Some(rp)) = resolve_rel(&safe, rel) {
+                let is_dir = matches!(safe.kind(&rp), Ok(Some(EntryKind::Dir)));
+                if let Err(resp) = self.check_write(&scope, Some(&rp), is_dir) {
+                    return resp;
                 }
             }
         }
+        let share_id = self.scope_share_id(&scope);
+        let Some(trash_manager) = self.trash_manager_for_share(&share_id, &scope.root) else {
+            return HttpResponse::internal_error("not running");
+        };
         for rel in &paths {
             match resolve_rel(&safe, rel) {
                 Err(e) => failed.push(json!({"path": rel, "error": e})),
@@ -1055,7 +1199,7 @@ impl FileBrowserApp {
                     }
                     let abs = safe.abs_path(&rp);
                     let rel_path = rp.as_path().to_path_buf();
-                    if let Err(e) = inner.trash_manager.move_to_trash_rel(&rel_path, who) {
+                    if let Err(e) = trash_manager.move_to_trash_rel(&rel_path, who) {
                         failed.push(json!({"path": rel, "error": e}));
                         continue;
                     }
@@ -1069,6 +1213,15 @@ impl FileBrowserApp {
             }
         }
 
+        if deleted > 0 {
+            let joined = paths.join(",");
+            self.emit_file_op(
+                &scope,
+                "filebrowser.delete",
+                json!({"path": joined, "count": deleted}),
+                &format!("paths={} count={}", joined, deleted),
+            );
+        }
         HttpResponse::ok_json(json!({
             "ok": true,
             "deleted": deleted,
@@ -1127,13 +1280,52 @@ impl FileBrowserApp {
                 // Both source and destination parent chains changed.
                 invalidate_dir_cache(&self.dir_size_cache, &abs_from);
                 invalidate_dir_cache(&self.dir_size_cache, &abs_to);
+                self.emit_file_op(
+                    &scope,
+                    "filebrowser.rename",
+                    json!({"from": from, "to": to, "path": to}),
+                    &format!("from={} to={}", from, to),
+                );
                 HttpResponse::ok_json(json!({"ok": true}))
             }
             Err(e) => HttpResponse::internal_error(e.to_string()),
         }
     }
 
+    fn audit_public_link_created(&self, actor: &str, link: &PublicLink) {
+        self.audit(
+            "security.share.created",
+            json!({
+                "actor": actor,
+                "share_id": link.share_id,
+                "prefix": link.prefix,
+                "path": link.path,
+                "name": link.name,
+                "is_dir": link.is_dir,
+                "password_protected": link.password_protected,
+                "expires_ms": link.expires_ms,
+            }),
+            &format!(
+                "security.share.created actor={} share_id={} prefix={} path={} name={} is_dir={} password_protected={} expires_ms={:?}",
+                actor,
+                link.share_id,
+                link.prefix,
+                link.path,
+                link.name,
+                link.is_dir,
+                link.password_protected,
+                link.expires_ms
+            ),
+        );
+    }
+
     pub fn handle_create_share(&self, req: &HttpRequest, created_by: &str) -> HttpResponse {
+        if self.inner.read().is_none() {
+            return HttpResponse::internal_error("not running");
+        }
+        if self.share_store.read().shares().is_empty() {
+            return HttpResponse::conflict("no shares configured");
+        }
         let body: Value = match serde_json::from_slice(&req.body) {
             Ok(v) => v,
             Err(_) => return HttpResponse::bad_request("expected JSON"),
@@ -1142,28 +1334,12 @@ impl FileBrowserApp {
             Ok(c) => c,
             Err(r) => return r,
         };
-        let (root, link_share_id, raw_rel) = match &link_ctx {
-            Some(ctx) => {
-                let prefix = match body.get("prefix").and_then(|v| v.as_str()) {
-                    Some(p) if !p.trim().is_empty() => p.to_string(),
-                    _ => return HttpResponse::bad_request("prefix required"),
-                };
-                (ctx.root.clone(), ctx.share_id.clone(), prefix)
-            }
-            None => {
-                let root = match self.root() {
-                    Some(r) => r,
-                    None => return HttpResponse::internal_error("not running"),
-                };
-                let rel = match body["path"].as_str() {
-                    Some(p) => p.to_string(),
-                    None => return HttpResponse::bad_request("path required"),
-                };
-                (root, String::new(), rel)
-            }
+        let raw_rel = match body.get("prefix").and_then(|v| v.as_str()) {
+            Some(p) if !p.trim().is_empty() => p.to_string(),
+            _ => return HttpResponse::bad_request("prefix required"),
         };
 
-        let safe = match open_safe_root(&root) {
+        let safe = match open_safe_root(&link_ctx.root) {
             Ok(s) => s,
             Err(e) => return HttpResponse::bad_request(e),
         };
@@ -1177,18 +1353,11 @@ impl FileBrowserApp {
             Ok(None) => return HttpResponse::not_found(format!("{raw_rel} not found")),
             Err(e) => return HttpResponse::internal_error(e.to_string()),
         };
-        if let Some(ctx) = &link_ctx {
-            let role = ctx.store.role_at(&ctx.auth, &ctx.share_id, &rp);
-            if !role.can_write() {
-                return HttpResponse::forbidden();
-            }
+        let role = link_ctx.store.role_at(&link_ctx.auth, &link_ctx.share_id, &rp);
+        if !role.can_write() {
+            return HttpResponse::forbidden();
         }
         let rel_norm = rp.to_string_lossy().to_string();
-        let link_prefix = if link_ctx.is_some() {
-            rel_norm.clone()
-        } else {
-            String::new()
-        };
 
         let password = body["password"]
             .as_str()
@@ -1198,33 +1367,50 @@ impl FileBrowserApp {
 
         let token = Uuid::new_v4().to_string().replace('-', "");
         let name = rp.file_name().to_string_lossy().to_string();
+        let now = now_ms();
 
         let link = PublicLink {
             token: token.clone(),
-            share_id: link_share_id,
-            prefix: link_prefix,
+            share_id: link_ctx.share_id.clone(),
+            prefix: rel_norm.clone(),
             path: rel_norm,
             is_dir: meta.is_dir(),
             name,
             password_protected: password.is_some(),
             password_hash: password.as_deref().map(crate::crypto::hash_password),
-            expires_ms: expires_hours.map(|h| now_ms() + h * 3600 * 1000),
+            expires_ms: expires_hours.map(|h| now.saturating_add(h * 3600 * 1000)),
             created_by: created_by.to_string(),
-            created_ms: now_ms(),
+            created_ms: now,
             download_count: 0,
         };
 
-        let url = format!("/s/{}", token);
-        let resp = json!({"ok": true, "token": token, "url": url, "share": link});
+        {
+            let mut guard = self.shares.write();
+            guard.insert(token.clone(), link.clone());
+            if let Err(e) = self.persist_links(&guard) {
+                guard.remove(&token);
+                return HttpResponse::internal_error(format!(
+                    "failed to persist public links: {e}"
+                ));
+            }
+        }
+        self.audit_public_link_created(created_by, &link);
 
-        self.shares.write().insert(token, link);
-        HttpResponse::ok_json(resp)
+        let url = format!("/s/{}", token);
+        let share_view = link.to_public_json();
+        HttpResponse::ok_json(json!({"ok": true, "token": token, "url": url, "share": share_view}))
     }
 
     /// Create one public link per path. Keeps the single-link behaviour
     /// (one token per file or folder) and just runs it in a loop, so every
     /// entry in the response can be opened and revoked on its own.
     pub fn handle_batch_share(&self, req: &HttpRequest, created_by: &str) -> HttpResponse {
+        if self.inner.read().is_none() {
+            return HttpResponse::internal_error("not running");
+        }
+        if self.share_store.read().shares().is_empty() {
+            return HttpResponse::conflict("no shares configured");
+        }
         let body: Value = match serde_json::from_slice(&req.body) {
             Ok(v) => v,
             Err(_) => return HttpResponse::bad_request("expected JSON {paths: [...]}"),
@@ -1232,13 +1418,6 @@ impl FileBrowserApp {
         let link_ctx = match self.link_share_ctx(req, &body) {
             Ok(c) => c,
             Err(r) => return r,
-        };
-        let root = match &link_ctx {
-            Some(ctx) => ctx.root.clone(),
-            None => match self.root() {
-                Some(r) => r,
-                None => return HttpResponse::internal_error("not running"),
-            },
         };
 
         let paths: Vec<String> = match body.get("paths").and_then(|p| p.as_array()) {
@@ -1262,9 +1441,9 @@ impl FileBrowserApp {
             .map(|s| s.to_string());
         let expires_hours = body["expires_hours"].as_u64();
 
-        let mut shares_out: Vec<Value> = Vec::new();
+        let mut new_links: Vec<(PublicLink, String)> = Vec::new();
         let mut failed: Vec<Value> = Vec::new();
-        let safe = match open_safe_root(&root) {
+        let safe = match open_safe_root(&link_ctx.root) {
             Ok(s) => s,
             Err(e) => return HttpResponse::bad_request(e),
         };
@@ -1291,45 +1470,63 @@ impl FileBrowserApp {
                     continue;
                 }
             };
-            let mut share_id = String::new();
-            let mut prefix = String::new();
-            if let Some(ctx) = &link_ctx {
-                if !ctx
-                    .store
-                    .role_at(&ctx.auth, &ctx.share_id, &rp)
-                    .can_write()
-                {
-                    failed.push(json!({"path": rel, "error": "forbidden — editor role required"}));
-                    continue;
-                }
-                share_id = ctx.share_id.clone();
-                prefix = rp.to_string_lossy().to_string();
+            if !link_ctx
+                .store
+                .role_at(&link_ctx.auth, &link_ctx.share_id, &rp)
+                .can_write()
+            {
+                failed.push(json!({"path": rel, "error": "forbidden — editor role required"}));
+                continue;
             }
             let token = Uuid::new_v4().to_string().replace('-', "");
             let name = rp.file_name().to_string_lossy().to_string();
+            let rel_norm = rp.to_string_lossy().to_string();
+            let now = now_ms();
             let link = PublicLink {
                 token: token.clone(),
-                share_id: share_id.clone(),
-                prefix: prefix.clone(),
-                path: rp.to_string_lossy().to_string(),
+                share_id: link_ctx.share_id.clone(),
+                prefix: rel_norm.clone(),
+                path: rel_norm,
                 is_dir: meta.is_dir(),
                 name,
                 password_protected: password.is_some(),
                 password_hash: password.as_deref().map(crate::crypto::hash_password),
-                expires_ms: expires_hours.map(|h| now_ms() + h * 3600 * 1000),
+                expires_ms: expires_hours.map(|h| now.saturating_add(h * 3600 * 1000)),
                 created_by: created_by.to_string(),
-                created_ms: now_ms(),
+                created_ms: now,
                 download_count: 0,
             };
-            let url = format!("/s/{}", token);
+            new_links.push((link, rel));
+        }
+
+        if !new_links.is_empty() {
+            let mut guard = self.shares.write();
+            let mut inserted: Vec<String> = Vec::with_capacity(new_links.len());
+            for (link, _) in &new_links {
+                guard.insert(link.token.clone(), link.clone());
+                inserted.push(link.token.clone());
+            }
+            if let Err(e) = self.persist_links(&guard) {
+                for tok in inserted {
+                    guard.remove(&tok);
+                }
+                return HttpResponse::internal_error(format!(
+                    "failed to persist public links: {e}"
+                ));
+            }
+        }
+
+        let mut shares_out: Vec<Value> = Vec::with_capacity(new_links.len());
+        for (link, rel) in new_links {
+            self.audit_public_link_created(created_by, &link);
+            let url = format!("/s/{}", link.token);
             shares_out.push(json!({
-                "token": token,
+                "token": link.token,
                 "url": url,
                 "path": rel,
-                "share_id": share_id,
-                "prefix": prefix,
+                "share_id": link.share_id,
+                "prefix": link.prefix,
             }));
-            self.shares.write().insert(token, link);
         }
 
         HttpResponse::ok_json(json!({
@@ -1341,7 +1538,17 @@ impl FileBrowserApp {
 
     pub fn handle_list_shares(&self, _role: &str) -> HttpResponse {
         let guard = self.shares.read();
-        let shares: Vec<&PublicLink> = guard.values().filter(|s| !s.is_expired()).collect();
+        let mut shares: Vec<Value> = guard
+            .values()
+            .filter(|s| !s.is_expired() && !s.share_id.trim().is_empty())
+            .map(|s| s.to_public_json())
+            .collect();
+        shares.sort_by(|a, b| {
+            a["created_ms"]
+                .as_u64()
+                .cmp(&b["created_ms"].as_u64())
+                .then_with(|| a["token"].as_str().cmp(&b["token"].as_str()))
+        });
         HttpResponse::ok_json(json!({"shares": shares}))
     }
 
@@ -1351,25 +1558,46 @@ impl FileBrowserApp {
             None => return HttpResponse::bad_request("token required"),
         };
 
-        let mut guard = self.shares.write();
-        match guard.get(&token) {
-            None => return HttpResponse::not_found("share not found"),
-            Some(s) => {
-                if role != "admin" && s.created_by != user {
-                    return HttpResponse::unauthorized();
-                }
+        let existing = {
+            let mut guard = self.shares.write();
+            let Some(existing) = guard.get(&token).cloned() else {
+                return HttpResponse::not_found("share not found");
+            };
+            if role != "admin" && existing.created_by != user {
+                return HttpResponse::unauthorized();
             }
-        }
-        guard.remove(&token);
+            guard.remove(&token);
+            if let Err(e) = self.persist_links(&guard) {
+                guard.insert(token.clone(), existing.clone());
+                return HttpResponse::internal_error(format!(
+                    "failed to persist public links: {e}"
+                ));
+            }
+            existing
+        };
+        let tp = token_prefix(&token);
+        self.audit(
+            "security.share.revoked",
+            json!({
+                "actor": user,
+                "token_prefix": tp,
+                "share_id": existing.share_id,
+                "prefix": existing.prefix,
+                "path": existing.path,
+            }),
+            &format!(
+                "security.share.revoked actor={} token_prefix={} share_id={} prefix={} path={}",
+                user, tp, existing.share_id, existing.prefix, existing.path
+            ),
+        );
         HttpResponse::ok_json(json!({"ok": true}))
     }
 
     pub fn handle_share_access(&self, req: &HttpRequest, token: &str) -> HttpResponse {
-        let mut root = match self.inner.read().as_ref().map(|i| i.root.clone()) {
-            Some(r) => r,
-            None => return HttpResponse::internal_error("not running"),
-        };
-
+        if self.inner.read().is_none() {
+            return HttpResponse::internal_error("not running");
+        }
+        let tp = token_prefix(token);
         let share = match self
             .shares
             .read()
@@ -1382,45 +1610,41 @@ impl FileBrowserApp {
         };
 
         let store = self.share_store.read().clone();
-        let mut link_auth: Option<(Arc<ShareStore>, AuthContext, String)> = None;
-        if !store.shares().is_empty() {
-            if share.share_id.trim().is_empty() {
-                return share_error_page_status(404, "This share link is no longer valid.");
-            }
-            let Some(def) = store.get_share(&share.share_id) else {
-                return share_error_page_status(404, "This share link is no longer valid.");
-            };
-            root = PathBuf::from(&def.path);
-            let groups = match self.auth_service.read().as_ref() {
-                Some(us) => us.groups_for_user(&share.created_by),
-                None => {
-                    if share.created_by == "admin" {
-                        vec!["admin".to_string(), "user".to_string()]
-                    } else {
-                        Vec::new()
-                    }
+        if share.share_id.trim().is_empty() {
+            return share_error_page_status(404, "This share link is no longer valid.");
+        }
+        let Some(def) = store.get_share(&share.share_id) else {
+            return share_error_page_status(404, "This share link is no longer valid.");
+        };
+        let root = PathBuf::from(&def.path);
+        let groups = match self.auth_service.read().as_ref() {
+            Some(us) => us.groups_for_user(&share.created_by),
+            None => {
+                if share.created_by == "admin" {
+                    vec!["admin".to_string(), "user".to_string()]
+                } else {
+                    Vec::new()
                 }
-            };
-            let auth = AuthContext {
-                username: share.created_by.clone(),
-                display_name: share.created_by.clone(),
-                groups,
-                method: bytehive_core::users::AuthMethod::DevMode,
-            };
-            let target = if !share.prefix.trim().is_empty() {
-                share.prefix.clone()
-            } else {
-                share.path.clone()
-            };
-            let role = match parse_rel(&target) {
-                Ok(Some(rp)) => store.role_at(&auth, &share.share_id, &rp),
-                Ok(None) => store.root_role(&auth, &share.share_id),
-                Err(_) => Role::None,
-            };
-            if !role.can_read() {
-                return share_error_page_status(404, "This share link is no longer available.");
             }
-            link_auth = Some((store.clone(), auth, share.share_id.clone()));
+        };
+        let auth = AuthContext {
+            username: share.created_by.clone(),
+            display_name: share.created_by.clone(),
+            groups,
+            method: bytehive_core::users::AuthMethod::DevMode,
+        };
+        let target = if !share.prefix.trim().is_empty() {
+            share.prefix.clone()
+        } else {
+            share.path.clone()
+        };
+        let role = match parse_rel(&target) {
+            Ok(Some(rp)) => store.role_at(&auth, &share.share_id, &rp),
+            Ok(None) => store.root_role(&auth, &share.share_id),
+            Err(_) => Role::None,
+        };
+        if !role.can_read() {
+            return share_error_page_status(404, "This share link is no longer available.");
         }
 
         if share.password_protected {
@@ -1458,38 +1682,38 @@ impl FileBrowserApp {
             Err(e) => return share_error_page(&e.to_string()),
         };
 
-        if let Some(s) = self.shares.write().get_mut(token) {
-            s.download_count += 1;
+        {
+            let mut guard = self.shares.write();
+            if let Some(s) = guard.get_mut(token) {
+                s.download_count = s.download_count.saturating_add(1);
+            }
+            if let Err(e) = self.persist_links(&guard) {
+                log::warn!(
+                    "filebrowser: failed to persist public links after download_count increment token_prefix={}: {}",
+                    tp,
+                    e
+                );
+            }
         }
 
         if meta.is_dir() {
-            log::info!(
-                "handle_share_access zip dir start token={} path={}",
-                token,
-                share.path
-            );
+            log::info!("handle_share_access zip dir start token_prefix={tp} path={}", share.path);
             let start = std::time::Instant::now();
             let abs = safe.abs_path(&rp);
-            let resp = if let Some((st, auth, sid)) = &link_auth {
-                zip_directory_filtered(&abs, &share.path, &root, &|p| {
-                    RelPath::new(p)
-                        .map(|rp| st.role_at(auth, sid, &rp).can_read())
-                        .unwrap_or(false)
-                })
-            } else {
-                zip_directory(&abs, &share.path)
-            };
+            let resp = zip_directory_filtered(&abs, &share.path, &root, &|p| {
+                RelPath::new(p)
+                    .map(|rp| store.role_at(&auth, &share.share_id, &rp).can_read())
+                    .unwrap_or(false)
+            });
             log::info!(
-                "handle_share_access zip dir done token={} status={} bytes_out={} elapsed_ms={}",
-                token,
+                "handle_share_access zip dir done token_prefix={tp} status={} bytes_out={} elapsed_ms={}",
                 resp.status,
                 resp.body.len(),
                 start.elapsed().as_millis()
             );
             if resp.status >= 500 {
                 log::error!(
-                    "handle_share_access zip dir failed token={} status={} body={}",
-                    token,
+                    "handle_share_access zip dir failed token_prefix={tp} status={} body={}",
                     resp.status,
                     String::from_utf8_lossy(&resp.body)
                 );
@@ -1882,23 +2106,21 @@ impl FileBrowserApp {
             Ok(s) => s,
             Err(e) => return HttpResponse::bad_request(e),
         };
-        if !scope.legacy {
-            // Atomic no-partial preflight: deny before copying anything.
-            for (from, to) in &jobs {
-                let Ok(Some(rp_from)) = resolve_rel(&safe, from) else {
-                    continue;
-                };
-                let is_dir = matches!(
-                    safe.metadata(&rp_from).ok().flatten().map(|m| m.kind),
-                    Some(EntryKind::Dir)
-                );
-                if let Err(resp) = self.check_write(&scope, Some(&rp_from), is_dir) {
+        // Atomic no-partial preflight: deny before copying anything.
+        for (from, to) in &jobs {
+            let Ok(Some(rp_from)) = resolve_rel(&safe, from) else {
+                continue;
+            };
+            let is_dir = matches!(
+                safe.metadata(&rp_from).ok().flatten().map(|m| m.kind),
+                Some(EntryKind::Dir)
+            );
+            if let Err(resp) = self.check_write(&scope, Some(&rp_from), is_dir) {
+                return resp;
+            }
+            if let Ok(Some(rp_to)) = resolve_rel(&safe, to) {
+                if let Err(resp) = self.check_write(&scope, Some(&rp_to), is_dir) {
                     return resp;
-                }
-                if let Ok(Some(rp_to)) = resolve_rel(&safe, to) {
-                    if let Err(resp) = self.check_write(&scope, Some(&rp_to), is_dir) {
-                        return resp;
-                    }
                 }
             }
         }
@@ -1997,7 +2219,7 @@ impl FileBrowserApp {
             if let Err(resp) = self.check_read(&scope, Some(rp)) {
                 return resp;
             }
-        } else if !scope.legacy && !self.scope_can_access_share(&scope) {
+        } else if !self.scope_can_access_share(&scope) {
             return HttpResponse::forbidden();
         }
         let base = match &base_rp {
@@ -2007,23 +2229,21 @@ impl FileBrowserApp {
 
         let mut results: Vec<Value> = Vec::with_capacity(max_results);
         search_dir(&base, &base, &query, max_results, &mut results);
-        if !scope.legacy {
-            let rel_base = rel.trim_matches('/');
-            results.retain(|v| {
-                let Some(p) = v.get("path").and_then(|p| p.as_str()) else {
-                    return false;
-                };
-                let full = if rel_base.is_empty() {
-                    p.to_string()
-                } else {
-                    format!("{rel_base}/{p}")
-                };
-                match parse_rel(&full) {
-                    Ok(Some(rp)) => self.scope_role(&scope, Some(&rp)).can_read(),
-                    _ => false,
-                }
-            });
-        }
+        let rel_base = rel.trim_matches('/');
+        results.retain(|v| {
+            let Some(p) = v.get("path").and_then(|p| p.as_str()) else {
+                return false;
+            };
+            let full = if rel_base.is_empty() {
+                p.to_string()
+            } else {
+                format!("{rel_base}/{p}")
+            };
+            match parse_rel(&full) {
+                Ok(Some(rp)) => self.scope_role(&scope, Some(&rp)).can_read(),
+                _ => false,
+            }
+        });
 
         HttpResponse::ok_json(json!({
             "path":      rel,
@@ -2133,23 +2353,29 @@ impl FileBrowserApp {
         }))
     }
 
+    fn trash_scope_and_manager(
+        &self,
+        req: &HttpRequest,
+    ) -> Result<(RequestScope, Arc<bytehive_core::TrashManager>), HttpResponse> {
+        let scope = self.resolve_scope(req)?;
+        let share_id = self.scope_share_id(&scope);
+        let manager = self
+            .trash_manager_for_share(&share_id, &scope.root)
+            .ok_or_else(|| HttpResponse::internal_error("not running"))?;
+        Ok((scope, manager))
+    }
+
     pub fn handle_trash_list(&self, req: &HttpRequest) -> HttpResponse {
-        let scope = match self.resolve_scope(req) {
-            Ok(s) => s,
+        let (scope, manager) = match self.trash_scope_and_manager(req) {
+            Ok(v) => v,
             Err(r) => return r,
         };
-        let guard = self.inner.read();
-        let inner = match guard.as_ref() {
-            Some(i) => i,
-            None => return HttpResponse::internal_error("not running"),
-        };
         let is_privileged = self.scope_is_owner_or_admin(&scope);
-        let entries: Vec<_> = inner
-            .trash_manager
+        let entries: Vec<_> = manager
             .list_trash()
             .into_iter()
             .filter(|e| {
-                if scope.legacy || is_privileged {
+                if is_privileged {
                     return true;
                 }
                 // Only editors see trash entries; viewers see nothing.
@@ -2173,17 +2399,11 @@ impl FileBrowserApp {
     }
 
     pub fn handle_trash_restore(&self, id: &str, req: &HttpRequest) -> HttpResponse {
-        let scope = match self.resolve_scope(req) {
-            Ok(s) => s,
+        let (scope, manager) = match self.trash_scope_and_manager(req) {
+            Ok(v) => v,
             Err(r) => return r,
         };
-        let guard = self.inner.read();
-        let inner = match guard.as_ref() {
-            Some(i) => i,
-            None => return HttpResponse::internal_error("not running"),
-        };
-        let entry_info = inner
-            .trash_manager
+        let entry_info = manager
             .list_trash()
             .iter()
             .find(|e| e.id == id)
@@ -2197,7 +2417,7 @@ impl FileBrowserApp {
                 .filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from)
         });
-        if !scope.legacy && !self.scope_is_owner_or_admin(&scope) {
+        if !self.scope_is_owner_or_admin(&scope) {
             let check_path = dest
                 .as_ref()
                 .map(|d| {
@@ -2216,16 +2436,16 @@ impl FileBrowserApp {
                 None => return HttpResponse::forbidden(),
             }
         }
-        match inner
-            .trash_manager
-            .restore_entry_with_dest(id, dest.as_deref())
-        {
+        match manager.restore_entry_with_dest(id, dest.as_deref()) {
             Ok(restored) => {
                 if let Some(prefix) = original {
-                    bytehive_core::clear_ledger_covering(&inner.root, &[prefix]);
+                    bytehive_core::clear_ledger_covering(&scope.root, &[prefix]);
                 }
                 // Restored file/dir changes its parent + ancestors.
-                invalidate_dir_cache(&self.dir_size_cache, &cache_key(&inner.root, &restored));
+                invalidate_dir_cache(
+                    &self.dir_size_cache,
+                    &cache_key(&scope.root, &restored),
+                );
                 HttpResponse::ok_json(json!({ "ok": true, "path": restored }))
             }
             Err(bytehive_core::TrashRestoreError::DestinationExists(p)) => {
@@ -2236,22 +2456,16 @@ impl FileBrowserApp {
     }
 
     pub fn handle_trash_purge_entry(&self, id: &str, req: &HttpRequest) -> HttpResponse {
-        let scope = match self.resolve_scope(req) {
-            Ok(s) => s,
+        let (scope, manager) = match self.trash_scope_and_manager(req) {
+            Ok(v) => v,
             Err(r) => return r,
         };
-        let guard = self.inner.read();
-        let inner = match guard.as_ref() {
-            Some(i) => i,
-            None => return HttpResponse::internal_error("not running"),
-        };
-        let prefix: Option<std::path::PathBuf> = inner
-            .trash_manager
+        let prefix: Option<std::path::PathBuf> = manager
             .list_trash()
             .iter()
             .find(|e| e.id == id)
             .map(|e| e.original_path.clone());
-        if !scope.legacy && !self.scope_is_owner_or_admin(&scope) {
+        if !self.scope_is_owner_or_admin(&scope) {
             let allowed = prefix
                 .as_ref()
                 .and_then(|p| RelPath::new(p).ok())
@@ -2261,10 +2475,10 @@ impl FileBrowserApp {
                 return HttpResponse::forbidden();
             }
         }
-        match inner.trash_manager.purge_entry(id) {
+        match manager.purge_entry(id) {
             Ok(()) => {
                 if let Some(p) = prefix {
-                    bytehive_core::clear_ledger_covering(&inner.root, &[p]);
+                    bytehive_core::clear_ledger_covering(&scope.root, &[p]);
                 }
                 HttpResponse::ok_json(json!({ "ok": true }))
             }
@@ -2273,49 +2487,37 @@ impl FileBrowserApp {
     }
 
     pub fn handle_trash_empty(&self, req: &HttpRequest) -> HttpResponse {
-        let scope = match self.resolve_scope(req) {
-            Ok(s) => s,
+        let (scope, manager) = match self.trash_scope_and_manager(req) {
+            Ok(v) => v,
             Err(r) => return r,
         };
-        if !scope.legacy && !self.scope_is_owner_or_admin(&scope) {
+        if !self.scope_is_owner_or_admin(&scope) {
             return HttpResponse::forbidden();
         }
-        let guard = self.inner.read();
-        let inner = match guard.as_ref() {
-            Some(i) => i,
-            None => return HttpResponse::internal_error("not running"),
-        };
-        let prefixes: Vec<std::path::PathBuf> = inner
-            .trash_manager
+        let prefixes: Vec<std::path::PathBuf> = manager
             .list_trash()
             .into_iter()
             .map(|e| e.original_path)
             .collect();
-        let count = inner.trash_manager.empty();
+        let count = manager.empty();
         if !prefixes.is_empty() {
-            bytehive_core::clear_ledger_covering(&inner.root, &prefixes);
+            bytehive_core::clear_ledger_covering(&scope.root, &prefixes);
         }
         HttpResponse::ok_json(json!({ "ok": true, "purged": count }))
     }
 
     pub fn handle_trash_purge_expired(&self, req: &HttpRequest) -> HttpResponse {
-        let scope = match self.resolve_scope(req) {
-            Ok(s) => s,
+        let (scope, manager) = match self.trash_scope_and_manager(req) {
+            Ok(v) => v,
             Err(r) => return r,
         };
-        if !scope.legacy && !self.scope_is_owner_or_admin(&scope) {
+        if !self.scope_is_owner_or_admin(&scope) {
             return HttpResponse::forbidden();
         }
-        let guard = self.inner.read();
-        let inner = match guard.as_ref() {
-            Some(i) => i,
-            None => return HttpResponse::internal_error("not running"),
-        };
-        let before = inner.trash_manager.list_trash();
-        let count = inner.trash_manager.purge_expired();
+        let before = manager.list_trash();
+        let count = manager.purge_expired();
         if count > 0 {
-            let after_ids: std::collections::HashSet<String> = inner
-                .trash_manager
+            let after_ids: std::collections::HashSet<String> = manager
                 .list_trash()
                 .into_iter()
                 .map(|e| e.id)
@@ -2326,7 +2528,7 @@ impl FileBrowserApp {
                 .map(|e| e.original_path)
                 .collect();
             if !purged.is_empty() {
-                bytehive_core::clear_ledger_covering(&inner.root, &purged);
+                bytehive_core::clear_ledger_covering(&scope.root, &purged);
             }
         }
         HttpResponse::ok_json(json!({ "ok": true, "purged": count }))

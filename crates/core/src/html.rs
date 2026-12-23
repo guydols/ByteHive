@@ -23,8 +23,6 @@ pub const APP_OPS_JS: &str = include_str!("../assets/app-ops.js");
 pub const APP_FILES_JS: &str = include_str!("../assets/app-files.js");
 pub const APP_NOTES_JS: &str = include_str!("../assets/app-notes.js");
 
-pub const FILEBROWSER_HTML: &str = include_str!("../assets/filebrowser.html");
-
 pub const NOTES_HTML: &str = include_str!("../assets/notes.html");
 
 pub const SHARE_ERROR: &str = include_str!("../assets/share_error.html");

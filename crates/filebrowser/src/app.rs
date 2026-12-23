@@ -3,16 +3,20 @@ use crate::crypto::now_ms;
 use crate::fs_util::CachedDirSize;
 use crate::http_util::query_param;
 use crate::share::PublicLink;
-use bytehive_core::html::FILEBROWSER_HTML;
-use bytehive_core::safefs::RelPath;
+use bytehive_core::safefs::{RelPath, SafeRoot};
 use bytehive_core::shares::{Role, ShareStore};
 use bytehive_core::users::{AuthContext, AuthMethod, UserStore};
 use bytehive_core::{
     App, AppContext, AppManifest, BusMessage, CoreError, FrameworkConfig, HttpRequest, HttpResponse,
+    TrashManager,
 };
 use parking_lot::RwLock;
+use serde_json::Value;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Maximum failed password attempts per link token within the window.
@@ -26,17 +30,16 @@ pub struct PasswordAttempt {
     pub window_start_ms: u64,
 }
 
+/// Runtime state while the app is started. Paths come from the configured
+/// share definitions (`ShareStore`); there is no single legacy root.
 pub struct Inner {
-    pub root: PathBuf,
     pub max_upload_bytes: u64,
     pub allow_delete: bool,
-    pub trash_manager: std::sync::Arc<bytehive_core::TrashManager>,
 }
 
 #[derive(Clone)]
 pub(crate) struct RequestScope {
     pub root: PathBuf,
-    pub legacy: bool,
     pub share_id: Option<String>,
     pub auth: Option<AuthContext>,
 }
@@ -51,21 +54,107 @@ pub struct FileBrowserApp {
     pub share_store: RwLock<Arc<ShareStore>>,
     /// Message bus captured on start; publishes share/grant change events.
     pub bus: RwLock<Option<Arc<bytehive_core::MessageBus>>>,
-    /// Real user/group store; used to revalidate link creators.
+    /// Real user/group store; used to revalidate link creators and list
+    /// principals.
     pub auth_service: RwLock<Option<Arc<UserStore>>>,
     pub password_attempts: Arc<RwLock<HashMap<String, PasswordAttempt>>>,
-    filesync_root: Option<PathBuf>,
+    /// Persistence path for public links (`<config_dir>/filebrowser_links.json`).
+    links_path: Arc<RwLock<Option<PathBuf>>>,
+    /// Per-share trash managers keyed by share id, with their root path.
+    trash_managers: Arc<RwLock<HashMap<String, (PathBuf, Arc<TrashManager>)>>>,
     filesync_trash_expiry_days: Option<u64>,
+}
+
+fn atomic_write_links(path: &Path, map: &HashMap<String, PublicLink>) -> std::io::Result<()> {
+    let mut links: Vec<&PublicLink> = map.values().collect();
+    links.sort_by(|a, b| a.token.cmp(&b.token));
+    let data = serde_json::to_vec_pretty(&links)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "filebrowser_links.json".into());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{}.{}",
+        std::process::id(),
+        seq,
+        nanos
+    ));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    let write_res = (|| -> std::io::Result<()> {
+        f.write_all(&data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub(crate) fn persist_links_to(
+    path: Option<&Path>,
+    map: &HashMap<String, PublicLink>,
+) -> Result<(), String> {
+    match path {
+        Some(p) => atomic_write_links(p, map).map_err(|e| e.to_string()),
+        None => Ok(()),
+    }
+}
+
+fn load_links_from(path: &Path) -> Vec<PublicLink> {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<Vec<PublicLink>>(&bytes) {
+            Ok(links) => links,
+            Err(e) => {
+                log::error!(
+                    "filebrowser: failed to parse public links file {}: {}; starting with no links",
+                    path.display(),
+                    e
+                );
+                Vec::new()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            log::warn!(
+                "filebrowser: failed to read public links file {}: {}; starting with no links",
+                path.display(),
+                e
+            );
+            Vec::new()
+        }
+    }
 }
 
 impl FileBrowserApp {
     pub fn new(fw_config: &FrameworkConfig) -> Arc<Self> {
         let filesync_cfg = fw_config.apps.get("filesync");
-
-        let filesync_root = filesync_cfg
-            .and_then(|v| v.get("root"))
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from);
 
         let filesync_trash_expiry_days = filesync_cfg
             .and_then(|v| v.get("trash_expiry_days"))
@@ -82,13 +171,21 @@ impl FileBrowserApp {
             bus: RwLock::new(None),
             auth_service: RwLock::new(None),
             password_attempts: Arc::new(RwLock::new(HashMap::new())),
-            filesync_root,
+            links_path: Arc::new(RwLock::new(None)),
+            trash_managers: Arc::new(RwLock::new(HashMap::new())),
             filesync_trash_expiry_days,
         })
     }
 
     pub fn root(&self) -> Option<PathBuf> {
-        self.inner.read().as_ref().map(|i| i.root.clone())
+        if self.inner.read().is_none() {
+            return None;
+        }
+        self.share_store
+            .read()
+            .shares()
+            .first()
+            .map(|s| PathBuf::from(&s.path))
     }
 
     /// Clone the shared dir-size cache handle.
@@ -104,10 +201,47 @@ impl FileBrowserApp {
         *self.share_store.write() = store;
     }
 
-    pub(crate) fn publish_bus(&self, topic: &str, payload: serde_json::Value) {
+    pub(crate) fn links_path_snapshot(&self) -> Option<PathBuf> {
+        self.links_path.read().clone()
+    }
+
+    pub(crate) fn persist_links(&self, map: &HashMap<String, PublicLink>) -> Result<(), String> {
+        persist_links_to(self.links_path_snapshot().as_deref(), map)
+    }
+
+    pub(crate) fn trash_manager_for_share(
+        &self,
+        share_id: &str,
+        root: &Path,
+    ) -> Option<Arc<TrashManager>> {
+        {
+            let guard = self.inner.read();
+            guard.as_ref()?;
+        }
+        let mut map = self.trash_managers.write();
+        if let Some((stored_root, mgr)) = map.get(share_id) {
+            if stored_root == root {
+                return Some(Arc::clone(mgr));
+            }
+        }
+        let mgr = TrashManager::new(root.to_path_buf(), self.filesync_trash_expiry_days);
+        map.insert(share_id.to_string(), (root.to_path_buf(), Arc::clone(&mgr)));
+        Some(mgr)
+    }
+
+    pub(crate) fn forget_trash_manager(&self, share_id: &str) {
+        self.trash_managers.write().remove(share_id);
+    }
+
+    pub(crate) fn publish_bus(&self, topic: &str, payload: Value) {
         if let Some(bus) = self.bus.read().clone() {
             bus.publish("filebrowser", topic, payload);
         }
+    }
+
+    pub(crate) fn audit(&self, topic: &str, payload: Value, log_line: &str) {
+        self.publish_bus(topic, payload);
+        log::info!(target: "audit", "{}", log_line);
     }
 
     pub(crate) fn auth_from_req(req: &HttpRequest) -> Option<AuthContext> {
@@ -144,23 +278,14 @@ impl FileBrowserApp {
     }
 
     pub(crate) fn resolve_scope(&self, req: &HttpRequest) -> Result<RequestScope, HttpResponse> {
-        let inner_root = self
-            .inner
-            .read()
-            .as_ref()
-            .map(|i| i.root.clone())
-            .ok_or_else(|| HttpResponse::internal_error("not running"))?;
-        let store = self.share_store.read().clone();
-        let auth = Self::auth_from_req(req);
-        if store.shares().is_empty() {
-            return Ok(RequestScope {
-                root: inner_root,
-                legacy: true,
-                share_id: None,
-                auth,
-            });
+        if self.inner.read().is_none() {
+            return Err(HttpResponse::internal_error("not running"));
         }
-        let auth = auth.ok_or_else(HttpResponse::unauthorized)?;
+        let store = self.share_store.read().clone();
+        if store.shares().is_empty() {
+            return Err(HttpResponse::conflict("no shares configured"));
+        }
+        let auth = Self::auth_from_req(req).ok_or_else(HttpResponse::unauthorized)?;
         let explicit = query_param(&req.query, "share")
             .or_else(|| req.headers.get("x-bytehive-share").cloned())
             .or_else(|| req.headers.get("share").cloned())
@@ -171,12 +296,6 @@ impl FileBrowserApp {
                 .get_share(&sel)
                 .or_else(|| store.share_by_name(&sel))
                 .ok_or_else(|| HttpResponse::not_found("share not found"))?
-        } else if let Some(by_root) = store
-            .shares()
-            .into_iter()
-            .find(|s| PathBuf::from(&s.path) == inner_root)
-        {
-            by_root
         } else {
             let mut accessible: Vec<_> = store
                 .shares()
@@ -200,16 +319,12 @@ impl FileBrowserApp {
         };
         Ok(RequestScope {
             root: PathBuf::from(&chosen.path),
-            legacy: false,
             share_id: Some(chosen.id),
             auth: Some(auth),
         })
     }
 
     pub(crate) fn scope_is_owner_or_admin(&self, scope: &RequestScope) -> bool {
-        if scope.legacy {
-            return true;
-        }
         let Some(auth) = &scope.auth else {
             return false;
         };
@@ -227,9 +342,6 @@ impl FileBrowserApp {
     }
 
     pub(crate) fn scope_can_access_share(&self, scope: &RequestScope) -> bool {
-        if scope.legacy {
-            return true;
-        }
         if self.scope_is_owner_or_admin(scope) {
             return true;
         }
@@ -244,9 +356,6 @@ impl FileBrowserApp {
     }
 
     pub(crate) fn scope_role(&self, scope: &RequestScope, rp: Option<&RelPath>) -> Role {
-        if scope.legacy {
-            return Role::Editor;
-        }
         let (Some(auth), Some(id)) = (&scope.auth, &scope.share_id) else {
             return Role::None;
         };
@@ -257,14 +366,23 @@ impl FileBrowserApp {
         }
     }
 
+    pub(crate) fn scope_actor(&self, scope: &RequestScope) -> String {
+        scope
+            .auth
+            .as_ref()
+            .map(|a| a.username.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn scope_share_id(&self, scope: &RequestScope) -> String {
+        scope.share_id.clone().unwrap_or_default()
+    }
+
     pub(crate) fn check_read(
         &self,
         scope: &RequestScope,
         rp: Option<&RelPath>,
     ) -> Result<(), HttpResponse> {
-        if scope.legacy {
-            return Ok(());
-        }
         if self.scope_role(scope, rp).can_read() {
             Ok(())
         } else {
@@ -278,9 +396,6 @@ impl FileBrowserApp {
         rp: Option<&RelPath>,
         is_dir: bool,
     ) -> Result<(), HttpResponse> {
-        if scope.legacy {
-            return Ok(());
-        }
         if !self.scope_role(scope, rp).can_write() {
             return Err(HttpResponse::forbidden());
         }
@@ -336,6 +451,38 @@ impl FileBrowserApp {
     pub fn clear_password_failures(&self, token: &str) {
         self.password_attempts.write().remove(token);
     }
+
+    fn load_links(&self, path: Option<&Path>) {
+        let some_path = match path {
+            Some(p) => p,
+            None => {
+                *self.shares.write() = HashMap::new();
+                return;
+            }
+        };
+        let loaded = load_links_from(some_path);
+        let now = now_ms();
+        let before = loaded.len();
+        let mut map = HashMap::new();
+        for link in loaded {
+            if link.is_expired_at(now) || link.share_id.trim().is_empty() {
+                continue;
+            }
+            map.insert(link.token.clone(), link);
+        }
+        let pruned = map.len() != before;
+        *self.shares.write() = map;
+        if pruned {
+            let guard = self.shares.read();
+            if let Err(e) = persist_links_to(Some(some_path), &guard) {
+                log::warn!(
+                    "filebrowser: failed to persist pruned public links to {}: {}",
+                    some_path.display(),
+                    e
+                );
+            }
+        }
+    }
 }
 
 impl App for FileBrowserApp {
@@ -350,7 +497,19 @@ impl App for FileBrowserApp {
             nav_icon: "\u{1F5C2}",
             show_in_nav: true,
             subscriptions: &[],
-            publishes: &["filebrowser.share_created", "filebrowser.share_accessed", "share.created", "share.deleted", "grant_added", "grant_revoked"],
+            publishes: &[
+                "security.share.created",
+                "security.share.revoked",
+                "share.created",
+                "share.deleted",
+                "grant_added",
+                "grant_revoked",
+                "filebrowser.upload",
+                "filebrowser.download",
+                "filebrowser.mkdir",
+                "filebrowser.delete",
+                "filebrowser.rename",
+            ],
         }
     }
 
@@ -360,60 +519,72 @@ impl App for FileBrowserApp {
         *self.bus.write() = Some(Arc::clone(&ctx.bus));
         *self.auth_service.write() = Some(Arc::clone(&ctx.auth_service));
 
-        let root = if let Some(r) = cfg.root {
-            PathBuf::from(r)
-        } else if let Some(r) = &self.filesync_root {
-            r.clone()
-        } else if let Some(s) = ctx.shares.shares().first() {
-            PathBuf::from(&s.path)
+        let parent = ctx.config_path.parent().unwrap_or_else(|| Path::new("."));
+        let config_dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
         } else {
-            return Err(CoreError::Config(
-                "filebrowser: no root configured. \
-                 Set root in [apps.filebrowser], configure [apps.filesync], \
-                 or define a [[shares]] entry."
-                    .into(),
-            ));
+            parent
         };
+        let links_path = config_dir.join("filebrowser_links.json");
+        *self.links_path.write() = Some(links_path.clone());
+        self.load_links(Some(&links_path));
 
-        if bytehive_core::safefs::SafeRoot::open(&root).is_err() {
-            std::fs::create_dir_all(&root).map_err(CoreError::Io)?;
+        let mut managers: HashMap<String, (PathBuf, Arc<TrashManager>)> = HashMap::new();
+        let mut scan_roots: Vec<PathBuf> = Vec::new();
+        for share in ctx.shares.shares() {
+            let root = PathBuf::from(&share.path);
+            if SafeRoot::open(&root).is_err() {
+                std::fs::create_dir_all(&root).map_err(CoreError::Io)?;
+            }
+            // Reject symlink roots / non-directories up front (no symlinks ever).
+            SafeRoot::open(&root).map_err(CoreError::Io)?;
+            managers.insert(
+                share.id.clone(),
+                (
+                    root.clone(),
+                    TrashManager::new(root.clone(), self.filesync_trash_expiry_days),
+                ),
+            );
+            if !scan_roots.contains(&root) {
+                scan_roots.push(root);
+            }
         }
-        // Reject symlink roots / non-directories up front (no symlinks ever).
-        bytehive_core::safefs::SafeRoot::open(&root).map_err(CoreError::Io)?;
-
-        let trash_manager =
-            bytehive_core::TrashManager::new(root.clone(), self.filesync_trash_expiry_days);
-
-        let scan_root = root.clone();
+        *self.trash_managers.write() = managers;
         *self.inner.write() = Some(Inner {
-            root,
             max_upload_bytes: cfg.max_upload_mb * 1024 * 1024,
             allow_delete: cfg.allow_delete,
-            trash_manager: trash_manager.clone(),
         });
 
-        // Active background BFS: single full-tree scan at startup so `ls`
-        // stays non-blocking (cache hits via `cached_dir_size_fast`).
-        let scan_cache = Arc::clone(&self.dir_size_cache);
-        let shutdown3 = ctx.shutdown.clone();
-        std::thread::Builder::new()
-            .name("filebrowser-dirsize-scan".into())
-            .spawn(move || {
-                let should_stop = || shutdown3.try_recv().is_ok();
-                let n = crate::fs_util::scan_tree_into_cache(
-                    &scan_root,
-                    &scan_cache,
-                    Some(&should_stop as &dyn Fn() -> bool),
-                );
-                log::info!(
-                    "filebrowser-dirsize-scan done root={:?} dirs={}",
-                    scan_root,
-                    n
-                );
-            })
-            .map_err(CoreError::Io)?;
+        // Active background BFS: scan every current share root at startup so
+        // `ls` stays non-blocking (cache hits via `cached_dir_size_fast`).
+        if !scan_roots.is_empty() {
+            let scan_cache = Arc::clone(&self.dir_size_cache);
+            let shutdown3 = ctx.shutdown.clone();
+            std::thread::Builder::new()
+                .name("filebrowser-dirsize-scan".into())
+                .spawn(move || {
+                    let should_stop = || shutdown3.try_recv().is_ok();
+                    for scan_root in scan_roots {
+                        if should_stop() {
+                            break;
+                        }
+                        let n = crate::fs_util::scan_tree_into_cache(
+                            &scan_root,
+                            &scan_cache,
+                            Some(&should_stop as &dyn Fn() -> bool),
+                        );
+                        log::info!(
+                            "filebrowser-dirsize-scan done root={:?} dirs={}",
+                            scan_root,
+                            n
+                        );
+                    }
+                })
+                .map_err(CoreError::Io)?;
+        }
 
         let shares_arc = Arc::clone(&self.shares);
+        let links_path_gc = Arc::clone(&self.links_path);
         let shutdown = ctx.shutdown.clone();
         std::thread::Builder::new()
             .name("filebrowser-gc".into())
@@ -424,8 +595,23 @@ impl App for FileBrowserApp {
                 {
                     break;
                 }
+                let path_opt = links_path_gc.read().clone();
                 let now = crate::crypto::now_ms();
-                shares_arc.write().retain(|_, s| !s.is_expired_at(now));
+                let mut guard = shares_arc.write();
+                let needs_prune = guard
+                    .values()
+                    .any(|s| s.is_expired_at(now) || s.share_id.trim().is_empty());
+                if needs_prune {
+                    let backup = guard.clone();
+                    guard.retain(|_, s| !s.is_expired_at(now) && !s.share_id.trim().is_empty());
+                    if let Err(e) = persist_links_to(path_opt.as_deref(), &guard) {
+                        log::error!(
+                            "filebrowser: failed to persist pruned public links during GC: {}",
+                            e
+                        );
+                        *guard = backup;
+                    }
+                }
             })
             .map_err(CoreError::Io)?;
 
@@ -434,7 +620,9 @@ impl App for FileBrowserApp {
             .map(|d| d > 0)
             .unwrap_or(false)
         {
-            let tm = trash_manager.clone();
+            let shares_gc = Arc::clone(&ctx.shares);
+            let managers_gc = Arc::clone(&self.trash_managers);
+            let expiry_days = self.filesync_trash_expiry_days;
             let shutdown2 = ctx.shutdown.clone();
             std::thread::Builder::new()
                 .name("filebrowser-trash-gc".into())
@@ -445,20 +633,35 @@ impl App for FileBrowserApp {
                     {
                         break;
                     }
-                    tm.purge_expired();
+                    for share in shares_gc.shares() {
+                        let root = PathBuf::from(&share.path);
+                        let tm = {
+                            let mut map = managers_gc.write();
+                            match map.get(&share.id) {
+                                Some((stored, tm)) if stored == &root => Arc::clone(tm),
+                                _ => {
+                                    let tm = TrashManager::new(root.clone(), expiry_days);
+                                    map.insert(share.id.clone(), (root, Arc::clone(&tm)));
+                                    tm
+                                }
+                            }
+                        };
+                        tm.purge_expired();
+                    }
                 })
                 .map_err(CoreError::Io)?;
         }
 
         log::info!(
-            "filebrowser started, root = {:?}",
-            self.inner.read().as_ref().map(|i| &i.root)
+            "filebrowser started, shares = {}",
+            self.share_store.read().shares().len()
         );
         Ok(())
     }
 
     fn stop(&self) {
         *self.inner.write() = None;
+        self.trash_managers.write().clear();
         log::info!("filebrowser stopped");
     }
 
@@ -468,8 +671,18 @@ impl App for FileBrowserApp {
             .strip_prefix("/api/filebrowser")
             .unwrap_or(&req.path);
 
-        if req.path.starts_with("/apps/filebrowser") {
-            return Some(HttpResponse::ok_html(FILEBROWSER_HTML));
+        if req.path == "/apps/filebrowser" || req.path.starts_with("/apps/filebrowser/") {
+            if req.method == "GET" {
+                let mut headers = HashMap::new();
+                headers.insert("location".into(), "/#files".into());
+                return Some(HttpResponse {
+                    status: 302,
+                    content_type: "text/plain; charset=utf-8".into(),
+                    headers,
+                    body: Vec::new(),
+                });
+            }
+            return None;
         }
 
         if let Some(token) = sub.strip_prefix("/s/").map(|s| s.trim_end_matches('/')) {
@@ -500,8 +713,7 @@ impl App for FileBrowserApp {
             return Some(HttpResponse::unauthorized());
         }
 
-        let has_shares = !self.share_store.read().shares().is_empty();
-        let is_readonly = role == "readonly" && !has_shares;
+        let is_readonly = role == "readonly";
 
         match (req.method.as_str(), sub) {
             ("GET", "/status") => Some(self.handle_status()),
@@ -520,6 +732,7 @@ impl App for FileBrowserApp {
             ("GET", "/space-grants") => Some(self.handle_list_space_grants(req)),
             ("POST", "/space-grants") => Some(self.handle_add_space_grant(req)),
             ("DELETE", "/space-grants") => Some(self.handle_remove_space_grant(req)),
+            ("GET", "/principals") => Some(self.handle_principals(req)),
             ("GET", "/ls") => Some(self.handle_ls(req)),
             ("GET", "/download") => Some(self.handle_download(req)),
             ("POST", "/download-zip") => {

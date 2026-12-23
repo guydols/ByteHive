@@ -1,4 +1,4 @@
-use bytehive_core::{App, FrameworkConfig, HttpRequest, HttpResponse};
+use bytehive_core::{App, FrameworkConfig, HttpRequest, HttpResponse, ShareDef};
 use bytehive_filebrowser::{FileBrowserApp, Inner};
 use std::collections::HashMap;
 use tempfile::TempDir;
@@ -18,12 +18,17 @@ fn make_fw_config() -> FrameworkConfig {
 }
 
 fn make_app(tmp: &TempDir, allow_delete: bool) -> std::sync::Arc<FileBrowserApp> {
-    let app = FileBrowserApp::new(&make_fw_config());
+    let mut cfg = make_fw_config();
+    cfg.shares = vec![ShareDef {
+        id: "s1".into(),
+        name: "Docs".into(),
+        path: tmp.path().to_string_lossy().into_owned(),
+        owner: "alice".into(),
+    }];
+    let app = FileBrowserApp::new(&cfg);
     *app.inner.write() = Some(Inner {
-        root: tmp.path().to_path_buf(),
         max_upload_bytes: 10 * 1024 * 1024,
         allow_delete,
-        trash_manager: bytehive_core::TrashManager::new(tmp.path().to_path_buf(), None),
     });
     app
 }
@@ -102,23 +107,23 @@ fn manifest_fields() {
 }
 
 #[test]
-fn ui_route_returns_html_no_auth() {
+fn ui_route_redirects_to_files_no_auth() {
     let tmp = TempDir::new().unwrap();
     let app = make_app(&tmp, true);
     let req = req_anon("GET", "/apps/filebrowser");
     let resp = app.handle_http(&req).unwrap();
-    assert!(is_ok(&resp));
-    assert!(resp.content_type.contains("text/html"));
+    assert_eq!(resp.status, 302);
+    assert_eq!(resp.headers.get("location").map(String::as_str), Some("/#files"));
 }
 
 #[test]
-fn ui_route_subpath_also_returns_html() {
+fn ui_route_subpath_also_redirects() {
     let tmp = TempDir::new().unwrap();
     let app = make_app(&tmp, true);
     let req = req_anon("GET", "/apps/filebrowser/some/sub");
     let resp = app.handle_http(&req).unwrap();
-    assert!(is_ok(&resp));
-    assert!(resp.content_type.contains("text/html"));
+    assert_eq!(resp.status, 302);
+    assert_eq!(resp.headers.get("location").map(String::as_str), Some("/#files"));
 }
 
 #[test]

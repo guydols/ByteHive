@@ -494,6 +494,7 @@ fn approval_pending_rejected_non_hello_and_version_mismatch() {
         },
         None,
     );
+    let events = srv.bus.subscribe("security.known_client.*", 16);
 
     // First unknown client -> ApprovalPending (new pending) and close.
     let c1 = connect(&srv.addr, &id_pending);
@@ -565,6 +566,19 @@ fn approval_pending_rejected_non_hello_and_version_mismatch() {
         other => panic!("expected Rejected, got {other:?}"),
     }
     c5.shutdown();
+
+    // Only the first unknown client emitted a canonical pending event.
+    let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(events.len(), 1, "events: {events:?}");
+    let ev = &events[0];
+    assert_eq!(ev.source, "filesync");
+    assert_eq!(ev.topic, "security.known_client.pending");
+    assert_eq!(ev.payload["fingerprint"], fp_pending);
+    assert_eq!(ev.payload["node_id"], "pending-1");
+    assert_eq!(ev.payload["label"], "");
+    assert!(ev.payload["addr"].as_str().is_some_and(|a| !a.is_empty()));
+    assert!(ev.payload["requested_user"].is_null());
+    assert!(ev.payload["actor"].is_null());
 }
 
 #[test]

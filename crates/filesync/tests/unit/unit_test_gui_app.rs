@@ -1,8 +1,10 @@
 use super::*;
-use crate::gui::config::GuiShareConfig;
+use crate::gui::api::{
+    ApprovalInfo, ApprovalStatus, DeviceApprovalOutcome, LoginSession, ShareInfo,
+};
+use crate::gui::config::{ConfigLoad, GuiShareConfig};
 use crate::gui::state::{ConflictKind, ConnectionStatus, TrashItem};
-use crate::protocol::ShareListItem;
-use bytehive_core::shares::Role;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -58,6 +60,16 @@ fn test_dashboard(cfg: GuiConfig) -> DashboardState {
 }
 
 fn make_gui(screen: Screen) -> (FileSyncGui, crossbeam_channel::Sender<TrayEvent>) {
+    make_gui_in(
+        screen,
+        std::env::temp_dir().join("bytehive-filesync-test-config"),
+    )
+}
+
+fn make_gui_in(
+    screen: Screen,
+    config_dir: PathBuf,
+) -> (FileSyncGui, crossbeam_channel::Sender<TrayEvent>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let gui = FileSyncGui {
         screen,
@@ -65,6 +77,7 @@ fn make_gui(screen: Screen) -> (FileSyncGui, crossbeam_channel::Sender<TrayEvent
         main_window: Some(window::Id::unique()),
         settings_window: None,
         settings_state: None,
+        config_dir,
         exit_immediately: false,
         exit_requested: false,
         open_path: no_open,
@@ -123,6 +136,7 @@ fn dashboard_mut(gui: &mut FileSyncGui) -> &mut DashboardState {
 
 fn cfg_for(local: PathBuf) -> GuiConfig {
     GuiConfig {
+        server_url: String::new(),
         shares: vec![GuiShareConfig {
             name: "Docs".into(),
             server_addr: "127.0.0.1:7878".into(),
@@ -190,55 +204,71 @@ fn sample_tree() -> Vec<FileNode> {
     )]
 }
 
-fn advance_to_configure(gui: &mut FileSyncGui) {
-    let _ = gui.update(Message::FolderInput(" /sync ".into()));
+fn sample_share(name: &str) -> ShareInfo {
+    ShareInfo {
+        id: format!("id-{name}"),
+        share_id: format!("id-{name}"),
+        name: name.into(),
+        path: format!("/data/{name}"),
+        owner: "alice".into(),
+        role: "editor".into(),
+        regions: Vec::new(),
+    }
+}
+
+fn advance_to_login(gui: &mut FileSyncGui) {
+    let _ = gui.update(Message::ServerUrlInput("http://192.168.1.10:9000".into()));
+    let _ = gui.update(Message::SyncAddrInput("192.168.1.10:7878".into()));
     let _ = gui.update(Message::SetupNext);
-    let _ = gui.update(Message::ServerInput(" host:7878 ".into()));
-    let _ = gui.update(Message::ShareNameInput(" docs ".into()));
+    assert_eq!(setup_ref(gui).step, SetupStep::Login);
+}
+
+fn advance_to_shares(gui: &mut FileSyncGui) {
+    advance_to_login(gui);
+    let _ = gui.update(Message::UsernameInput("alice".into()));
+    let _ = gui.update(Message::PasswordInput("secret".into()));
+    let _ = gui.update(Message::SetupLogin);
+    assert!(setup_ref(gui).login_pending);
+    let _ = gui.update(Message::LoginFinished(Ok(LoginSession {
+        username: "alice".into(),
+        display_name: Some("Alice".into()),
+        token: "session-token".into(),
+    })));
+    assert_eq!(setup_ref(gui).step, SetupStep::Shares);
+    assert!(setup_ref(gui).shares_pending);
+}
+
+fn advance_to_review(gui: &mut FileSyncGui) {
+    advance_to_shares(gui);
+    let _ = gui.update(Message::SharesFetched(Ok(vec![sample_share("Docs")])));
+    let _ = gui.update(Message::SetupSelectShare(0));
+    let _ = gui.update(Message::FolderInput("/tmp/sync".into()));
     let _ = gui.update(Message::SetupNext);
-    assert_eq!(setup_ref(gui).step, SetupStep::Configure);
+    assert_eq!(setup_ref(gui).step, SetupStep::Review);
+    assert_eq!(setup_ref(gui).approval, DeviceApprovalState::Requesting);
 }
 
-// ─── TOML escaping / template ────────────────────────────────────────────────
-
-#[test]
-fn toml_escape_handles_quotes_backslashes_and_controls() {
-    assert_eq!(toml_escape("plain"), "plain");
-    assert_eq!(toml_escape(r#"a"b\c"#), r#"a\"b\\c"#);
-    assert_eq!(toml_escape("a\nb\tc\rd"), r"a\nb\tc\rd");
-    assert_eq!(toml_escape("\u{08}\u{0c}\u{01}\u{1f}"), r"\b\f\u0001\u001f");
-    assert_eq!(toml_escape("héllo/世界"), "héllo/世界");
+fn approval_outcome(
+    fingerprint: &str,
+    status: ApprovalStatus,
+    bound: Option<&str>,
+) -> DeviceApprovalOutcome {
+    DeviceApprovalOutcome {
+        fingerprint: Some(fingerprint.into()),
+        result: Ok(ApprovalInfo {
+            ok: true,
+            status,
+            requested_user: Some("alice".into()),
+            bound_user: bound.map(str::to_string),
+        }),
+    }
 }
 
-#[test]
-fn config_toml_template_parses_and_roundtrips_plain_values() {
-    let toml = config_toml_template("/home/user/sync", "192.168.1.10:7878", "default");
-    let cfg: GuiConfig = toml::from_str(&toml).expect("template must be valid TOML");
-    assert_eq!(cfg.shares.len(), 1);
-    let share = &cfg.shares[0];
-    assert_eq!(share.name, "default");
-    assert_eq!(share.server_addr, "192.168.1.10:7878");
-    assert_eq!(share.local, PathBuf::from("/home/user/sync"));
-    assert_eq!(share.share_id, "");
-    assert!(!share.adopt);
-    assert!(cfg.exclude_patterns.is_empty());
-    assert!(cfg.exclude_regex.is_empty());
-    assert!(cfg.log_level.is_none());
-    assert!(cfg.is_complete());
-}
-
-#[test]
-fn config_toml_template_escapes_special_values_and_roundtrips() {
-    let folder = "/tmp/sync \"quoted\" \\ path\nline";
-    let server = "host\"name\\addr\t";
-    let name = "share\r\nname";
-    let toml = config_toml_template(folder, server, name);
-    let cfg: GuiConfig = toml::from_str(&toml).expect("escaped template must parse");
-    let share = &cfg.shares[0];
-    assert_eq!(share.name, name);
-    assert_eq!(share.server_addr, server);
-    assert_eq!(share.local, PathBuf::from(folder));
-    assert!(cfg.is_complete());
+fn warning_outcome(fingerprint: Option<&str>, error: &str) -> DeviceApprovalOutcome {
+    DeviceApprovalOutcome {
+        fingerprint: fingerprint.map(str::to_string),
+        result: Err(error.into()),
+    }
 }
 
 // ─── absolute_to_sync_relative ───────────────────────────────────────────────
@@ -429,6 +459,7 @@ fn toggle_expanded_only_flips_directories_and_finds_nested_nodes() {
 #[test]
 fn apply_exclusion_state_sets_inclusion_from_configured_rules() {
     let cfg = GuiConfig {
+        server_url: String::new(),
         shares: vec![share_cfg("Docs", PathBuf::from("/root"))],
         exclude_patterns: vec!["dir".into(), "free.txt".into()],
         exclude_regex: vec![],
@@ -446,6 +477,7 @@ fn apply_exclusion_state_sets_inclusion_from_configured_rules() {
     assert!(find_node(&tree, 5).unwrap().included);
 
     let cfg2 = GuiConfig {
+        server_url: String::new(),
         shares: vec![share_cfg("Docs", PathBuf::from("/root"))],
         exclude_patterns: vec!["dir/**".into()],
         exclude_regex: vec![],
@@ -554,6 +586,7 @@ fn scan_file_tree_with_config_applies_glob_regex_and_dir_probe_rules() {
     std::fs::write(root.join("debug.log"), b"x").unwrap();
 
     let cfg = GuiConfig {
+        server_url: String::new(),
         shares: vec![share_cfg("Docs", root.to_path_buf())],
         exclude_patterns: vec!["build/**".into(), "*.log".into()],
         exclude_regex: vec![r"^node_modules/".into()],
@@ -605,6 +638,7 @@ fn refresh_file_tree_with_config_preserves_expanded_and_applies_exclusions_to_ne
     std::fs::write(root.join("build/out.bin"), b"x").unwrap();
 
     let cfg = GuiConfig {
+        server_url: String::new(),
         shares: vec![share_cfg("Docs", root.to_path_buf())],
         exclude_patterns: vec!["b.txt".into(), "build/**".into()],
         exclude_regex: vec![],
@@ -647,283 +681,684 @@ fn refresh_file_tree_with_config_preserves_expanded_and_applies_exclusions_to_ne
 // ─── Setup update paths ──────────────────────────────────────────────────────
 
 #[test]
-fn setup_input_messages_and_folder_picker() {
+fn setup_server_step_autofills_sync_addr_and_validates_both_fields() {
     let (mut gui, _tx) = setup_gui();
-    let _ = gui.update(Message::FolderInput("/a".into()));
-    let _ = gui.update(Message::ServerInput("host:1".into()));
-    let _ = gui.update(Message::ShareNameInput("share".into()));
-    {
-        let s = setup_ref(&gui);
-        assert_eq!(s.folder_input, "/a");
-        assert_eq!(s.server_input, "host:1");
-        assert_eq!(s.name_input, "share");
-    }
+    assert_eq!(setup_ref(&gui).step, SetupStep::Server);
 
-    let _ = gui.update(Message::FolderPicked(Some(PathBuf::from("/picked"))));
-    assert_eq!(setup_ref(&gui).folder_input, "/picked");
-    let _ = gui.update(Message::FolderPicked(None));
-    assert_eq!(setup_ref(&gui).folder_input, "/picked");
+    // Editing the server URL auto-fills the sync address from its host.
+    let _ = gui.update(Message::ServerUrlInput("http://192.168.1.10:9000".into()));
+    let s = setup_ref(&gui);
+    assert_eq!(s.server_url_input, "http://192.168.1.10:9000");
+    assert_eq!(s.sync_addr_input, "192.168.1.10:7878");
+    assert!(s.sync_addr_auto);
 
-    // Setup input messages are ignored on the Dashboard screen.
-    let (mut dash, _tx2) = make_gui(Screen::Dashboard(test_dashboard(cfg_for(PathBuf::from(
-        "/tmp/sync",
-    )))));
-    let before = dashboard_ref(&dash).config.clone();
-    let _ = dash.update(Message::FolderInput("ignored".into()));
-    let _ = dash.update(Message::ServerInput("ignored".into()));
-    let _ = dash.update(Message::ShareNameInput("ignored".into()));
-    let _ = dash.update(Message::FolderPicked(Some(PathBuf::from("/ignored"))));
-    let _ = dash.update(Message::SetupNext);
-    let _ = dash.update(Message::SetupBack);
-    let _ = dash.update(Message::SetupConnect);
-    let _ = dash.update(Message::FetchServerShares);
-    assert_eq!(dashboard_ref(&dash).config, before);
+    // Changing the URL again updates the still auto-derived sync address.
+    let _ = gui.update(Message::ServerUrlInput("https://host.example:9000/base".into()));
+    let s = setup_ref(&gui);
+    assert_eq!(s.sync_addr_input, "host.example:7878");
+
+    // A manual sync-address edit is preserved across later URL edits.
+    let _ = gui.update(Message::SyncAddrInput("custom:9999".into()));
+    assert!(!setup_ref(&gui).sync_addr_auto);
+    let _ = gui.update(Message::ServerUrlInput("http://other:9000".into()));
+    assert_eq!(setup_ref(&gui).sync_addr_input, "custom:9999");
+
+    // Clearing the sync address re-enables auto-fill on the next URL edit.
+    let _ = gui.update(Message::SyncAddrInput("  ".into()));
+    let _ = gui.update(Message::ServerUrlInput("http://fresh:9000".into()));
+    assert_eq!(setup_ref(&gui).sync_addr_input, "fresh:7878");
+
+    // Invalid URL stays on the Server step with an inline error.
+    let _ = gui.update(Message::ServerUrlInput("not-a-url".into()));
+    let _ = gui.update(Message::SetupNext);
+    assert_eq!(setup_ref(&gui).step, SetupStep::Server);
+    assert!(setup_ref(&gui).error.as_deref().unwrap().contains("Server URL"));
+
+    // Empty host from `http://` is rejected.
+    let _ = gui.update(Message::ServerUrlInput("http://".into()));
+    let _ = gui.update(Message::SetupNext);
+    assert_eq!(setup_ref(&gui).step, SetupStep::Server);
+    assert!(setup_ref(&gui).error.as_deref().unwrap().contains("host"));
+
+    // Valid URL but malformed sync address is rejected.
+    let _ = gui.update(Message::ServerUrlInput("http://192.168.1.10:9000/".into()));
+    let _ = gui.update(Message::SyncAddrInput("192.168.1.10".into()));
+    let _ = gui.update(Message::SetupNext);
+    assert_eq!(setup_ref(&gui).step, SetupStep::Server);
+    assert!(setup_ref(&gui)
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("host:port"));
+
+    // Both valid -> Login step, values normalized.
+    let _ = gui.update(Message::SyncAddrInput(" 192.168.1.10:7878 ".into()));
+    let _ = gui.update(Message::SetupNext);
+    let s = setup_ref(&gui);
+    assert_eq!(s.step, SetupStep::Login);
+    assert_eq!(s.error, None);
+    assert_eq!(s.server_url_input, "http://192.168.1.10:9000");
+    assert_eq!(s.sync_addr_input, "192.168.1.10:7878");
 }
 
 #[test]
-fn setup_next_validates_folder_server_and_share_name() {
+fn setup_login_validates_inputs_handles_success_and_failure() {
     let (mut gui, _tx) = setup_gui();
+    advance_to_login(&mut gui);
 
-    // Empty / whitespace folder.
-    let _ = gui.update(Message::FolderInput("   ".into()));
     let _ = gui.update(Message::SetupNext);
-    assert_eq!(setup_ref(&gui).step, SetupStep::Folder);
+    assert_eq!(setup_ref(&gui).step, SetupStep::Login);
+
+    // Empty username/password are validated locally.
+    let _ = gui.update(Message::SetupLogin);
+    assert_eq!(
+        setup_ref(&gui).login_error.as_deref(),
+        Some("Enter your username.")
+    );
+    assert!(!setup_ref(&gui).login_pending);
+
+    let _ = gui.update(Message::UsernameInput(" alice ".into()));
+    let _ = gui.update(Message::SetupLogin);
+    assert_eq!(
+        setup_ref(&gui).login_error.as_deref(),
+        Some("Enter your password.")
+    );
+
+    // Valid input marks a pending login and ignores duplicates while pending.
+    let _ = gui.update(Message::PasswordInput("secret".into()));
+    let _ = gui.update(Message::SetupLogin);
+    {
+        let s = setup_ref(&gui);
+        assert!(s.login_pending);
+        assert_eq!(s.login_error, None);
+        assert_eq!(s.password_input, "secret");
+    }
+    let _ = gui.update(Message::SetupLogin);
+    assert!(setup_ref(&gui).login_pending);
+
+    // Failure clears pending and surfaces the inline error.
+    let _ = gui.update(Message::LoginFinished(Err(
+        "Invalid username or password.".into(),
+    )));
+    {
+        let s = setup_ref(&gui);
+        assert!(!s.login_pending);
+        assert_eq!(
+            s.login_error.as_deref(),
+            Some("Invalid username or password.")
+        );
+        assert_eq!(s.step, SetupStep::Login);
+        assert_eq!(s.password_input, "secret");
+        assert!(s.session_token.is_none());
+    }
+
+    // Success stores the session in memory, clears the password, and moves
+    // to the Shares step while fetching.
+    let _ = gui.update(Message::LoginFinished(Ok(LoginSession {
+        username: "alice".into(),
+        display_name: Some("Alice".into()),
+        token: "session-token".into(),
+    })));
+    {
+        let s = setup_ref(&gui);
+        assert_eq!(s.step, SetupStep::Shares);
+        assert!(!s.login_pending);
+        assert_eq!(s.login_error, None);
+        assert_eq!(s.password_input, "");
+        assert_eq!(s.username_input, " alice ");
+        assert_eq!(s.signed_in_user.as_deref(), Some("alice"));
+        assert_eq!(s.signed_in_display_name.as_deref(), Some("Alice"));
+        assert_eq!(s.session_token.as_deref(), Some("session-token"));
+        assert!(s.shares_pending);
+        assert!(s.shares.is_empty());
+        assert_eq!(s.fingerprint, None);
+    }
+}
+
+#[test]
+fn setup_shares_fetch_selection_folder_validation_and_navigation() {
+    let (mut gui, _tx) = setup_gui();
+    advance_to_shares(&mut gui);
+    assert_eq!(setup_ref(&gui).step, SetupStep::Shares);
+
+    // Empty list is represented as an empty vec without an error.
+    let _ = gui.update(Message::SharesFetched(Ok(Vec::new())));
+    {
+        let s = setup_ref(&gui);
+        assert!(!s.shares_pending);
+        assert!(s.shares.is_empty());
+        assert_eq!(s.shares_error, None);
+    }
+
+    // Fetch error surfaces and Retry clears it while pending.
+    let _ = gui.update(Message::SharesFetched(Err("connection refused".into())));
+    assert_eq!(
+        setup_ref(&gui).shares_error.as_deref(),
+        Some("connection refused")
+    );
+    let _ = gui.update(Message::SetupSharesRetry);
+    {
+        let s = setup_ref(&gui);
+        assert!(s.shares_pending);
+        assert_eq!(s.shares_error, None);
+    }
+
+    // Populated shares require choosing one and entering a local folder.
+    let _ = gui.update(Message::SharesFetched(Ok(vec![
+        sample_share("Docs"),
+        sample_share("Media"),
+    ])));
+    {
+        let s = setup_ref(&gui);
+        assert_eq!(s.shares.len(), 2);
+        assert_eq!(s.selected_share, None);
+    }
+    let _ = gui.update(Message::SetupNext);
+    assert_eq!(setup_ref(&gui).step, SetupStep::Shares);
+    assert_eq!(
+        setup_ref(&gui).error.as_deref(),
+        Some("Choose a share to sync.")
+    );
+
+    let _ = gui.update(Message::SetupSelectShare(1));
+    assert_eq!(setup_ref(&gui).selected_share, Some(1));
+    assert_eq!(setup_ref(&gui).error, None);
+    let _ = gui.update(Message::SetupSelectShare(99));
+    assert_eq!(setup_ref(&gui).selected_share, Some(1));
+
+    let _ = gui.update(Message::SetupNext);
+    assert_eq!(setup_ref(&gui).step, SetupStep::Shares);
     assert_eq!(
         setup_ref(&gui).error.as_deref(),
         Some("Please select a sync folder.")
     );
 
-    let _ = gui.update(Message::FolderInput(" /sync ".into()));
-    let _ = gui.update(Message::SetupNext);
-    assert_eq!(setup_ref(&gui).step, SetupStep::Server);
-    assert_eq!(setup_ref(&gui).error, None);
+    // Picker and text input both update the local folder.
+    let _ = gui.update(Message::FolderPicked(Some(PathBuf::from("/picked"))));
+    assert_eq!(setup_ref(&gui).folder_input, "/picked");
+    let _ = gui.update(Message::FolderPicked(None));
+    assert_eq!(setup_ref(&gui).folder_input, "/picked");
+    let _ = gui.update(Message::FolderInput(" /tmp/sync ".into()));
 
-    // Missing server address.
-    let _ = gui.update(Message::ServerInput("  ".into()));
-    let _ = gui.update(Message::SetupNext);
-    assert_eq!(setup_ref(&gui).step, SetupStep::Server);
-    assert_eq!(
-        setup_ref(&gui).error.as_deref(),
-        Some("Please enter the server address.")
-    );
-
-    // Missing share name.
-    let _ = gui.update(Message::ServerInput(" host:7878 ".into()));
-    let _ = gui.update(Message::ShareNameInput("  ".into()));
-    let _ = gui.update(Message::SetupNext);
-    assert_eq!(setup_ref(&gui).step, SetupStep::Server);
-    assert_eq!(
-        setup_ref(&gui).error.as_deref(),
-        Some("Please enter a share name.")
-    );
-
-    // Valid inputs regenerate the TOML template from trimmed values.
-    let _ = gui.update(Message::ShareNameInput(" docs ".into()));
-    let _ = gui.update(Message::SetupNext);
-    let s = setup_ref(&gui);
-    assert_eq!(s.step, SetupStep::Configure);
-    assert_eq!(s.error, None);
-    assert_eq!(
-        s.config_editor.text(),
-        config_toml_template("/sync", "host:7878", "docs")
-    );
-}
-
-#[test]
-fn setup_next_configure_validates_toml_and_completeness() {
-    let (mut gui, _tx) = setup_gui();
-    advance_to_configure(&mut gui);
-    assert_eq!(setup_ref(&gui).parsed_config, None);
-
-    // Invalid TOML.
-    setup_mut(&mut gui).config_editor = text_editor::Content::with_text("not = [valid");
-    let _ = gui.update(Message::SetupNext);
-    {
-        let s = setup_ref(&gui);
-        assert_eq!(s.step, SetupStep::Configure);
-        assert!(s.error.as_deref().unwrap().starts_with("Invalid TOML:"));
-        assert_eq!(s.parsed_config, None);
-    }
-
-    // Valid TOML but incomplete config.
-    setup_mut(&mut gui).config_editor = text_editor::Content::with_text(
-        "[[shares]]\nname = \"\"\nserver_addr = \"host:1\"\nlocal = \"/tmp/x\"\n",
-    );
-    let _ = gui.update(Message::SetupNext);
-    {
-        let s = setup_ref(&gui);
-        assert_eq!(s.step, SetupStep::Configure);
-        assert!(s
-            .error
-            .as_deref()
-            .unwrap()
-            .contains("each [[shares]] entry needs name, server_addr and local"));
-    }
-
-    // Complete config advances to Review and stores parsed_config.
-    setup_mut(&mut gui).config_editor =
-        text_editor::Content::with_text(&config_toml_template("/tmp/x", "host:1", "docs"));
     let _ = gui.update(Message::SetupNext);
     {
         let s = setup_ref(&gui);
         assert_eq!(s.step, SetupStep::Review);
         assert_eq!(s.error, None);
-        let parsed = s.parsed_config.clone().expect("parsed config");
-        assert_eq!(parsed.shares[0].name, "docs");
-        assert_eq!(parsed.shares[0].local, PathBuf::from("/tmp/x"));
+        assert_eq!(s.folder_input, "/tmp/sync");
+        assert_eq!(s.approval, DeviceApprovalState::Requesting);
+        assert_eq!(s.fingerprint, None);
+        assert!(s.node_id.starts_with("gui-"), "node_id={}", s.node_id);
     }
 
-    // Next on Review is a no-op.
-    let before = setup_ref(&gui).parsed_config.clone();
-    let _ = gui.update(Message::SetupNext);
-    assert_eq!(setup_ref(&gui).step, SetupStep::Review);
-    assert_eq!(setup_ref(&gui).parsed_config, before);
-}
-
-#[test]
-fn setup_back_navigates_and_clears_error() {
-    let (mut gui, _tx) = setup_gui();
-
-    setup_mut(&mut gui).step = SetupStep::Folder;
-    setup_mut(&mut gui).error = Some("err".into());
+    // Back from Review keeps the share/folder and resets approval state.
     let _ = gui.update(Message::SetupBack);
-    assert_eq!(setup_ref(&gui).step, SetupStep::Folder);
-    assert_eq!(setup_ref(&gui).error, None);
+    {
+        let s = setup_ref(&gui);
+        assert_eq!(s.step, SetupStep::Shares);
+        assert_eq!(s.selected_share, Some(1));
+        assert_eq!(s.folder_input, "/tmp/sync");
+        assert_eq!(s.approval, DeviceApprovalState::Idle);
+        assert_eq!(s.fingerprint, None);
+    }
 
-    setup_mut(&mut gui).step = SetupStep::Server;
-    setup_mut(&mut gui).error = Some("err".into());
+    // Back from Shares clears the session and returns to Login.
     let _ = gui.update(Message::SetupBack);
-    assert_eq!(setup_ref(&gui).step, SetupStep::Folder);
-    assert_eq!(setup_ref(&gui).error, None);
+    {
+        let s = setup_ref(&gui);
+        assert_eq!(s.step, SetupStep::Login);
+        assert!(s.session_token.is_none());
+        assert!(s.signed_in_user.is_none());
+        assert!(s.shares.is_empty());
+        assert_eq!(s.selected_share, None);
+        assert_eq!(s.password_input, "");
+    }
 
-    setup_mut(&mut gui).step = SetupStep::Configure;
-    setup_mut(&mut gui).error = Some("err".into());
+    // Logout from Shares does the same but is ignored once on Login.
+    let _ = gui.update(Message::UsernameInput("alice".into()));
+    let _ = gui.update(Message::PasswordInput("secret".into()));
+    let _ = gui.update(Message::LoginFinished(Ok(LoginSession {
+        username: "alice".into(),
+        display_name: None,
+        token: "tok".into(),
+    })));
+    assert_eq!(setup_ref(&gui).step, SetupStep::Shares);
+    let _ = gui.update(Message::SetupLogout);
+    {
+        let s = setup_ref(&gui);
+        assert_eq!(s.step, SetupStep::Login);
+        assert!(s.session_token.is_none());
+        assert!(s.shares.is_empty());
+        assert_eq!(s.password_input, "");
+    }
+
+    // Back from Login clears auth and returns to Server; Server Back is a no-op.
+    let _ = gui.update(Message::SetupBack);
+    {
+        let s = setup_ref(&gui);
+        assert_eq!(s.step, SetupStep::Server);
+        assert!(s.session_token.is_none());
+        assert!(s.login_error.is_none());
+    }
     let _ = gui.update(Message::SetupBack);
     assert_eq!(setup_ref(&gui).step, SetupStep::Server);
-    assert_eq!(setup_ref(&gui).error, None);
-
-    setup_mut(&mut gui).step = SetupStep::Review;
-    setup_mut(&mut gui).error = Some("err".into());
-    let _ = gui.update(Message::SetupBack);
-    assert_eq!(setup_ref(&gui).step, SetupStep::Configure);
-    assert_eq!(setup_ref(&gui).error, None);
 }
 
 #[test]
-fn setup_connect_without_parsed_config_is_noop() {
+fn setup_review_device_approval_states_and_retry() {
     let (mut gui, _tx) = setup_gui();
-    setup_mut(&mut gui).step = SetupStep::Review;
-    let _ = gui.update(Message::SetupConnect);
+    advance_to_review(&mut gui);
+    assert_eq!(
+        setup_ref(&gui).session_token.as_deref(),
+        Some("session-token")
+    );
+
+    // Pending uses requested_user when bound_user is absent.
+    let _ = gui.update(Message::DeviceApprovalFinished(approval_outcome(
+        "fingerprint-1",
+        ApprovalStatus::Pending,
+        None,
+    )));
+    {
+        let s = setup_ref(&gui);
+        assert_eq!(s.fingerprint.as_deref(), Some("fingerprint-1"));
+        assert_eq!(s.approval, DeviceApprovalState::Pending);
+        assert_eq!(s.approval_user.as_deref(), Some("alice"));
+    }
+
+    // Allowed prefers bound_user.
+    let _ = gui.update(Message::DeviceApprovalFinished(approval_outcome(
+        "fingerprint-1",
+        ApprovalStatus::Allowed,
+        Some("bob"),
+    )));
+    {
+        let s = setup_ref(&gui);
+        assert_eq!(s.approval, DeviceApprovalState::Allowed);
+        assert_eq!(s.approval_user.as_deref(), Some("bob"));
+    }
+
+    // Rejected is surfaced as its own state.
+    let _ = gui.update(Message::DeviceApprovalFinished(approval_outcome(
+        "fingerprint-1",
+        ApprovalStatus::Rejected,
+        Some("alice"),
+    )));
+    assert_eq!(setup_ref(&gui).approval, DeviceApprovalState::Rejected);
+
+    // A failed approval request is a non-blocking warning with fingerprint.
+    let _ = gui.update(Message::DeviceApprovalFinished(warning_outcome(
+        Some("fingerprint-2"),
+        "Approval request failed (HTTP 404).",
+    )));
+    {
+        let s = setup_ref(&gui);
+        assert_eq!(s.fingerprint.as_deref(), Some("fingerprint-2"));
+        assert_eq!(
+            s.approval,
+            DeviceApprovalState::Unavailable("Approval request failed (HTTP 404).".into())
+        );
+    }
+
+    // An identity failure leaves prior fingerprint untouched but warns.
+    let _ = gui.update(Message::DeviceApprovalFinished(warning_outcome(
+        None,
+        "identity unavailable",
+    )));
+    {
+        let s = setup_ref(&gui);
+        assert_eq!(s.fingerprint.as_deref(), Some("fingerprint-2"));
+        assert_eq!(
+            s.approval,
+            DeviceApprovalState::Unavailable("identity unavailable".into())
+        );
+    }
+
+    // Retry re-enters Requesting without changing step.
+    let _ = gui.update(Message::RetryApproval);
     assert_eq!(setup_ref(&gui).step, SetupStep::Review);
-    assert_eq!(setup_ref(&gui).error, None);
+    assert_eq!(setup_ref(&gui).approval, DeviceApprovalState::Requesting);
+
+    // Approval responses are ignored outside Review.
+    let _ = gui.update(Message::SetupBack);
+    let _ = gui.update(Message::DeviceApprovalFinished(approval_outcome(
+        "late-fp",
+        ApprovalStatus::Allowed,
+        Some("alice"),
+    )));
+    assert_eq!(setup_ref(&gui).fingerprint, None);
+    assert_eq!(setup_ref(&gui).approval, DeviceApprovalState::Idle);
+
+    // Retry without a session token reports an inline warning state.
+    setup_mut(&mut gui).step = SetupStep::Review;
+    setup_mut(&mut gui).session_token = None;
+    let _ = gui.update(Message::RetryApproval);
+    assert!(matches!(
+        setup_ref(&gui).approval,
+        DeviceApprovalState::Unavailable(_)
+    ));
+}
+
+static SETUP_SAVED_CFGS: std::sync::Mutex<Vec<GuiConfig>> = std::sync::Mutex::new(Vec::new());
+
+fn record_setup_save(cfg: &GuiConfig) -> std::io::Result<()> {
+    SETUP_SAVED_CFGS.lock().unwrap().push(cfg.clone());
+    Ok(())
 }
 
 #[test]
-fn setup_connect_save_failure_surfaces_error_and_stays_in_setup() {
+fn setup_connect_builds_valid_config_saves_and_switches_dashboard() {
+    SETUP_SAVED_CFGS.lock().unwrap().clear();
     let (mut gui, _tx) = setup_gui();
-    let cfg = cfg_for(PathBuf::from("/tmp/sync"));
-    {
-        let s = setup_mut(&mut gui);
-        s.step = SetupStep::Review;
-        s.parsed_config = Some(cfg);
-    }
+    advance_to_review(&mut gui);
+    let _ = gui.update(Message::DeviceApprovalFinished(approval_outcome(
+        "fp",
+        ApprovalStatus::Pending,
+        None,
+    )));
+
+    // Save failure surfaces the error and stays on Review.
     gui.save_config = save_fail;
-    let _ = gui.update(Message::SetupConnect);
-    let s = setup_ref(&gui);
-    assert_eq!(s.step, SetupStep::Review);
-    assert_eq!(s.error.as_deref(), Some("Failed to save config: disk full"));
-    assert!(s.parsed_config.is_some());
-}
-
-#[test]
-fn setup_connect_success_switches_to_dashboard() {
-    let (mut gui, _tx) = setup_gui();
-    let cfg = cfg_for(PathBuf::from("/tmp/sync"));
-    {
-        let s = setup_mut(&mut gui);
-        s.step = SetupStep::Review;
-        s.parsed_config = Some(cfg.clone());
-    }
-    gui.save_config = save_ok;
     gui.build_dashboard = test_dashboard;
     let _ = gui.update(Message::SetupConnect);
-    let d = dashboard_ref(&gui);
-    assert_eq!(d.config, cfg);
-    assert_eq!(d.active_tab, SideTab::Stats);
-    assert!(!d.log_expanded);
-    assert!(d.snapshot.conflicts.is_empty());
-    assert!(d.file_tree.is_empty());
-    assert!(d.trash_dests.is_empty());
-    assert_eq!(d.trash_error, None);
-    assert_eq!(d.trash_info, None);
-}
-
-// ─── Setup share fetching / editor ───────────────────────────────────────────
-
-#[test]
-fn fetch_server_shares_validation_and_results() {
-    let (mut gui, _tx) = setup_gui();
-
-    let _ = gui.update(Message::FetchServerShares);
+    assert_eq!(setup_ref(&gui).step, SetupStep::Review);
     assert_eq!(
-        setup_ref(&gui).share_list_error.as_deref(),
-        Some("Enter the server address first.")
+        setup_ref(&gui).error.as_deref(),
+        Some("Failed to save config: disk full")
     );
 
-    // Non-empty server clears prior error and returns a task (not polled).
-    let _ = gui.update(Message::ServerInput("  host:1  ".into()));
-    let _ = gui.update(Message::FetchServerShares);
-    assert_eq!(setup_ref(&gui).share_list_error, None);
-
-    let list = vec![
-        ShareListItem {
-            id: "1".into(),
+    // Success saves the expected single-share config then opens Dashboard.
+    gui.save_config = record_setup_save;
+    let _ = gui.update(Message::SetupConnect);
+    let expected = GuiConfig {
+        server_url: "http://192.168.1.10:9000".into(),
+        shares: vec![GuiShareConfig {
             name: "Docs".into(),
-            role: Role::Editor,
-        },
-        ShareListItem {
-            id: "2".into(),
-            name: "Media".into(),
-            role: Role::Viewer,
-        },
-    ];
-    let _ = gui.update(Message::ServerSharesFetched(Ok(list)));
+            server_addr: "192.168.1.10:7878".into(),
+            local: PathBuf::from("/tmp/sync"),
+            share_id: String::new(),
+            adopt: false,
+        }],
+        exclude_patterns: Vec::new(),
+        exclude_regex: Vec::new(),
+        log_level: None,
+    };
     assert_eq!(
-        setup_ref(&gui).available_shares,
-        vec!["Docs".to_string(), "Media".to_string()]
+        SETUP_SAVED_CFGS.lock().unwrap().as_slice(),
+        &[expected.clone()]
     );
-    assert_eq!(setup_ref(&gui).share_list_error, None);
-
-    let _ = gui.update(Message::ServerSharesFetched(Ok(vec![])));
-    assert!(setup_ref(&gui).available_shares.is_empty());
-    assert_eq!(
-        setup_ref(&gui).share_list_error.as_deref(),
-        Some("No shares visible for this client yet.")
-    );
-
-    let _ = gui.update(Message::ServerSharesFetched(Ok(vec![ShareListItem {
-        id: "3".into(),
-        name: "Again".into(),
-        role: Role::Editor,
-    }])));
-    assert_eq!(setup_ref(&gui).available_shares.len(), 1);
-    let _ = gui.update(Message::ServerSharesFetched(Err(
-        "connection refused".into()
-    )));
-    assert!(setup_ref(&gui).available_shares.is_empty());
-    assert_eq!(
-        setup_ref(&gui).share_list_error.as_deref(),
-        Some("connection refused")
-    );
+    let d = dashboard_ref(&gui);
+    assert_eq!(d.config, expected);
+    assert_eq!(d.active_tab, SideTab::Stats);
+    assert_eq!(d.selected_share, "Docs");
+    assert!(d.file_tree.is_empty());
 }
 
 #[test]
-fn server_shares_fetched_ignored_on_dashboard() {
+fn setup_connect_rejects_incomplete_state_without_saving() {
+    SETUP_SAVED_CFGS.lock().unwrap().clear();
+    let (mut gui, _tx) = setup_gui();
+    gui.save_config = record_setup_save;
+    {
+        let s = setup_mut(&mut gui);
+        s.step = SetupStep::Review;
+    }
+    let _ = gui.update(Message::SetupConnect);
+    {
+        let s = setup_ref(&gui);
+        assert_eq!(s.step, SetupStep::Review);
+        assert_eq!(s.error.as_deref(), Some("Enter the server URL first."));
+    }
+    assert!(SETUP_SAVED_CFGS.lock().unwrap().is_empty());
+
+    // Missing share / folder / invalid sync address are also rejected.
+    let (mut gui, _tx) = setup_gui();
+    gui.save_config = record_setup_save;
+    {
+        let s = setup_mut(&mut gui);
+        s.step = SetupStep::Review;
+        s.server_url_input = "http://192.168.1.10:9000".into();
+        s.sync_addr_input = "192.168.1.10:7878".into();
+    }
+    let _ = gui.update(Message::SetupConnect);
+    assert_eq!(
+        setup_ref(&gui).error.as_deref(),
+        Some("Choose a share to sync.")
+    );
+    {
+        let s = setup_mut(&mut gui);
+        s.shares = vec![sample_share("Docs")];
+        s.selected_share = Some(0);
+    }
+    let _ = gui.update(Message::SetupConnect);
+    assert_eq!(
+        setup_ref(&gui).error.as_deref(),
+        Some("Please select a sync folder.")
+    );
+    {
+        let s = setup_mut(&mut gui);
+        s.folder_input = "/tmp/sync".into();
+        s.sync_addr_input = "not-an-address".into();
+    }
+    let _ = gui.update(Message::SetupConnect);
+    assert!(setup_ref(&gui)
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("host:port"));
+    assert!(SETUP_SAVED_CFGS.lock().unwrap().is_empty());
+}
+
+static CONFIG_OPENED_PATHS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn record_config_open(path: &Path) {
+    CONFIG_OPENED_PATHS.lock().unwrap().push(path.to_path_buf());
+}
+
+fn config_error_screen_for(
+    dir: &Path,
+) -> (
+    FileSyncGui,
+    crossbeam_channel::Sender<TrayEvent>,
+    ConfigErrorState,
+) {
+    let raw = "[[shares]\nbroken = ".to_string();
+    fs::create_dir_all(dir).unwrap();
+    let path = GuiConfig::config_path_in(dir);
+    fs::write(&path, &raw).unwrap();
+    let state = match GuiConfig::load_status_from_dir(dir) {
+        ConfigLoad::Invalid { path, message, raw } => ConfigErrorState {
+            path,
+            message,
+            raw,
+            action_error: None,
+        },
+        other => panic!("expected invalid config, got {other:?}"),
+    };
+    let (gui, tx) = make_gui_in(Screen::ConfigError(state.clone_for_test()), dir.to_path_buf());
+    (gui, tx, state)
+}
+
+impl ConfigErrorState {
+    fn clone_for_test(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            message: self.message.clone(),
+            raw: self.raw.clone(),
+            action_error: self.action_error.clone(),
+        }
+    }
+}
+
+#[test]
+fn config_error_screen_actions_backup_retry_and_open_folder() {
+    CONFIG_OPENED_PATHS.lock().unwrap().clear();
+    let tmp = TempDir::new().unwrap();
+    let (mut gui, _tx, state) = config_error_screen_for(tmp.path());
+    assert_eq!(state.path, GuiConfig::config_path_in(tmp.path()));
+    assert!(state.message.contains("Invalid TOML"));
+    assert_eq!(state.raw, "[[shares]\nbroken = ");
+
+    // The view renders (including raw preview) without panicking.
+    let main_id = gui.main_window.expect("main window");
+    let _ = gui.view(main_id);
+
+    // Open config folder invokes the injected opener with the containing dir.
+    gui.open_path = record_config_open;
+    let _ = gui.update(Message::ConfigOpenFolder);
+    {
+        let opened = CONFIG_OPENED_PATHS.lock().unwrap();
+        assert_eq!(opened.as_slice(), &[tmp.path().to_path_buf()]);
+    }
+
+    // Nothing is backed up until the explicit button is pressed.
+    assert!(!tmp.path().join("config.toml.bak").exists());
+    let _ = gui.update(Message::ConfigBackupAndSetup);
+    let backup = tmp.path().join("config.toml.bak");
+    assert_eq!(fs::read_to_string(&backup).unwrap(), "[[shares]\nbroken = ");
+    assert_eq!(
+        fs::read_to_string(GuiConfig::config_path_in(tmp.path())).unwrap(),
+        "[[shares]\nbroken = "
+    );
+    match &gui.screen {
+        Screen::Setup(s) => {
+            assert_eq!(s.step, SetupStep::Server);
+            assert!(s.server_url_input.is_empty());
+        }
+        _ => panic!("expected Setup after successful backup"),
+    }
+    // Second explicit backup uses a unique timestamped path.
+    let raw2 = "still = [broken";
+    fs::write(GuiConfig::config_path_in(tmp.path()), raw2).unwrap();
+    {
+        let s = ConfigErrorState {
+            path: GuiConfig::config_path_in(tmp.path()),
+            message: "Invalid TOML".into(),
+            raw: raw2.into(),
+            action_error: None,
+        };
+        gui.screen = Screen::ConfigError(s);
+    }
+    let _ = gui.update(Message::ConfigBackupAndSetup);
+    assert_eq!(fs::read_to_string(&backup).unwrap(), "[[shares]\nbroken = ");
+    let unique = fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("config.toml.bak-")
+        })
+        .expect("unique config backup");
+    assert_eq!(fs::read_to_string(unique.path()).unwrap(), raw2);
+
+    // Backup failure (missing file) stays on the error screen and reports it.
+    fs::remove_file(GuiConfig::config_path_in(tmp.path())).unwrap();
+    {
+        let s = ConfigErrorState {
+            path: GuiConfig::config_path_in(tmp.path()),
+            message: "Invalid TOML".into(),
+            raw: "[broken".into(),
+            action_error: None,
+        };
+        gui.screen = Screen::ConfigError(s);
+    }
+    let _ = gui.update(Message::ConfigBackupAndSetup);
+    match &gui.screen {
+        Screen::ConfigError(s) => {
+            assert!(s
+                .action_error
+                .as_deref()
+                .unwrap()
+                .starts_with("Could not back up config:"));
+        }
+        _ => panic!("expected to stay on ConfigError after backup failure"),
+    }
+}
+
+#[test]
+fn config_error_retry_reloads_missing_valid_and_invalid_statuses() {
+    let tmp = TempDir::new().unwrap();
+    let path = GuiConfig::config_path_in(tmp.path());
+    let cfg = cfg_for(tmp.path().join("sync"));
+    let (mut gui, _tx) = make_gui_in(Screen::ConfigError(ConfigErrorState {
+        path: path.clone(),
+        message: "Invalid TOML: old".into(),
+        raw: "old = [".into(),
+        action_error: None,
+    }), tmp.path().to_path_buf());
+    gui.build_dashboard = test_dashboard;
+
+    // Still invalid: refreshes the error state detail.
+    fs::create_dir_all(tmp.path()).unwrap();
+    fs::write(&path, "[[shares]\nbroken = ").unwrap();
+    let _ = gui.update(Message::ConfigRetry);
+    match &gui.screen {
+        Screen::ConfigError(s) => {
+            assert!(s.message.contains("Invalid TOML"), "{}", s.message);
+            assert_eq!(s.raw, "[[shares]\nbroken = ");
+        }
+        _ => panic!("expected ConfigError after retry"),
+    }
+
+    // Valid config on disk opens Dashboard.
+    fs::write(&path, cfg.to_toml_string().unwrap()).unwrap();
+    let _ = gui.update(Message::ConfigRetry);
+    match &gui.screen {
+        Screen::Dashboard(d) => assert_eq!(d.config, cfg),
+        _ => panic!("expected Dashboard after retry with valid config"),
+    }
+
+    // Missing config starts Setup.
+    fs::remove_file(&path).unwrap();
+    gui.screen = Screen::ConfigError(ConfigErrorState {
+        path: path.clone(),
+        message: "stale".into(),
+        raw: String::new(),
+        action_error: None,
+    });
+    let _ = gui.update(Message::ConfigRetry);
+    match &gui.screen {
+        Screen::Setup(s) => assert_eq!(s.step, SetupStep::Server),
+        _ => panic!("expected Setup after retry with missing config"),
+    }
+}
+
+#[test]
+fn setup_messages_are_ignored_on_dashboard_and_config_error() {
     let (mut dash, _tx) = make_gui(Screen::Dashboard(test_dashboard(cfg_for(PathBuf::from(
         "/tmp/sync",
     )))));
-    let _ = dash.update(Message::ServerSharesFetched(Err("ignored".into())));
-    assert!(dashboard_ref(&dash).snapshot.trash.is_empty());
+    let before = dashboard_ref(&dash).config.clone();
+    let _ = dash.update(Message::ServerUrlInput("ignored".into()));
+    let _ = dash.update(Message::SyncAddrInput("ignored".into()));
+    let _ = dash.update(Message::UsernameInput("ignored".into()));
+    let _ = dash.update(Message::PasswordInput("ignored".into()));
+    let _ = dash.update(Message::SetupLogin);
+    let _ = dash.update(Message::LoginFinished(Err("ignored".into())));
+    let _ = dash.update(Message::FolderInput("ignored".into()));
+    let _ = dash.update(Message::FolderPicked(Some(PathBuf::from("/ignored"))));
+    let _ = dash.update(Message::SetupSharesRetry);
+    let _ = dash.update(Message::SharesFetched(Err("ignored".into())));
+    let _ = dash.update(Message::SetupSelectShare(0));
+    let _ = dash.update(Message::SetupLogout);
+    let _ = dash.update(Message::SetupNext);
+    let _ = dash.update(Message::SetupBack);
+    let _ = dash.update(Message::RetryApproval);
+    let _ = dash.update(Message::DeviceApprovalFinished(approval_outcome(
+        "fp",
+        ApprovalStatus::Allowed,
+        Some("bob"),
+    )));
+    let _ = dash.update(Message::SetupConnect);
+    let _ = dash.update(Message::ConfigOpenFolder);
+    let _ = dash.update(Message::ConfigRetry);
+    let _ = dash.update(Message::ConfigBackupAndSetup);
+    assert_eq!(dashboard_ref(&dash).config, before);
+    match &dash.screen {
+        Screen::Dashboard(_) => {}
+        _ => panic!("dashboard should remain visible"),
+    }
 }
 
 // ─── Dashboard actions ───────────────────────────────────────────────────────
@@ -1374,38 +1809,66 @@ fn load_window_icon_decodes_bundled_asset() {
 #[test]
 fn setup_views_construct_without_panicking() {
     let mut state = SetupState::default();
-    let _ = view_setup(&state);
-
-    state.step = SetupStep::Server;
-    state.available_shares = vec!["Docs".into(), "Media".into()];
-    state.share_list_error = Some("list error".into());
     state.error = Some("server error".into());
     let _ = view_setup(&state);
 
-    state.step = SetupStep::Configure;
-    state.config_editor = text_editor::Content::with_text("# config");
-    state.error = Some("bad toml".into());
+    state.step = SetupStep::Login;
+    state.username_input = "alice".into();
+    state.password_input = "secret".into();
+    state.login_error = Some("Invalid username or password.".into());
+    let _ = view_setup(&state);
+    state.login_pending = true;
+    state.login_error = None;
+    let _ = view_setup(&state);
+
+    state.step = SetupStep::Shares;
+    // Loading, error, empty, and populated states all render.
+    state.shares_pending = true;
+    let _ = view_setup(&state);
+    state.shares_pending = false;
+    state.shares_error = Some("connection refused".into());
+    let _ = view_setup(&state);
+    state.shares_error = None;
+    assert!(state.shares.is_empty());
+    let _ = view_setup(&state);
+    state.shares = vec![sample_share("Docs"), sample_share("Media")];
+    state.selected_share = Some(0);
+    state.folder_input = "/tmp/sync".into();
+    state.error = Some("choose a folder".into());
     let _ = view_setup(&state);
 
     state.step = SetupStep::Review;
-    state.parsed_config = Some(GuiConfig {
-        shares: vec![GuiShareConfig {
-            name: "Docs".into(),
-            server_addr: "host:1".into(),
-            local: PathBuf::from("/tmp/sync"),
-            share_id: String::new(),
-            adopt: false,
-        }],
-        exclude_patterns: vec!["*.tmp".into()],
-        exclude_regex: vec![r"\.bak$".into()],
-        log_level: Some("debug".into()),
-    });
+    state.signed_in_user = Some("alice".into());
+    state.signed_in_display_name = Some("Alice".into());
+    state.fingerprint = Some("abc123".into());
     state.error = Some("connect failed".into());
-    let _ = view_setup(&state);
+    for approval in [
+        DeviceApprovalState::Idle,
+        DeviceApprovalState::Requesting,
+        DeviceApprovalState::Pending,
+        DeviceApprovalState::Allowed,
+        DeviceApprovalState::Rejected,
+        DeviceApprovalState::Unavailable("HTTP 404".into()),
+    ] {
+        state.approval = approval;
+        let _ = view_setup(&state);
+    }
+    let _ = view_setup(&SetupState::default());
 
-    // Review without parsed_config renders the placeholder branch.
-    state.parsed_config = None;
-    let _ = view_setup(&state);
+    let error_state = ConfigErrorState {
+        path: PathBuf::from("/tmp/config.toml"),
+        message: "Invalid TOML: bad".into(),
+        raw: "broken = [".into(),
+        action_error: Some("Could not back up config: denied".into()),
+    };
+    let _ = view_config_error(&error_state);
+    let empty_raw = ConfigErrorState {
+        path: PathBuf::from("/tmp/config.toml"),
+        message: "At least one share must be configured.".into(),
+        raw: String::new(),
+        action_error: None,
+    };
+    let _ = view_config_error(&empty_raw);
 }
 
 #[test]
@@ -1470,6 +1933,7 @@ fn two_share_cfg(tmp: &TempDir) -> GuiConfig {
     std::fs::write(docs_local.join("docs-file.txt"), b"d").unwrap();
     std::fs::write(backup_local.join("backup-file.txt"), b"b").unwrap();
     GuiConfig {
+        server_url: String::new(),
         shares: vec![
             share_cfg("Docs", docs_local),
             share_cfg("Backup", backup_local),
@@ -2826,4 +3290,92 @@ fn tick_refresh_keeps_exclusions_applied_to_new_files_and_preserves_expanded() {
                 == false
         );
     }
+}
+
+static SETTINGS_URL_SAVED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static SETTINGS_URL_APPLIED: std::sync::Mutex<Vec<GuiConfig>> = std::sync::Mutex::new(Vec::new());
+
+fn record_settings_url_save(raw: &str) -> std::io::Result<()> {
+    SETTINGS_URL_SAVED.lock().unwrap().push(raw.to_string());
+    Ok(())
+}
+
+fn record_settings_url_apply(_d: &mut DashboardState, cfg: GuiConfig) {
+    SETTINGS_URL_APPLIED.lock().unwrap().push(cfg);
+}
+
+#[test]
+fn settings_server_url_edits_sync_validate_and_save() {
+    SETTINGS_URL_SAVED.lock().unwrap().clear();
+    SETTINGS_URL_APPLIED.lock().unwrap().clear();
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = cfg_for(tmp.path().join("sync"));
+    cfg.server_url = "http://192.168.1.10:9000".into();
+    let (mut gui, _tx) = make_gui(Screen::Dashboard(test_dashboard(cfg.clone())));
+    gui.save_raw_config = record_settings_url_save;
+    gui.apply_config = record_settings_url_apply;
+    gui.load_raw_config = load_raw_none;
+    let _ = gui.update(Message::OpenSettings);
+    assert!(settings_ref(&gui)
+        .raw_editor
+        .text()
+        .contains("server_url = \"http://192.168.1.10:9000\""));
+
+    // Structured edit regenerates raw and roundtrips through the parser.
+    let _ = gui.update(Message::SettingsServerUrl("http://10.0.0.5:9000".into()));
+    {
+        let s = settings_ref(&gui);
+        assert_eq!(s.config.server_url, "http://10.0.0.5:9000");
+        let raw = s.raw_editor.text();
+        assert!(raw.contains("server_url = \"http://10.0.0.5:9000\""), "{raw}");
+        assert_eq!(GuiConfig::from_toml_str(&raw).unwrap(), s.config);
+    }
+
+    // Invalid server_url in raw validates inline and blocks save.
+    let bad_raw = r#"server_url = "not-a-url"
+
+[[shares]]
+name = "Docs"
+server_addr = "127.0.0.1:7878"
+local = "/tmp/sync"
+"#;
+    {
+        let s = settings_mut(&mut gui);
+        s.raw_editor = text_editor::Content::with_text(bad_raw);
+        settings_raw_changed(s);
+    }
+    assert!(settings_ref(&gui)
+        .raw_error
+        .as_deref()
+        .unwrap()
+        .contains("Server URL"));
+    let _ = gui.update(Message::SettingsSave);
+    assert_eq!(
+        settings_ref(&gui).status.as_deref().unwrap().contains("Could not save: "),
+        true
+    );
+    assert!(SETTINGS_URL_SAVED.lock().unwrap().is_empty());
+    assert!(SETTINGS_URL_APPLIED.lock().unwrap().is_empty());
+
+    // Valid raw save writes the exact raw text including server_url.
+    const GOOD_RAW: &str = r#"server_url = "http://10.0.0.5:9000"
+
+[[shares]]
+name = "Docs"
+server_addr = "127.0.0.1:7878"
+local = "/tmp/sync"
+"#;
+    {
+        let s = settings_mut(&mut gui);
+        s.raw_editor = text_editor::Content::with_text(GOOD_RAW);
+        settings_raw_changed(s);
+    }
+    let _ = gui.update(Message::SettingsSave);
+    assert_eq!(
+        SETTINGS_URL_SAVED.lock().unwrap().as_slice(),
+        &[GOOD_RAW.to_string()]
+    );
+    let applied = SETTINGS_URL_APPLIED.lock().unwrap();
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].server_url, "http://10.0.0.5:9000");
 }

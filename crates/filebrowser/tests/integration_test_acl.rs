@@ -38,13 +38,11 @@ fn grant(share_id: &str, pt: &str, principal: &str, role: &str, prefix: &str) ->
     }
 }
 
-fn make_app(root: &Path, cfg: FrameworkConfig) -> std::sync::Arc<FileBrowserApp> {
+fn make_app(_root: &Path, cfg: FrameworkConfig) -> std::sync::Arc<FileBrowserApp> {
     let app = FileBrowserApp::new(&cfg);
     *app.inner.write() = Some(Inner {
-        root: root.to_path_buf(),
         max_upload_bytes: 10 * 1024 * 1024,
         allow_delete: true,
-        trash_manager: bytehive_core::TrashManager::new(root.to_path_buf(), None),
     });
     app
 }

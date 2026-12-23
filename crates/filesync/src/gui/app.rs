@@ -1,5 +1,9 @@
 use crate::exclusions::{ExclusionConfig, Exclusions};
-use crate::gui::config::{GuiConfig, GuiShareConfig};
+use crate::gui::api::{self, ApprovalStatus, DeviceApprovalOutcome, LoginSession, ShareInfo};
+use crate::gui::config::{
+    derive_sync_addr, validate_server_url, validate_sync_addr, ConfigLoad, GuiConfig,
+    GuiShareConfig,
+};
 use crate::gui::manager::SyncManager;
 use crate::gui::state::{
     new_shared_state, FileNode, ShareStatusItem, SharedState, SideTab, SyncSnapshot,
@@ -160,18 +164,42 @@ fn apply_config_to_dashboard_with_root(
     d.had_conflicts = !d.snapshot.conflicts.is_empty();
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeviceApprovalState {
+    Idle,
+    Requesting,
+    Pending,
+    Allowed,
+    Rejected,
+    Unavailable(String),
+}
+
 struct SetupState {
     step: SetupStep,
+    // Step 1: Server
+    server_url_input: String,
+    sync_addr_input: String,
+    sync_addr_auto: bool,
+    // Step 2: Login
+    username_input: String,
+    password_input: String,
+    login_pending: bool,
+    login_error: Option<String>,
+    /// Session token kept in memory only; never written to disk or logged.
+    session_token: Option<String>,
+    signed_in_user: Option<String>,
+    signed_in_display_name: Option<String>,
+    // Step 3: Shares
+    shares: Vec<ShareInfo>,
+    shares_pending: bool,
+    shares_error: Option<String>,
+    selected_share: Option<usize>,
     folder_input: String,
-    server_input: String,
-    name_input: String,
-    available_shares: Vec<String>,
-    share_list_error: Option<String>,
-    // Step 3: Configure
-    /// Raw TOML text being edited by the user.
-    config_editor: text_editor::Content,
-    /// Validated config produced when the user clicks Next on the Configure step.
-    parsed_config: Option<GuiConfig>,
+    // Step 4: Review / device approval
+    node_id: String,
+    fingerprint: Option<String>,
+    approval: DeviceApprovalState,
+    approval_user: Option<String>,
     error: Option<String>,
 }
 
@@ -179,26 +207,113 @@ impl Default for SetupState {
     fn default() -> Self {
         Self {
             step: SetupStep::default(),
+            server_url_input: String::new(),
+            sync_addr_input: String::new(),
+            sync_addr_auto: false,
+            username_input: String::new(),
+            password_input: String::new(),
+            login_pending: false,
+            login_error: None,
+            session_token: None,
+            signed_in_user: None,
+            signed_in_display_name: None,
+            shares: Vec::new(),
+            shares_pending: false,
+            shares_error: None,
+            selected_share: None,
             folder_input: String::new(),
-            server_input: String::new(),
-            name_input: "default".to_string(),
-            available_shares: Vec::new(),
-            share_list_error: None,
-            config_editor: text_editor::Content::new(),
-            parsed_config: None,
+            node_id: format!("gui-{:x}", crate::timestamp_id()),
+            fingerprint: None,
+            approval: DeviceApprovalState::Idle,
+            approval_user: None,
             error: None,
         }
+    }
+}
+
+impl SetupState {
+    fn selected_share(&self) -> Option<&ShareInfo> {
+        self.selected_share.and_then(|idx| self.shares.get(idx))
     }
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
 enum SetupStep {
     #[default]
-    Folder,
     Server,
-    /// Step 3: exclusions and any future per-install settings.
-    Configure,
+    Login,
+    Shares,
     Review,
+}
+
+struct ConfigErrorState {
+    path: PathBuf,
+    message: String,
+    raw: String,
+    action_error: Option<String>,
+}
+
+fn clear_setup_auth(s: &mut SetupState) {
+    s.session_token = None;
+    s.signed_in_user = None;
+    s.signed_in_display_name = None;
+    s.shares.clear();
+    s.shares_pending = false;
+    s.shares_error = None;
+    s.selected_share = None;
+    s.login_pending = false;
+    s.login_error = None;
+    s.fingerprint = None;
+    s.approval = DeviceApprovalState::Idle;
+    s.approval_user = None;
+}
+
+fn build_setup_config(s: &SetupState) -> Result<GuiConfig, String> {
+    if s.server_url_input.trim().is_empty() {
+        return Err("Enter the server URL first.".to_string());
+    }
+    let server_url = validate_server_url(&s.server_url_input)?;
+    let sync_addr = validate_sync_addr(&s.sync_addr_input)?;
+    let share = s
+        .selected_share()
+        .ok_or_else(|| "Choose a share to sync.".to_string())?;
+    let name = share.name.trim();
+    if name.is_empty() {
+        return Err("The selected share has no name.".to_string());
+    }
+    let local = s.folder_input.trim();
+    if local.is_empty() {
+        return Err("Please select a sync folder.".to_string());
+    }
+    let cfg = GuiConfig {
+        server_url,
+        shares: vec![GuiShareConfig {
+            name: name.to_string(),
+            server_addr: sync_addr,
+            local: PathBuf::from(local),
+            share_id: String::new(),
+            adopt: false,
+        }],
+        exclude_patterns: Vec::new(),
+        exclude_regex: Vec::new(),
+        log_level: None,
+    };
+    cfg.validate_for_settings()?;
+    Ok(cfg)
+}
+
+fn device_approval_task(config_dir: PathBuf, s: &SetupState) -> Task<Message> {
+    let server_url = s.server_url_input.trim().trim_end_matches('/').to_string();
+    let token = s.session_token.clone().unwrap_or_default();
+    let node_id = if s.node_id.is_empty() {
+        format!("gui-{:x}", crate::timestamp_id())
+    } else {
+        s.node_id.clone()
+    };
+    Task::perform(
+        async move { api::prepare_device_approval(config_dir, server_url, token, node_id).await },
+        Message::DeviceApprovalFinished,
+    )
 }
 
 struct SettingsState {
@@ -233,6 +348,7 @@ struct DashboardState {
 enum Screen {
     Setup(SetupState),
     Dashboard(DashboardState),
+    ConfigError(ConfigErrorState),
 }
 
 struct FileSyncGui {
@@ -241,6 +357,8 @@ struct FileSyncGui {
     main_window: Option<window::Id>,
     settings_window: Option<window::Id>,
     settings_state: Option<SettingsState>,
+    /// Config directory used by retry/backup actions (and tests).
+    config_dir: PathBuf,
     /// Production defaults to true (exit immediately); tests can disable the
     /// hard exit and inspect `exit_requested` instead.
     exit_immediately: bool,
@@ -255,19 +373,33 @@ struct FileSyncGui {
 
 #[derive(Debug, Clone)]
 pub enum Message {
-    // Setup
+    // Setup: Server
+    ServerUrlInput(String),
+    SyncAddrInput(String),
+    // Setup: Login
+    UsernameInput(String),
+    PasswordInput(String),
+    SetupLogin,
+    LoginFinished(Result<LoginSession, String>),
+    // Setup: Shares
     FolderInput(String),
     PickFolder,
     FolderPicked(Option<PathBuf>),
-    ServerInput(String),
-    ShareNameInput(String),
-    FetchServerShares,
-    ServerSharesFetched(Result<Vec<crate::protocol::ShareListItem>, String>),
-    // Configure step
-    ConfigEditorAction(text_editor::Action),
+    SetupSharesRetry,
+    SharesFetched(Result<Vec<ShareInfo>, String>),
+    SetupSelectShare(usize),
+    SetupLogout,
+    // Setup: Review / device approval
     SetupNext,
     SetupBack,
+    RetryApproval,
+    DeviceApprovalFinished(DeviceApprovalOutcome),
     SetupConnect,
+
+    // Config error screen
+    ConfigOpenFolder,
+    ConfigRetry,
+    ConfigBackupAndSetup,
 
     // Dashboard
     Tick,
@@ -319,6 +451,7 @@ pub enum Message {
     SettingsAddRegex,
     SettingsRemoveRegex(usize),
     SettingsLogLevel(String),
+    SettingsServerUrl(String),
     SettingsRawAction(text_editor::Action),
     SettingsSave,
     SettingsDiscard,
@@ -722,9 +855,16 @@ fn share_tabs_for(d: &DashboardState) -> Vec<components::share_tabs::ShareTab> {
 
 impl FileSyncGui {
     fn init(tray: Arc<Mutex<TrayHandle>>) -> (Self, Task<Message>) {
-        let screen = match GuiConfig::load() {
-            Some(cfg) if cfg.is_complete() => Screen::Dashboard(create_dashboard(cfg)),
-            _ => Screen::Setup(SetupState::default()),
+        let config_dir = GuiConfig::config_dir();
+        let screen = match GuiConfig::load_status_from_dir(&config_dir) {
+            ConfigLoad::Valid(cfg) => Screen::Dashboard(create_dashboard(cfg)),
+            ConfigLoad::Missing => Screen::Setup(SetupState::default()),
+            ConfigLoad::Invalid { path, message, raw } => Screen::ConfigError(ConfigErrorState {
+                path,
+                message,
+                raw,
+                action_error: None,
+            }),
         };
         let (main_id, open_task) = window::open(main_window_settings());
         (
@@ -734,6 +874,7 @@ impl FileSyncGui {
                 main_window: Some(main_id),
                 settings_window: None,
                 settings_state: None,
+                config_dir,
                 exit_immediately: true,
                 exit_requested: false,
                 open_path: open_path_in_file_manager,
@@ -750,9 +891,127 @@ impl FileSyncGui {
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             // Setup messages
+            Message::ServerUrlInput(v) => {
+                if let Screen::Setup(s) = &mut self.screen {
+                    let derived_before = derive_sync_addr(&s.server_url_input);
+                    let should_autofill = s.sync_addr_input.trim().is_empty()
+                        || s.sync_addr_auto
+                        || s.sync_addr_input.trim() == derived_before;
+                    s.server_url_input = v;
+                    if should_autofill {
+                        let derived = derive_sync_addr(&s.server_url_input);
+                        s.sync_addr_input = derived;
+                        s.sync_addr_auto = !s.sync_addr_input.is_empty();
+                    }
+                    s.error = None;
+                }
+                Task::none()
+            }
+
+            Message::SyncAddrInput(v) => {
+                if let Screen::Setup(s) = &mut self.screen {
+                    s.sync_addr_input = v;
+                    s.sync_addr_auto = false;
+                    s.error = None;
+                }
+                Task::none()
+            }
+
+            Message::UsernameInput(v) => {
+                if let Screen::Setup(s) = &mut self.screen {
+                    s.username_input = v;
+                    s.login_error = None;
+                }
+                Task::none()
+            }
+
+            Message::PasswordInput(v) => {
+                if let Screen::Setup(s) = &mut self.screen {
+                    s.password_input = v;
+                    s.login_error = None;
+                }
+                Task::none()
+            }
+
+            Message::SetupLogin => {
+                let mut task = Task::none();
+                if let Screen::Setup(s) = &mut self.screen {
+                    if s.step != SetupStep::Login || s.login_pending {
+                        return Task::none();
+                    }
+                    let username = s.username_input.trim().to_string();
+                    if username.is_empty() {
+                        s.login_error = Some("Enter your username.".into());
+                        return Task::none();
+                    }
+                    if s.password_input.is_empty() {
+                        s.login_error = Some("Enter your password.".into());
+                        return Task::none();
+                    }
+                    let server_url = match validate_server_url(&s.server_url_input) {
+                        Ok(url) => url,
+                        Err(e) => {
+                            s.login_error = Some(e);
+                            return Task::none();
+                        }
+                    };
+                    let password = s.password_input.clone();
+                    s.login_pending = true;
+                    s.login_error = None;
+                    task = Task::perform(
+                        async move { api::login(&server_url, &username, &password).await },
+                        Message::LoginFinished,
+                    );
+                }
+                task
+            }
+
+            Message::LoginFinished(result) => {
+                let mut task = Task::none();
+                let server_url = match &self.screen {
+                    Screen::Setup(s) if s.step == SetupStep::Login => {
+                        s.server_url_input.trim().trim_end_matches('/').to_string()
+                    }
+                    _ => return Task::none(),
+                };
+                if let Screen::Setup(s) = &mut self.screen {
+                    if s.step != SetupStep::Login {
+                        return Task::none();
+                    }
+                    s.login_pending = false;
+                    match result {
+                        Ok(session) => {
+                            s.login_error = None;
+                            s.password_input.clear();
+                            s.signed_in_user = Some(session.username.clone());
+                            s.signed_in_display_name = session.display_name.clone();
+                            s.session_token = Some(session.token.clone());
+                            s.shares.clear();
+                            s.shares_error = None;
+                            s.selected_share = None;
+                            s.approval = DeviceApprovalState::Idle;
+                            s.fingerprint = None;
+                            s.approval_user = None;
+                            s.shares_pending = true;
+                            s.step = SetupStep::Shares;
+                            let token = session.token;
+                            task = Task::perform(
+                                async move { api::fetch_shares(&server_url, &token).await },
+                                Message::SharesFetched,
+                            );
+                        }
+                        Err(e) => {
+                            s.login_error = Some(e);
+                        }
+                    }
+                }
+                task
+            }
+
             Message::FolderInput(v) => {
                 if let Screen::Setup(s) = &mut self.screen {
                     s.folder_input = v;
+                    s.error = None;
                 }
                 Task::none()
             }
@@ -772,152 +1031,303 @@ impl FileSyncGui {
                 if let Screen::Setup(s) = &mut self.screen {
                     if let Some(p) = opt {
                         s.folder_input = p.to_string_lossy().into_owned();
+                        s.error = None;
                     }
                 }
                 Task::none()
             }
 
-            Message::ServerInput(v) => {
+            Message::SetupSharesRetry => {
+                let mut task = Task::none();
                 if let Screen::Setup(s) = &mut self.screen {
-                    s.server_input = v;
-                }
-                Task::none()
-            }
-
-            Message::ShareNameInput(v) => {
-                if let Screen::Setup(s) = &mut self.screen {
-                    s.name_input = v;
-                }
-                Task::none()
-            }
-
-            Message::FetchServerShares => {
-                let addr = match &self.screen {
-                    Screen::Setup(s) => s.server_input.trim().to_string(),
-                    _ => return Task::none(),
-                };
-                if addr.is_empty() {
-                    if let Screen::Setup(s) = &mut self.screen {
-                        s.share_list_error = Some("Enter the server address first.".into());
+                    if s.step != SetupStep::Shares {
+                        return Task::none();
                     }
-                    return Task::none();
+                    let Some(token) = s.session_token.clone() else {
+                        s.shares_error = Some("Sign in again to load shares.".into());
+                        return Task::none();
+                    };
+                    let server_url = s.server_url_input.trim().trim_end_matches('/').to_string();
+                    s.shares_pending = true;
+                    s.shares_error = None;
+                    task = Task::perform(
+                        async move { api::fetch_shares(&server_url, &token).await },
+                        Message::SharesFetched,
+                    );
                 }
-                if let Screen::Setup(s) = &mut self.screen {
-                    s.share_list_error = None;
-                }
-                Task::perform(
-                    async move { crate::gui::manager::fetch_available_shares(&addr) },
-                    Message::ServerSharesFetched,
-                )
+                task
             }
 
-            Message::ServerSharesFetched(result) => {
+            Message::SharesFetched(result) => {
                 if let Screen::Setup(s) = &mut self.screen {
+                    s.shares_pending = false;
+                    if s.step != SetupStep::Shares {
+                        return Task::none();
+                    }
                     match result {
                         Ok(list) => {
-                            s.available_shares = list.into_iter().map(|x| x.name).collect();
-                            s.share_list_error = if s.available_shares.is_empty() {
-                                Some("No shares visible for this client yet.".into())
-                            } else {
-                                None
-                            };
+                            s.shares = list;
+                            s.shares_error = None;
+                            s.selected_share = None;
                         }
                         Err(e) => {
-                            s.available_shares.clear();
-                            s.share_list_error = Some(e);
+                            s.shares.clear();
+                            s.selected_share = None;
+                            s.shares_error = Some(e);
                         }
                     }
                 }
                 Task::none()
             }
 
-            Message::ConfigEditorAction(action) => {
+            Message::SetupSelectShare(index) => {
                 if let Screen::Setup(s) = &mut self.screen {
-                    s.config_editor.perform(action);
+                    if s.step == SetupStep::Shares && index < s.shares.len() {
+                        s.selected_share = Some(index);
+                        s.error = None;
+                    }
+                }
+                Task::none()
+            }
+
+            Message::SetupLogout => {
+                if let Screen::Setup(s) = &mut self.screen {
+                    clear_setup_auth(s);
+                    s.password_input.clear();
+                    s.error = None;
+                    s.step = SetupStep::Login;
                 }
                 Task::none()
             }
 
             Message::SetupNext => {
+                let config_dir = self.config_dir.clone();
+                let mut task = Task::none();
                 if let Screen::Setup(s) = &mut self.screen {
                     match s.step {
-                        SetupStep::Folder => {
+                        SetupStep::Server => {
+                            let server_url = match validate_server_url(&s.server_url_input) {
+                                Ok(url) => url,
+                                Err(e) => {
+                                    s.error = Some(e);
+                                    return Task::none();
+                                }
+                            };
+                            let sync_addr = match validate_sync_addr(&s.sync_addr_input) {
+                                Ok(addr) => addr,
+                                Err(e) => {
+                                    s.error = Some(e);
+                                    return Task::none();
+                                }
+                            };
+                            s.server_url_input = server_url;
+                            s.sync_addr_input = sync_addr;
+                            s.error = None;
+                            clear_setup_auth(s);
+                            s.password_input.clear();
+                            s.step = SetupStep::Login;
+                        }
+                        SetupStep::Login => {}
+                        SetupStep::Shares => {
+                            if s.selected_share().is_none() {
+                                s.error = Some("Choose a share to sync.".into());
+                                return Task::none();
+                            }
+                            if s
+                                .selected_share()
+                                .map(|share| share.name.trim().is_empty())
+                                .unwrap_or(false)
+                            {
+                                s.error = Some("The selected share has no name.".into());
+                                return Task::none();
+                            }
                             if s.folder_input.trim().is_empty() {
                                 s.error = Some("Please select a sync folder.".into());
-                            } else {
-                                s.error = None;
-                                s.step = SetupStep::Server;
+                                return Task::none();
                             }
-                        }
-                        SetupStep::Server => {
-                            if s.server_input.trim().is_empty() {
-                                s.error = Some("Please enter the server address.".into());
-                            } else if s.name_input.trim().is_empty() {
-                                s.error = Some("Please enter a share name.".into());
-                            } else {
-                                s.error = None;
-                                let toml = config_toml_template(
-                                    s.folder_input.trim(),
-                                    s.server_input.trim(),
-                                    s.name_input.trim(),
-                                );
-                                s.config_editor = text_editor::Content::with_text(&toml);
-                                s.step = SetupStep::Configure;
+                            if s.session_token.is_none() {
+                                s.error = Some("Sign in again to continue.".into());
+                                return Task::none();
                             }
-                        }
-                        SetupStep::Configure => {
-                            let raw = s.config_editor.text();
-                            match toml::from_str::<GuiConfig>(&raw) {
-                                Ok(cfg) if cfg.is_complete() => {
-                                    s.parsed_config = Some(cfg);
-                                    s.error = None;
-                                    s.step = SetupStep::Review;
-                                }
-                                Ok(_) => {
-                                    s.error = Some(
-                                        "Config is incomplete — each [[shares]] entry needs name, server_addr and local.".into(),
-                                    );
-                                }
-                                Err(e) => {
-                                    s.error = Some(format!("Invalid TOML: {e}"));
-                                }
+                            s.folder_input = s.folder_input.trim().to_string();
+                            s.error = None;
+                            if s.node_id.is_empty() {
+                                s.node_id = format!("gui-{:x}", crate::timestamp_id());
                             }
+                            s.approval = DeviceApprovalState::Requesting;
+                            s.fingerprint = None;
+                            s.approval_user = None;
+                            s.step = SetupStep::Review;
+                            task = device_approval_task(config_dir, s);
                         }
                         SetupStep::Review => {}
                     }
                 }
-                Task::none()
+                task
             }
 
             Message::SetupBack => {
                 if let Screen::Setup(s) = &mut self.screen {
                     match s.step {
-                        SetupStep::Server => s.step = SetupStep::Folder,
-                        SetupStep::Configure => s.step = SetupStep::Server,
-                        SetupStep::Review => s.step = SetupStep::Configure,
-                        _ => {}
+                        SetupStep::Server => {}
+                        SetupStep::Login => {
+                            clear_setup_auth(s);
+                            s.password_input.clear();
+                            s.step = SetupStep::Server;
+                        }
+                        SetupStep::Shares => {
+                            clear_setup_auth(s);
+                            s.password_input.clear();
+                            s.step = SetupStep::Login;
+                        }
+                        SetupStep::Review => {
+                            s.approval = DeviceApprovalState::Idle;
+                            s.fingerprint = None;
+                            s.approval_user = None;
+                            s.step = SetupStep::Shares;
+                        }
                     }
                     s.error = None;
                 }
                 Task::none()
             }
 
+            Message::RetryApproval => {
+                let config_dir = self.config_dir.clone();
+                let mut task = Task::none();
+                if let Screen::Setup(s) = &mut self.screen {
+                    if s.step != SetupStep::Review {
+                        return Task::none();
+                    }
+                    if s.session_token.is_none() {
+                        s.approval = DeviceApprovalState::Unavailable(
+                            "Sign in again to request approval.".into(),
+                        );
+                        return Task::none();
+                    }
+                    if s.node_id.is_empty() {
+                        s.node_id = format!("gui-{:x}", crate::timestamp_id());
+                    }
+                    s.approval = DeviceApprovalState::Requesting;
+                    s.error = None;
+                    task = device_approval_task(config_dir, s);
+                }
+                task
+            }
+
+            Message::DeviceApprovalFinished(outcome) => {
+                if let Screen::Setup(s) = &mut self.screen {
+                    if s.step != SetupStep::Review {
+                        return Task::none();
+                    }
+                    if let Some(fingerprint) = outcome.fingerprint {
+                        s.fingerprint = Some(fingerprint);
+                    }
+                    match outcome.result {
+                        Ok(info) => {
+                            s.approval_user = info
+                                .bound_user
+                                .clone()
+                                .or_else(|| info.requested_user.clone());
+                            s.approval = match info.status {
+                                ApprovalStatus::Pending => DeviceApprovalState::Pending,
+                                ApprovalStatus::Allowed => DeviceApprovalState::Allowed,
+                                ApprovalStatus::Rejected => DeviceApprovalState::Rejected,
+                            };
+                        }
+                        Err(e) => {
+                            s.approval = DeviceApprovalState::Unavailable(e);
+                        }
+                    }
+                }
+                Task::none()
+            }
+
             Message::SetupConnect => {
+                let build_dashboard = self.build_dashboard;
+                let save_config = self.save_config;
                 let cfg = match &self.screen {
-                    Screen::Setup(s) => match s.parsed_config.clone() {
-                        Some(c) => c,
-                        None => return Task::none(),
+                    Screen::Setup(s) => match build_setup_config(s) {
+                        Ok(cfg) => cfg,
+                        Err(e) => {
+                            if let Screen::Setup(s) = &mut self.screen {
+                                s.error = Some(e);
+                            }
+                            return Task::none();
+                        }
                     },
                     _ => return Task::none(),
                 };
-                if let Err(e) = (self.save_config)(&cfg) {
+                if let Err(e) = save_config(&cfg) {
                     if let Screen::Setup(s) = &mut self.screen {
                         s.error = Some(format!("Failed to save config: {e}"));
                     }
                     return Task::none();
                 }
-                let dashboard = (self.build_dashboard)(cfg);
+                let dashboard = build_dashboard(cfg);
                 self.screen = Screen::Dashboard(dashboard);
+                Task::none()
+            }
+
+            // Config error screen
+            Message::ConfigOpenFolder => {
+                if let Screen::ConfigError(s) = &self.screen {
+                    let folder = s
+                        .path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(GuiConfig::config_dir);
+                    (self.open_path)(&folder);
+                }
+                Task::none()
+            }
+
+            Message::ConfigRetry => {
+                if !matches!(self.screen, Screen::ConfigError(_)) {
+                    return Task::none();
+                }
+                let build_dashboard = self.build_dashboard;
+                let status = GuiConfig::load_status_from_dir(&self.config_dir);
+                self.screen = match status {
+                    ConfigLoad::Missing => Screen::Setup(SetupState::default()),
+                    ConfigLoad::Valid(cfg) => Screen::Dashboard(build_dashboard(cfg)),
+                    ConfigLoad::Invalid { path, message, raw } => {
+                        Screen::ConfigError(ConfigErrorState {
+                            path,
+                            message,
+                            raw,
+                            action_error: None,
+                        })
+                    }
+                };
+                Task::none()
+            }
+
+            Message::ConfigBackupAndSetup => {
+                let dir = match &self.screen {
+                    Screen::ConfigError(s) => s
+                        .path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| self.config_dir.clone()),
+                    _ => return Task::none(),
+                };
+                match GuiConfig::backup_config_file(&dir) {
+                    Ok(path) => {
+                        log::info!(
+                            "gui: backed up config to {}; starting setup",
+                            path.display()
+                        );
+                        self.screen = Screen::Setup(SetupState::default());
+                    }
+                    Err(e) => {
+                        if let Screen::ConfigError(s) = &mut self.screen {
+                            s.action_error = Some(format!("Could not back up config: {e}"));
+                        }
+                    }
+                }
                 Task::none()
             }
 
@@ -1079,6 +1489,13 @@ impl FileSyncGui {
             Message::SettingsLogLevel(level) => {
                 if let Some(s) = &mut self.settings_state {
                     s.config.log_level = Some(level);
+                    settings_form_changed(s);
+                }
+                Task::none()
+            }
+            Message::SettingsServerUrl(value) => {
+                if let Some(s) = &mut self.settings_state {
+                    s.config.server_url = value;
                     settings_form_changed(s);
                 }
                 Task::none()
@@ -1471,7 +1888,7 @@ impl FileSyncGui {
         }
         let current = match &self.screen {
             Screen::Dashboard(d) => d.config.clone(),
-            Screen::Setup(_) => return Task::none(),
+            Screen::Setup(_) | Screen::ConfigError(_) => return Task::none(),
         };
         let loaded_raw = (self.load_raw_config)();
         let state = settings_state_from(current, loaded_raw);
@@ -1612,6 +2029,7 @@ impl FileSyncGui {
             match &self.screen {
                 Screen::Setup(s) => view_setup(s),
                 Screen::Dashboard(d) => view_dashboard(d),
+                Screen::ConfigError(s) => view_config_error(s),
             }
         } else {
             placeholder_view("")
@@ -1642,9 +2060,9 @@ fn kicker_label(label: &'static str) -> Element<'static, Message> {
 
 fn view_setup(s: &SetupState) -> Element<'_, Message> {
     let step_num = match s.step {
-        SetupStep::Folder => 1u8,
-        SetupStep::Server => 2,
-        SetupStep::Configure => 3,
+        SetupStep::Server => 1u8,
+        SetupStep::Login => 2,
+        SetupStep::Shares => 3,
         SetupStep::Review => 4,
     };
 
@@ -1664,9 +2082,9 @@ fn view_setup(s: &SetupState) -> Element<'_, Message> {
     .spacing(0);
 
     let body: Element<Message> = match s.step {
-        SetupStep::Folder => view_setup_folder(s),
         SetupStep::Server => view_setup_server(s),
-        SetupStep::Configure => view_setup_configure(s),
+        SetupStep::Login => view_setup_login(s),
+        SetupStep::Shares => view_setup_shares(s),
         SetupStep::Review => view_setup_review(s),
     };
 
@@ -1722,13 +2140,356 @@ fn setup_field_input<'a>(
         .into()
 }
 
-fn view_setup_folder(s: &SetupState) -> Element<'_, Message> {
+fn view_setup_server(s: &SetupState) -> Element<'_, Message> {
+    let sync_hint = if s.sync_addr_auto && !s.sync_addr_input.is_empty() {
+        "Auto-filled from the Server URL host with :7878. Edit it if your FileSync server uses another port."
+    } else {
+        "FileSync sync address (host:port). Auto-fills from the Server URL host as :7878."
+    };
+    let mut inner = column![
+        text("Server Connection")
+            .size(17)
+            .font(components::semibold_font())
+            .color(theme::TEXT_PRIMARY),
+        vspace(6),
+        text("Enter the ByteHive server's web address and the FileSync sync address.")
+            .size(12.5)
+            .color(theme::TEXT_SECONDARY),
+        vspace(18),
+        kicker_label("SERVER URL (HTTP)"),
+        vspace(6),
+        text_input("http://192.168.1.10:9000", &s.server_url_input)
+            .on_input(Message::ServerUrlInput)
+            .on_submit(Message::SetupNext)
+            .padding(iced::Padding::from([7, 9]))
+            .size(12.5)
+            .font(Font::MONOSPACE)
+            .style(theme::text_input),
+        vspace(4),
+        text("Web address used for sign-in and share discovery.")
+            .size(11)
+            .color(theme::TEXT_MUTED),
+        vspace(14),
+        kicker_label("SYNC ADDRESS (HOST:PORT)"),
+        vspace(6),
+        text_input("192.168.1.10:7878", &s.sync_addr_input)
+            .on_input(Message::SyncAddrInput)
+            .on_submit(Message::SetupNext)
+            .padding(iced::Padding::from([7, 9]))
+            .size(12.5)
+            .font(Font::MONOSPACE)
+            .style(theme::text_input),
+        vspace(4),
+        text(sync_hint).size(11).color(theme::TEXT_MUTED),
+    ]
+    .spacing(0);
+
+    if let Some(e) = &s.error {
+        inner = inner
+            .push(vspace(10))
+            .push(text(e.as_str()).size(12).style(theme::red_text));
+    }
+    inner = inner.push(vspace(22)).push(row![
+        hspace_fill(),
+        button(
+            text("Next \u{2192}")
+                .size(12)
+                .font(components::semibold_font()),
+        )
+        .on_press(Message::SetupNext)
+        .padding(iced::Padding::from([7, 18]))
+        .style(theme::btn_primary),
+    ]);
+    setup_card(inner.into())
+}
+
+fn view_setup_login(s: &SetupState) -> Element<'_, Message> {
+    let username_input = text_input("Username", &s.username_input)
+        .on_input(Message::UsernameInput)
+        .on_submit(Message::SetupLogin)
+        .padding(iced::Padding::from([7, 9]))
+        .size(12.5)
+        .font(Font::MONOSPACE)
+        .style(theme::text_input);
+    let password_input = text_input("Password", &s.password_input)
+        .on_input(Message::PasswordInput)
+        .on_submit(Message::SetupLogin)
+        .secure(true)
+        .padding(iced::Padding::from([7, 9]))
+        .size(12.5)
+        .font(Font::MONOSPACE)
+        .style(theme::text_input);
+
+    let mut sign_in = button(
+        text(if s.login_pending {
+            "Signing in\u{2026}"
+        } else {
+            "Sign in"
+        })
+        .size(12)
+        .font(components::semibold_font()),
+    )
+    .padding(iced::Padding::from([7, 18]))
+    .style(theme::btn_primary);
+    if !s.login_pending {
+        sign_in = sign_in.on_press(Message::SetupLogin);
+    }
+
+    let mut inner = column![
+        text("Sign In")
+            .size(17)
+            .font(components::semibold_font())
+            .color(theme::TEXT_PRIMARY),
+        vspace(6),
+        text("Sign in with your ByteHive account to see the shares assigned to you.")
+            .size(12.5)
+            .color(theme::TEXT_SECONDARY),
+        vspace(8),
+        text(format!("Server: {}", s.server_url_input.trim()))
+            .size(11)
+            .font(Font::MONOSPACE)
+            .color(theme::TEXT_MUTED),
+        vspace(18),
+        kicker_label("USERNAME"),
+        vspace(6),
+        username_input,
+        vspace(12),
+        kicker_label("PASSWORD"),
+        vspace(6),
+        password_input,
+    ]
+    .spacing(0);
+
+    if let Some(err) = &s.login_error {
+        inner = inner
+            .push(vspace(10))
+            .push(text(err.as_str()).size(12).style(theme::red_text));
+    }
+    inner = inner.push(vspace(22)).push(row![
+        button(
+            text("\u{2190} Back to Server")
+                .size(12)
+                .font(components::medium_font()),
+        )
+        .on_press(Message::SetupBack)
+        .padding(iced::Padding::from([7, 14]))
+        .style(theme::btn_ghost),
+        hspace_fill(),
+        sign_in,
+    ]);
+    setup_card(inner.into())
+}
+
+fn share_option_style(
+    selected: bool,
+) -> impl Fn(&Theme, iced::widget::button::Status) -> iced::widget::button::Style {
+    move |_theme, status| {
+        let (background, border_color, text_color) = if selected {
+            (
+                theme::ACCENT_WASH,
+                theme::ACCENT_LINE,
+                theme::TEXT_PRIMARY,
+            )
+        } else {
+            match status {
+                iced::widget::button::Status::Hovered => (
+                    theme::OVERLAY_HOVER,
+                    theme::LINE_HOVER,
+                    theme::TEXT_PRIMARY,
+                ),
+                iced::widget::button::Status::Pressed => (
+                    theme::OVERLAY_PRESSED,
+                    theme::LINE_HOVER,
+                    theme::TEXT_PRIMARY,
+                ),
+                _ => (Color::TRANSPARENT, theme::BORDER, theme::TEXT_PRIMARY),
+            }
+        };
+        iced::widget::button::Style {
+            background: Some(Background::Color(background)),
+            text_color,
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: theme::RADIUS.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+fn view_setup_shares(s: &SetupState) -> Element<'_, Message> {
+    let mut inner = column![
+        text("Choose a Share")
+            .size(17)
+            .font(components::semibold_font())
+            .color(theme::TEXT_PRIMARY),
+        vspace(6),
+        text("Pick the share to sync and choose the local folder to sync it with.")
+            .size(12.5)
+            .color(theme::TEXT_SECONDARY),
+        vspace(18),
+    ]
+    .spacing(0);
+
+    if s.shares_pending {
+        inner = inner.push(
+            text("Loading shares\u{2026}")
+                .size(12.5)
+                .color(theme::TEXT_SECONDARY),
+        );
+        if let Some(e) = &s.error {
+            inner = inner
+                .push(vspace(10))
+                .push(text(e.as_str()).size(12).style(theme::red_text));
+        }
+        inner = inner.push(vspace(22)).push(row![
+            button(
+                text("\u{2190} Back")
+                    .size(12)
+                    .font(components::medium_font()),
+            )
+            .on_press(Message::SetupBack)
+            .padding(iced::Padding::from([7, 14]))
+            .style(theme::btn_ghost),
+            hspace(8),
+            button(
+                text("Log out")
+                    .size(12)
+                    .font(components::medium_font()),
+            )
+            .on_press(Message::SetupLogout)
+            .padding(iced::Padding::from([7, 14]))
+            .style(theme::btn_ghost),
+        ]);
+        return setup_card(inner.into());
+    }
+
+    if let Some(err) = &s.shares_error {
+        inner = inner.push(text(err.as_str()).size(12.5).style(theme::red_text));
+        if let Some(e) = &s.error {
+            inner = inner
+                .push(vspace(10))
+                .push(text(e.as_str()).size(12).style(theme::red_text));
+        }
+        inner = inner.push(vspace(14)).push(row![
+            button(
+                text("Retry")
+                    .size(12)
+                    .font(components::medium_font()),
+            )
+            .on_press(Message::SetupSharesRetry)
+            .padding(iced::Padding::from([6, 13]))
+            .style(theme::btn_ghost),
+            hspace(8),
+            button(
+                text("\u{2190} Back")
+                    .size(12)
+                    .font(components::medium_font()),
+            )
+            .on_press(Message::SetupBack)
+            .padding(iced::Padding::from([6, 13]))
+            .style(theme::btn_ghost),
+            hspace(8),
+            button(
+                text("Log out")
+                    .size(12)
+                    .font(components::medium_font()),
+            )
+            .on_press(Message::SetupLogout)
+            .padding(iced::Padding::from([6, 13]))
+            .style(theme::btn_ghost),
+        ]);
+        return setup_card(inner.into());
+    }
+
+    if s.shares.is_empty() {
+        inner = inner.push(
+            text(
+                "No shares are assigned to this account yet. Ask an administrator or the share owner to grant access, then retry.",
+            )
+            .size(12.5)
+            .color(theme::TEXT_SECONDARY),
+        );
+        if let Some(e) = &s.error {
+            inner = inner
+                .push(vspace(10))
+                .push(text(e.as_str()).size(12).style(theme::red_text));
+        }
+        inner = inner.push(vspace(14)).push(row![
+            button(
+                text("Retry")
+                    .size(12)
+                    .font(components::medium_font()),
+            )
+            .on_press(Message::SetupSharesRetry)
+            .padding(iced::Padding::from([6, 13]))
+            .style(theme::btn_ghost),
+            hspace(8),
+            button(
+                text("\u{2190} Back")
+                    .size(12)
+                    .font(components::medium_font()),
+            )
+            .on_press(Message::SetupBack)
+            .padding(iced::Padding::from([6, 13]))
+            .style(theme::btn_ghost),
+            hspace(8),
+            button(
+                text("Log out")
+                    .size(12)
+                    .font(components::medium_font()),
+            )
+            .on_press(Message::SetupLogout)
+            .padding(iced::Padding::from([6, 13]))
+            .style(theme::btn_ghost),
+        ]);
+        return setup_card(inner.into());
+    }
+
+    inner = inner
+        .push(kicker_label("VISIBLE SHARES"))
+        .push(vspace(6));
+    for (index, share) in s.shares.iter().enumerate() {
+        let selected = s.selected_share == Some(index);
+        let owner = if share.owner.trim().is_empty() {
+            "unknown"
+        } else {
+            share.owner.trim()
+        };
+        let role = if share.role.trim().is_empty() {
+            "unknown"
+        } else {
+            share.role.trim()
+        };
+        let label = column![
+            text(share.name.as_str())
+                .size(13)
+                .font(if selected {
+                    components::semibold_font()
+                } else {
+                    components::medium_font()
+                })
+                .color(theme::TEXT_PRIMARY),
+            vspace(3),
+            text(format!("owner: {owner}  \u{00b7}  role: {role}"))
+                .size(11.5)
+                .color(theme::TEXT_SECONDARY),
+        ]
+        .spacing(0);
+        inner = inner
+            .push(
+                button(label)
+                    .on_press(Message::SetupSelectShare(index))
+                    .padding(iced::Padding::from([8, 12]))
+                    .width(Length::Fill)
+                    .style(share_option_style(selected)),
+            )
+            .push(vspace(6));
+    }
+
     let input_row = row![
-        setup_field_input(
-            "/home/user/syncfolder",
-            &s.folder_input,
-            Message::FolderInput,
-        ),
+        setup_field_input("/home/user/syncfolder", &s.folder_input, Message::FolderInput),
         hspace(8),
         button(text("Browse").size(12).font(components::medium_font()),)
             .on_press(Message::PickFolder)
@@ -1738,110 +2499,19 @@ fn view_setup_folder(s: &SetupState) -> Element<'_, Message> {
     .align_y(Alignment::Center)
     .width(Length::Fill);
 
-    let mut inner = column![
-        text("Sync Folder")
-            .size(17)
-            .font(components::semibold_font())
-            .color(theme::TEXT_PRIMARY),
-        vspace(6),
-        text("Choose the local folder to synchronise with the server.")
-            .size(12.5)
-            .color(theme::TEXT_SECONDARY),
-        vspace(18),
-        kicker_label("FOLDER PATH"),
-        vspace(6),
-        input_row,
-    ]
-    .spacing(0);
+    inner = inner
+        .push(vspace(10))
+        .push(kicker_label("LOCAL FOLDER"))
+        .push(vspace(6))
+        .push(input_row);
 
-    if let Some(e) = &s.error {
-        inner = inner
-            .push(vspace(10))
-            .push(text(e.as_str()).size(12).style(theme::red_text));
-    }
-    inner = inner.push(vspace(22)).push(row![
-        hspace_fill(),
-        button(
-            text("Next \u{2192}")
-                .size(12)
-                .font(components::semibold_font()),
-        )
-        .on_press(Message::SetupNext)
-        .padding(iced::Padding::from([7, 18]))
-        .style(theme::btn_primary),
-    ]);
-    setup_card(inner.into())
-}
-
-fn view_setup_server(s: &SetupState) -> Element<'_, Message> {
-    let inner = column![
-        text("Server Connection")
-            .size(17)
-            .font(components::semibold_font())
-            .color(theme::TEXT_PRIMARY),
-        vspace(6),
-        text("Enter the server address and the share name to sync.")
-            .size(12.5)
-            .color(theme::TEXT_SECONDARY),
-        vspace(18),
-        kicker_label("SERVER ADDRESS (HOST:PORT)"),
-        vspace(6),
-        text_input("192.168.1.10:7878", &s.server_input)
-            .on_input(Message::ServerInput)
-            .on_submit(Message::SetupNext)
-            .padding(iced::Padding::from([7, 9]))
-            .size(12.5)
-            .font(Font::MONOSPACE)
-            .style(theme::text_input),
-        vspace(12),
-        kicker_label("SHARE NAME"),
-        vspace(6),
-        text_input("default", &s.name_input)
-            .on_input(Message::ShareNameInput)
-            .on_submit(Message::SetupNext)
-            .padding(iced::Padding::from([7, 9]))
-            .size(12.5)
-            .font(Font::MONOSPACE)
-            .style(theme::text_input),
-        vspace(10),
-        row![
-            button(text("List shares").size(12).font(components::medium_font()),)
-                .on_press(Message::FetchServerShares)
-                .padding(iced::Padding::from([5, 11]))
-                .style(theme::btn_ghost),
-            hspace(10),
-            text(
-                s.available_shares
-                    .iter()
-                    .map(|n| n.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-            .size(11.5)
-            .color(theme::TEXT_SECONDARY),
-        ]
-        .align_y(Alignment::Center),
-    ]
-    .spacing(0);
-    let mut inner = inner;
-    for name in s.available_shares.clone() {
-        inner = inner.push(vspace(4)).push(
-            button(
-                text(format!("Use {name}"))
-                    .size(11.5)
-                    .font(components::medium_font()),
-            )
-            .on_press(Message::ShareNameInput(name))
-            .padding(iced::Padding::from([4, 9]))
-            .style(theme::btn_ghost),
+    if let Some(share) = s.selected_share() {
+        inner = inner.push(vspace(6)).push(
+            text(format!("Share name: {}", share.name.trim()))
+                .size(11)
+                .color(theme::TEXT_MUTED),
         );
     }
-    if let Some(err) = &s.share_list_error {
-        inner = inner
-            .push(vspace(8))
-            .push(text(err.as_str()).size(11.5).style(theme::red_text));
-    }
-
     if let Some(e) = &s.error {
         inner = inner
             .push(vspace(10))
@@ -1856,59 +2526,13 @@ fn view_setup_server(s: &SetupState) -> Element<'_, Message> {
         .on_press(Message::SetupBack)
         .padding(iced::Padding::from([7, 14]))
         .style(theme::btn_ghost),
-        hspace_fill(),
+        hspace(8),
         button(
-            text("Next \u{2192}")
-                .size(12)
-                .font(components::semibold_font()),
-        )
-        .on_press(Message::SetupNext)
-        .padding(iced::Padding::from([7, 18]))
-        .style(theme::btn_primary),
-    ]);
-    setup_card(inner.into())
-}
-
-fn view_setup_configure(s: &SetupState) -> Element<'_, Message> {
-    let editor = text_editor(&s.config_editor)
-        .on_action(Message::ConfigEditorAction)
-        .font(Font::MONOSPACE)
-        .size(12)
-        .padding(10)
-        .height(Length::Fill)
-        .style(theme::text_editor);
-
-    let mut content = column![
-        text("Configure Settings")
-            .size(17)
-            .font(components::semibold_font())
-            .color(theme::TEXT_PRIMARY),
-        vspace(6),
-        text(
-            "Edit the full configuration that will be saved to disk. \
-             The TOML is pre-filled from your earlier inputs — \
-             adjust exclusions, log level, or any other field before continuing."
-        )
-        .size(12.5)
-        .color(theme::TEXT_SECONDARY),
-        vspace(14),
-        editor,
-    ]
-    .spacing(0)
-    .height(Length::Fill);
-
-    if let Some(e) = &s.error {
-        content = content
-            .push(vspace(8))
-            .push(text(e.as_str()).size(12).style(theme::red_text));
-    }
-    content = content.push(vspace(14)).push(row![
-        button(
-            text("\u{2190} Back")
+            text("Log out")
                 .size(12)
                 .font(components::medium_font()),
         )
-        .on_press(Message::SetupBack)
+        .on_press(Message::SetupLogout)
         .padding(iced::Padding::from([7, 14]))
         .style(theme::btn_ghost),
         hspace_fill(),
@@ -1921,37 +2545,81 @@ fn view_setup_configure(s: &SetupState) -> Element<'_, Message> {
         .padding(iced::Padding::from([7, 18]))
         .style(theme::btn_primary),
     ]);
-
-    container(content)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(20)
-        .style(theme::panel)
-        .into()
+    setup_card(inner.into())
 }
 
 fn view_setup_review(s: &SetupState) -> Element<'_, Message> {
-    // Read the validated config produced by the Configure step.
-    let cfg = match &s.parsed_config {
-        Some(c) => c,
-        None => return text("No configuration available.").into(),
+    let share_name = s
+        .selected_share()
+        .map(|share| share.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "\u{2014}".to_string());
+    let share_owner = s
+        .selected_share()
+        .map(|share| share.owner.trim().to_string())
+        .filter(|owner| !owner.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let share_role = s
+        .selected_share()
+        .map(|share| share.role.trim().to_string())
+        .filter(|role| !role.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let signed_in = match (&s.signed_in_user, &s.signed_in_display_name) {
+        (Some(user), Some(display))
+            if !display.trim().is_empty() && display.trim() != user.trim() =>
+        {
+            format!("{user} ({})", display.trim())
+        }
+        (Some(user), _) => user.clone(),
+        _ => "\u{2014}".to_string(),
     };
-
-    let excl_glob = if cfg.exclude_patterns.is_empty() {
-        "None".to_string()
-    } else {
-        cfg.exclude_patterns.join(", ")
+    let fingerprint = match &s.fingerprint {
+        Some(fingerprint) => fingerprint.clone(),
+        None => match &s.approval {
+            DeviceApprovalState::Idle | DeviceApprovalState::Requesting => {
+                "Preparing\u{2026}".to_string()
+            }
+            _ => "Unavailable".to_string(),
+        },
     };
-    let excl_regex = if cfg.exclude_regex.is_empty() {
-        "None".to_string()
-    } else {
-        cfg.exclude_regex.join(", ")
+    let approval_user = s
+        .approval_user
+        .clone()
+        .or_else(|| s.signed_in_user.clone())
+        .unwrap_or_else(|| "this account".to_string());
+    let approval_el: Element<'_, Message> = match &s.approval {
+        DeviceApprovalState::Idle | DeviceApprovalState::Requesting => {
+            text("Requesting device approval\u{2026}")
+                .size(12)
+                .color(theme::TEXT_SECONDARY)
+                .into()
+        }
+        DeviceApprovalState::Pending => text(format!(
+            "Waiting for an administrator to approve this client for {approval_user}. You can connect now; sync will retry after approval."
+        ))
+        .size(12)
+        .style(theme::yellow_text)
+        .into(),
+        DeviceApprovalState::Allowed => text(format!(
+            "This device is approved for {approval_user}. You can connect now."
+        ))
+        .size(12)
+        .style(theme::green_text)
+        .into(),
+        DeviceApprovalState::Rejected => text(
+            "This device was rejected by an administrator. Ask them to approve it, then retry.",
+        )
+        .size(12)
+        .style(theme::red_text)
+        .into(),
+        DeviceApprovalState::Unavailable(error) => text(format!(
+            "Approval request failed: {}. You can connect now; sync will retry after approval.",
+            error.trim_end_matches('.')
+        ))
+        .size(12)
+        .style(theme::yellow_text)
+        .into(),
     };
-    let log_level = cfg
-        .log_level
-        .as_deref()
-        .unwrap_or("info (default)")
-        .to_string();
 
     let mut inner = column![
         text("Review & Connect")
@@ -1959,26 +2627,34 @@ fn view_setup_review(s: &SetupState) -> Element<'_, Message> {
             .font(components::semibold_font())
             .color(theme::TEXT_PRIMARY),
         vspace(6),
-        text("Confirm your settings before connecting.")
+        text("Confirm your settings and device approval before connecting.")
             .size(12.5)
             .color(theme::TEXT_SECONDARY),
         vspace(18),
         review_row(
-            "SHARES",
-            cfg.shares
-                .iter()
-                .map(|s| format!("{} → {} ({})", s.name, s.server_addr, s.local.display()))
-                .collect::<Vec<_>>()
-                .join("; "),
+            "SERVER URL",
+            s.server_url_input.trim().trim_end_matches('/').to_string(),
         ),
         vspace(8),
-        review_row("GLOB EXCLUSIONS", excl_glob),
+        review_row("SYNC ADDRESS", s.sync_addr_input.trim().to_string()),
         vspace(8),
-        review_row("REGEX EXCLUSIONS", excl_regex),
+        review_row("SIGNED IN AS", signed_in),
         vspace(8),
-        review_row("LOG LEVEL", log_level),
+        review_row("SHARE", share_name),
+        vspace(8),
+        review_row("SHARE OWNER", share_owner),
+        vspace(8),
+        review_row("SHARE ROLE", share_role),
+        vspace(8),
+        review_row("LOCAL FOLDER", s.folder_input.trim().to_string()),
         vspace(14),
         thin_rule(),
+        vspace(12),
+        kicker_label("DEVICE APPROVAL"),
+        vspace(8),
+        review_row("FINGERPRINT", fingerprint),
+        vspace(8),
+        approval_el,
     ]
     .spacing(0);
 
@@ -1997,12 +2673,125 @@ fn view_setup_review(s: &SetupState) -> Element<'_, Message> {
         .padding(iced::Padding::from([7, 14]))
         .style(theme::btn_ghost),
         hspace_fill(),
+        button(
+            text("Retry approval request")
+                .size(12)
+                .font(components::medium_font()),
+        )
+        .on_press(Message::RetryApproval)
+        .padding(iced::Padding::from([7, 14]))
+        .style(theme::btn_ghost),
+        hspace(8),
         button(text("Connect").size(12).font(components::semibold_font()),)
             .on_press(Message::SetupConnect)
             .padding(iced::Padding::from([7, 22]))
             .style(theme::btn_primary),
     ]);
     setup_card(inner.into())
+}
+
+fn view_config_error(s: &ConfigErrorState) -> Element<'_, Message> {
+    let header = column![
+        text("ByteHive FileSync")
+            .size(22)
+            .font(components::semibold_font())
+            .color(theme::TEXT_PRIMARY),
+        vspace(4),
+        text("Configuration Error")
+            .size(11.5)
+            .font(components::mono_medium_font())
+            .color(theme::TEXT_MUTED),
+    ]
+    .spacing(0);
+
+    let mut card = column![
+        text("Config file could not be loaded")
+            .size(17)
+            .font(components::semibold_font())
+            .color(theme::TEXT_PRIMARY),
+        vspace(6),
+        text(
+            "Your configuration was left untouched. Fix the file and retry, or back it up before starting setup."
+        )
+        .size(12.5)
+        .color(theme::TEXT_SECONDARY),
+        vspace(18),
+        kicker_label("CONFIG FILE"),
+        vspace(6),
+        text(s.path.display().to_string())
+            .size(12)
+            .font(Font::MONOSPACE)
+            .color(theme::TEXT_PRIMARY),
+        vspace(12),
+        kicker_label("ERROR"),
+        vspace(6),
+        text(s.message.as_str()).size(12).style(theme::red_text),
+    ]
+    .spacing(0);
+
+    if !s.raw.is_empty() {
+        let raw_preview: String = s.raw.chars().take(4000).collect();
+        card = card
+            .push(vspace(12))
+            .push(kicker_label("FILE CONTENTS (UNCHANGED)"))
+            .push(vspace(6))
+            .push(
+                container(scrollable(
+                    text(raw_preview)
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(theme::TEXT_SECONDARY),
+                ))
+                .width(Length::Fill)
+                .height(Length::Fixed(160.0))
+                .padding(10)
+                .style(theme::inset_panel),
+            );
+    }
+    if let Some(err) = &s.action_error {
+        card = card
+            .push(vspace(10))
+            .push(text(err.as_str()).size(12).style(theme::red_text));
+    }
+    card = card.push(vspace(22)).push(row![
+        button(
+            text("Open config folder")
+                .size(12)
+                .font(components::medium_font()),
+        )
+        .on_press(Message::ConfigOpenFolder)
+        .padding(iced::Padding::from([7, 14]))
+        .style(theme::btn_ghost),
+        hspace_fill(),
+        button(
+            text("Retry")
+                .size(12)
+                .font(components::medium_font()),
+        )
+        .on_press(Message::ConfigRetry)
+        .padding(iced::Padding::from([7, 14]))
+        .style(theme::btn_ghost),
+        hspace(8),
+        button(
+            text("Back up & start setup")
+                .size(12)
+                .font(components::semibold_font()),
+        )
+        .on_press(Message::ConfigBackupAndSetup)
+        .padding(iced::Padding::from([7, 16]))
+        .style(theme::btn_primary),
+    ]);
+
+    let content = column![header, vspace(20), setup_card(card.into())].spacing(0);
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(32)
+        .style(|_: &Theme| container::Style {
+            background: Some(Background::Color(theme::BG_PRIMARY)),
+            ..Default::default()
+        })
+        .into()
 }
 
 fn view_dashboard(d: &DashboardState) -> Element<'_, Message> {
@@ -2152,6 +2941,24 @@ fn settings_level_button(level: &'static str, active: bool) -> Element<'static, 
     })
     .padding(iced::Padding::from([5, 10]))
     .into()
+}
+
+fn settings_server_section(s: &SettingsState) -> Element<'static, Message> {
+    let mut items: Vec<Element<'static, Message>> = Vec::new();
+    items.push(settings_section_head(
+        "SERVER",
+        Some("Web address used for sign-in and share discovery"),
+    ));
+    items.push(Space::new().height(8).into());
+    items.push(setting_row(
+        "SERVER URL",
+        settings_input(
+            "http://192.168.1.10:9000",
+            &s.config.server_url,
+            Message::SettingsServerUrl,
+        ),
+    ));
+    column(items).spacing(0).width(Length::Fill).into()
 }
 
 fn settings_shares_section(s: &SettingsState) -> Element<'static, Message> {
@@ -2339,6 +3146,7 @@ fn settings_log_section(s: &SettingsState) -> Element<'static, Message> {
 
 fn settings_form(s: &SettingsState) -> Element<'static, Message> {
     column![
+        settings_server_section(s),
         settings_shares_section(s),
         settings_patterns_section(s),
         settings_regex_section(s),
@@ -2686,63 +3494,6 @@ fn scan_dir_recursive(dir: &std::path::Path, next_id: &mut usize) -> Vec<FileNod
         }
     }
     nodes
-}
-
-/// Escapes a bare string value for embedding inside a TOML double-quoted string.
-fn toml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Generates the pre-filled, commented TOML template shown in the Configure step.
-fn config_toml_template(folder: &str, server: &str, name: &str) -> String {
-    format!(
-        r#"# ByteHive FileSync — client configuration
-# Edit any value below, then click Next to validate and continue.
-
-[[shares]]
-name        = "{name}"
-server_addr = "{server}"
-local       = "{folder}"
-share_id    = ""
-adopt       = false
-
-# ── Exclusions ──────────────────────────────────────────────────────────────
-# Glob patterns — files and folders matching these will be skipped during sync.
-# Each pattern is matched against the relative path inside the sync root.
-# Segments: *  matches anything within one path segment.
-#           ** matches across directory boundaries.
-# Examples: "*.tmp", "node_modules", "build/**", ".git", "**/.DS_Store"
-exclude_patterns = []
-
-# Raw regular expressions for more precise exclusion rules.
-# Matched against the forward-slash-separated relative path.
-# Examples: "\\.pyc$", "^\\.DS_Store$", "^__pycache__"
-exclude_regex = []
-
-# ── Advanced ───────────────────────────────────────────────────────────────
-# Minimum log verbosity.  One of: "error", "warn", "info", "debug", "trace"
-# log_level = "info"
-"#,
-        server = toml_escape(server),
-        folder = toml_escape(folder),
-        name = toml_escape(name),
-    )
 }
 
 fn setup_card(content: Element<Message>) -> Element<Message> {

@@ -1,4 +1,5 @@
 pub mod app;
+pub mod audit;
 pub mod auth;
 pub mod bus;
 pub mod config;
@@ -7,6 +8,7 @@ pub mod crypto;
 pub mod error;
 pub mod html;
 pub mod http;
+pub mod log_query;
 pub mod logging;
 pub mod registry;
 pub mod safefs;

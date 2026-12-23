@@ -831,7 +831,7 @@ async fn test_delete_user_and_group_cascade_shares_and_publish_event() {
         })
         .unwrap();
     let shares = ShareStore::from_config(&config, None);
-    let user_deleted_rx = bus.sub("core.user_deleted");
+    let user_deleted_rx = bus.sub("core.user.deleted");
     let registry = AppRegistry::new(
         bus.clone(),
         config,
@@ -877,9 +877,10 @@ async fn test_delete_user_and_group_cascade_shares_and_publish_event() {
         .all(|g| g.principal_type != "user"));
     let msg = user_deleted_rx
         .recv_timeout(Duration::from_secs(2))
-        .expect("core.user_deleted event");
-    assert_eq!(msg.topic, "core.user_deleted");
+        .expect("core.user.deleted event");
+    assert_eq!(msg.topic, "core.user.deleted");
     assert_eq!(msg.payload["username"], "alice");
+    assert_eq!(msg.payload["actor"], "admin");
 
     let resp = client
         .delete(server.get_url("/api/core/groups/team"))

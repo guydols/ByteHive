@@ -1,5 +1,5 @@
-//! KnownClient.bound_user: approval bind, list/response shape, persistence,
-//! validation and clear-on-user-delete helper.
+//! KnownClient.bound_user / requested_user: approval bind, list/response
+//! shape, persistence, validation and clear-on-user-delete helper.
 
 use bytehive_core::app::{App, AppContext};
 use bytehive_core::bus::{BusMessage, MessageBus};
@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const FP: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+const FP2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const NODE: &str = "gui-bind";
 
 fn admin() -> Option<AuthContext> {
@@ -122,6 +123,68 @@ fn known_client_bound_user_roundtrip_persist_and_clear() {
 }
 
 #[test]
+fn known_client_requested_user_roundtrip_insert_and_pipeline_helpers() {
+    let dir = tmp_dir("requested");
+    let path = dir.join("config.toml");
+    let mut kc = KnownClients::load_from_config(&path);
+    assert!(kc.upsert_pending(NODE, FP, "10.0.0.7:4000"));
+    assert_eq!(kc.get(FP).unwrap().requested_user, None);
+
+    // Inserting a request for an existing fingerprint is a no-op.
+    assert!(!kc.insert_pending_request("other", FP, Some("bob".into())));
+    assert_eq!(kc.get(FP).unwrap().node_id, NODE);
+    assert_eq!(kc.get(FP).unwrap().requested_user, None);
+
+    // New request inserts a Pending client with requested_user.
+    assert!(kc.insert_pending_request("node-req", FP2, Some("  carol  ".into())));
+    let c = kc.get(FP2).unwrap();
+    assert_eq!(c.status, ClientStatus::Pending);
+    assert_eq!(c.node_id, "node-req");
+    assert_eq!(c.label, "");
+    assert_eq!(c.addr, "");
+    assert_eq!(c.bound_user, None);
+    assert_eq!(c.requested_user.as_deref(), Some("carol"));
+    assert!(c.first_seen_ms > 0);
+    assert!(c.last_seen_ms >= c.first_seen_ms);
+
+    // set_requested_user updates an existing Pending client and persists.
+    assert!(kc.set_requested_user(FP2, Some("dave".into())));
+    let reloaded = KnownClients::load_from_config(&path);
+    assert_eq!(
+        reloaded.get(FP2).unwrap().requested_user.as_deref(),
+        Some("dave")
+    );
+
+    // Existing requested_user survives a re-handshake upsert.
+    assert!(!kc.upsert_pending("node-req", FP2, "10.0.0.8:1"));
+    assert_eq!(kc.get(FP2).unwrap().requested_user.as_deref(), Some("dave"));
+
+    // Non-pending records are not changed by set_requested_user.
+    assert!(kc.set_status(FP2, ClientStatus::Allowed));
+    assert!(!kc.set_requested_user(FP2, Some("eve".into())));
+    assert_eq!(kc.get(FP2).unwrap().requested_user.as_deref(), Some("dave"));
+    assert!(!kc.set_requested_user("missing", Some("eve".into())));
+
+    // Legacy record without requested_user loads as None.
+    let legacy_cfg = dir.join("legacy.toml");
+    std::fs::write(
+        &legacy_cfg,
+        format!(
+            "[[filesync_known_clients]]\nnode_id = \"n\"\nfingerprint = \"{FP}\"\n\
+             status = \"pending\"\nfirst_seen_ms = 1\nlast_seen_ms = 2\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        KnownClients::load_from_config(&legacy_cfg)
+            .get(FP)
+            .unwrap()
+            .requested_user,
+        None
+    );
+}
+
+#[test]
 fn approve_accepts_optional_bound_user_and_list_includes_it() {
     let (_dir, cfg) = server_fixture("approve");
     let app = start_app(&cfg);
@@ -211,6 +274,120 @@ fn approve_accepts_optional_bound_user_and_list_includes_it() {
 }
 
 #[test]
+fn approve_omitted_bound_user_defaults_to_requested_user() {
+    let (_dir, cfg) = server_fixture("approve_default");
+    let fp_default = "c".repeat(64);
+    let fp_override = "d".repeat(64);
+    let fp_clear = "e".repeat(64);
+    let fp_overwrite = "f".repeat(64);
+    let mut kc = KnownClients::load_from_config(&cfg);
+    for (node, fp, req_user) in [
+        ("node-default", &fp_default, "bob"),
+        ("node-override", &fp_override, "carol"),
+        ("node-clear", &fp_clear, "dave"),
+        ("node-overwrite", &fp_overwrite, "new"),
+    ] {
+        assert!(kc.upsert_pending(node, fp, "10.0.0.9:1"));
+        assert!(kc.set_requested_user(fp, Some(req_user.into())));
+    }
+    assert!(kc.set_bound_user(&fp_overwrite, Some("old".into())));
+    let app = start_app(&cfg);
+
+    // List exposes requested_user.
+    let r = app
+        .handle_http(&req(
+            "GET",
+            "/api/filesync/known-clients",
+            "",
+            admin(),
+        ))
+        .unwrap();
+    assert_eq!(r.status, 200);
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    let client_for = |fp: &str| {
+        v["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["fingerprint"] == fp)
+            .cloned()
+            .expect("client in list")
+    };
+    assert_eq!(client_for(&fp_default)["requested_user"], "bob");
+    assert!(client_for(&fp_default)["bound_user"].is_null());
+    assert_eq!(client_for(&fp_overwrite)["requested_user"], "new");
+    assert_eq!(client_for(&fp_overwrite)["bound_user"], "old");
+
+    // Empty body (bound_user omitted) defaults to requested_user.
+    let path = format!("/api/filesync/known-clients/{fp_default}/approve");
+    let r = app.handle_http(&req("POST", &path, "", admin())).unwrap();
+    assert_eq!(r.status, 200);
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["bound_user"], "bob");
+    let disk = KnownClients::load_from_config(&cfg);
+    assert_eq!(disk.status(&fp_default), Some(ClientStatus::Allowed));
+    assert_eq!(
+        disk.get(&fp_default).unwrap().bound_user.as_deref(),
+        Some("bob")
+    );
+    assert_eq!(
+        disk.get(&fp_default).unwrap().requested_user.as_deref(),
+        Some("bob")
+    );
+
+    // Existing bound_user is overwritten by requested_user when omitted.
+    let path = format!("/api/filesync/known-clients/{fp_overwrite}/approve");
+    let r = app.handle_http(&req("POST", &path, "", admin())).unwrap();
+    assert_eq!(r.status, 200);
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(v["bound_user"], "new");
+    assert_eq!(
+        KnownClients::load_from_config(&cfg)
+            .get(&fp_overwrite)
+            .unwrap()
+            .bound_user
+            .as_deref(),
+        Some("new")
+    );
+
+    // Explicit bound_user overrides requested_user.
+    let path = format!("/api/filesync/known-clients/{fp_override}/approve");
+    let r = app
+        .handle_http(&req("POST", &path, r#"{"bound_user":"zoe"}"#, admin()))
+        .unwrap();
+    assert_eq!(r.status, 200);
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(v["bound_user"], "zoe");
+    assert_eq!(
+        KnownClients::load_from_config(&cfg)
+            .get(&fp_override)
+            .unwrap()
+            .bound_user
+            .as_deref(),
+        Some("zoe")
+    );
+
+    // Explicit null still clears the binding (does not fall back).
+    let path = format!("/api/filesync/known-clients/{fp_clear}/approve");
+    let r = app
+        .handle_http(&req(
+            "POST",
+            &path,
+            r#"{"bound_user":null}"#,
+            admin(),
+        ))
+        .unwrap();
+    assert_eq!(r.status, 200);
+    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert!(v["bound_user"].is_null());
+    let disk = KnownClients::load_from_config(&cfg);
+    assert_eq!(disk.get(&fp_clear).unwrap().bound_user, None);
+    assert_eq!(disk.status(&fp_clear), Some(ClientStatus::Allowed));
+    app.stop();
+}
+
+#[test]
 fn core_user_deleted_bus_message_clears_known_client_binding() {
     let (_dir, cfg) = server_fixture("bus_clear");
     let app = start_app(&cfg);
@@ -236,7 +413,7 @@ fn core_user_deleted_bus_message_clears_known_client_binding() {
     let msg = Arc::new(BusMessage {
         id: 1,
         source: "core".into(),
-        topic: "core.user_deleted".into(),
+        topic: "core.user.deleted".into(),
         payload: serde_json::json!({"username": "alice"}),
         timestamp_ms: 0,
     });

@@ -9,12 +9,17 @@ expression: payload
   "nav_icon": "🗂",
   "nav_label": "Files",
   "publishes": [
-    "filebrowser.share_created",
-    "filebrowser.share_accessed",
+    "security.share.created",
+    "security.share.revoked",
     "share.created",
     "share.deleted",
     "grant_added",
-    "grant_revoked"
+    "grant_revoked",
+    "filebrowser.upload",
+    "filebrowser.download",
+    "filebrowser.mkdir",
+    "filebrowser.delete",
+    "filebrowser.rename"
   ],
   "show_in_nav": true,
   "subscriptions": [],

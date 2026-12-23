@@ -323,13 +323,14 @@ impl AppRegistry {
                     .map(|e| Arc::clone(&e.factory))
             };
             let Some(factory) = factory else {
+                log::error!("failed to start app '{name}': app not found");
                 return Err(CoreError::AppNotFound(name.to_string()));
             };
             let fw = self.current_framework_config();
             if !fw.apps.contains_key(name) {
-                return Err(CoreError::Config(format!(
-                    "app '{name}' is not configured; save [apps.{name}] first"
-                )));
+                let detail = format!("app '{name}' is not configured; save [apps.{name}] first");
+                log::error!("failed to start app '{name}': {detail}");
+                return Err(CoreError::Config(detail));
             }
             let app = factory(&fw);
             return self.register(app);
@@ -376,6 +377,7 @@ impl AppRegistry {
             Ok(())
         } else {
             let detail = detail.unwrap_or_else(|| "unknown error".to_string());
+            log::error!("failed to start app '{name}': {detail}");
             Err(CoreError::App(format!(
                 "app '{name}' failed to start: {detail}"
             )))

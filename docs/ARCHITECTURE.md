@@ -1,8 +1,8 @@
 # ByteHive Architecture
 
-> **Comprehensive architecture reference for the ByteHive personal cloud framework.**
-> This document describes every module, protocol, data flow, and extension point
-> in the system as of the current codebase.
+> **Architecture reference for the ByteHive personal cloud framework.**
+> This document describes the modules, protocols, data flows, and extension
+> points of the current codebase.
 
 ---
 
@@ -11,41 +11,55 @@
 1. [Overview](#1-overview)
 2. [Workspace Layout](#2-workspace-layout)
 3. [High-Level Component Diagram](#3-high-level-component-diagram)
-4. [Core Modules](#4-core-modules-cratescoresrc)
-   - [app.rs -- The Plugin Contract](#41-apprs----the-plugin-contract)
-   - [bus.rs -- Message Bus](#42-busrs----message-bus)
-   - [registry.rs -- App Lifecycle](#43-registryrs----app-lifecycle)
-   - [http.rs -- HTTP Server](#44-httprs----http-server)
-   - [config.rs -- Configuration](#45-configrs----configuration)
-   - [users.rs -- User Management](#46-usersrs----user-management)
-   - [auth.rs -- Legacy Token Guard](#47-authrs----legacy-token-guard)
-   - [html.rs -- Embedded Assets](#48-htmlrs----embedded-assets)
-   - [error.rs -- CoreError](#49-errorrs----coreerror)
-5. [The Main Binary](#5-the-main-binary-binbytehive)
-6. [Design Decisions](#6-design-decisions)
+4. [Core Modules](#4-core-modules)
+   - [app.rs — The Plugin Contract](#41-apprs--the-plugin-contract)
+   - [bus.rs — Message Bus](#42-busrs--message-bus)
+   - [registry.rs — App Lifecycle & Catalog](#43-registryrs--app-lifecycle--catalog)
+   - [http.rs — HTTP Server & Authentication](#44-httprs--http-server--authentication)
+   - [config.rs — Configuration Model](#45-configrs--configuration-model)
+   - [config_store.rs — Single Config Writer](#46-config_storers--single-config-writer)
+   - [users.rs — Users, Groups, Sessions & API Keys](#47-usersrs--users-groups-sessions--api-keys)
+   - [auth.rs — Static Token Helper](#48-authrs--static-token-helper)
+   - [shares.rs — Shares, Spaces & ACL Grants](#49-sharesrs--shares-spaces--acl-grants)
+   - [settings.rs — Per-User Settings](#410-settingsrs--per-user-settings)
+   - [audit.rs — Audit Events](#411-auditrs--audit-events)
+   - [logging.rs — Log Persistence & Rotation](#412-loggingrs--log-persistence--rotation)
+   - [log_query.rs — Log Query API](#413-log_queryrs--log-query-api)
+   - [trash.rs — Per-Share Trash](#414-trashrs--per-share-trash)
+   - [html.rs — Embedded Assets](#415-htmlrs--embedded-assets)
+   - [error.rs — CoreError](#416-errorrs--coreerror)
+5. [Bundled Apps](#5-bundled-apps)
+6. [The Main Binary](#6-the-main-binary)
 7. [Data Flow: Startup Sequence](#7-data-flow-startup-sequence)
 8. [Data Flow: HTTP Request](#8-data-flow-http-request)
-9. [Data Flow: Sync Protocol](#9-data-flow-sync-protocol)
-10. [Data Flow: Message Bus](#10-data-flow-message-bus)
-11. [Complete HTTP Route Map](#11-complete-http-route-map)
-12. [Access Model](#12-access-model)
-13. [Adding a New App](#13-adding-a-new-app)
+9. [Data Flow: Sync Protocol & Client Approval](#9-data-flow-sync-protocol--client-approval)
+10. [Data Flow: Message Bus & Audit](#10-data-flow-message-bus--audit)
+11. [Logging & Log Query API](#11-logging--log-query-api)
+12. [Complete HTTP Route Map](#12-complete-http-route-map)
+13. [Access Model](#13-access-model)
+14. [Adding a New App](#14-adding-a-new-app)
 
 ---
 
 ## 1. Overview
 
-ByteHive is a self-hosted, single-binary personal cloud framework. It provides a
-plugin architecture (the **App** trait) with a built-in message bus, HTTP API
-server, authentication system, and two bundled applications:
+ByteHive is a self-hosted, single-binary personal cloud framework. It provides
+a plugin architecture (the **App** trait) with a built-in message bus, HTTP
+API server, authentication, audit logging, and three bundled applications:
 
-| App | Purpose |
-|-----|---------|
-| **FileSyncApp** (`crates/filesync`) | Bidirectional file synchronisation over TLS 1.3 |
-| **FileBrowserApp** (`crates/filebrowser`) | Web-based file manager |
+| App | Crate | Purpose |
+|-----|-------|---------|
+| **FileSyncApp** | `crates/filesync` | Bidirectional file synchronisation over mutual TLS 1.3 (plus standalone `filesync-gui`) |
+| **FileBrowserApp** | `crates/filebrowser` | Multi-share web file manager, local access grants, public links, per-share trash |
+| **NotesApp** | `crates/notes` | Markdown notes stored in a share folder or local `notes.json` |
 
-All web assets (HTML, CSS, SVG) are embedded into the binary via `include_str!`,
-enabling zero-dependency deployment as a single executable.
+All web assets are embedded into the binary via `include_str!`/`include_bytes!`.
+The production web UI is a single-page application in
+`crates/core/assets/app.html` with `app-core.js`, `app-ops.js`, `app-files.js`
+and `app-notes.js`. It is served at `/` and `/admin` (the latter requires the
+admin group); `/setup` serves the standalone `setup.html` first-run password
+page, and `/apps/notes` serves `notes.html`. File Browser has no standalone
+HTML UI: `/apps/filebrowser` redirects to `/#files`.
 
 ---
 
@@ -54,28 +68,31 @@ enabling zero-dependency deployment as a single executable.
 ```text
 bytehive/
 |-- crates/
-|   |-- core/                  # Framework: App trait, bus, registry, HTTP server, auth
-|   |   |-- assets/            # 9 files: HTML templates, CSS, SVG brand assets
-|   |   |-- src/               # 10 source files
+|   |-- core/                  # Framework: App trait, bus, registry, HTTP, auth, shares, logging
+|   |   |-- assets/            # app.html, app-*.js, setup.html, notes.html, shared.css, share pages, icons
+|   |   |-- src/               # app, audit, auth, bus, config, config_store, crypto, error,
+|   |   |                      # html, http, log_query, logging, registry, safefs, settings,
+|   |   |                      # shares, trash, users
 |   |   +-- tests/
-|   |-- filesync/              # Bidirectional file sync over TLS 1.3
-|   |   |-- src/               # 13 source files + bin/ and gui/ subdirs
+|   |-- filesync/              # Bidirectional sync, mTLS, known clients, standalone GUI
+|   |   |-- src/               # protocol, server, client, sync_engine, manifest, ledger,
+|   |   |                      # action_journal, tripwire, acl, policy, quarantine, watcher, gui/
 |   |   +-- tests/
-|   +-- filebrowser/           # Web-based file manager
-|       |-- src/               # 9 source files
-|       +-- tests/
+|   |-- filebrowser/           # Multi-share web file manager, public links, trash
+|   |   |-- src/               # app, config, crypto, file_type, fs_util, handlers, http_util, share
+|   |   +-- tests/
+|   |-- notes/                 # Markdown notes app (share-backed or local JSON)
+|   |   |-- src/
+|   |   +-- tests/
 |-- bin/
-|   +-- bytehive/              # Main binary -- wires everything together
+|   +-- bytehive/              # Main binary — wires everything together
 |       +-- src/main.rs
-|-- config.toml                # Single config file for framework + all apps
+|-- config.toml                # Example framework + app config
+|-- client_config.toml         # Example framework FileSync client config
 +-- docs/
-    +-- ARCHITECTURE.md        # This file
+    |-- ARCHITECTURE.md        # This file
+    +-- USAGE.md               # Setup and usage guide
 ```
-
-- **`crates/core`** -- The framework itself. Every other crate depends on it.
-- **`crates/filesync`** -- The sync engine: TLS transport, manifest diffing, inotify watcher, TOFU trust.
-- **`crates/filebrowser`** -- Web file manager: browse, upload, download, share links.
-- **`bin/bytehive`** -- Thin binary that loads config, creates the registry, registers apps, and starts the HTTP server.
 
 ---
 
@@ -83,80 +100,101 @@ bytehive/
 
 ```mermaid
 graph TB
-    subgraph "bin/bytehive -- main.rs"
+    subgraph "bin/bytehive — main.rs"
         MAIN["main()"]
     end
 
     subgraph "crates/core"
-        HTTP["http.rs<br/>Axum HTTP Server<br/>2 Tokio workers"]
-        REG["registry.rs<br/>AppRegistry"]
+        HTTP["http.rs<br/>Axum ApiServer"]
+        REG["registry.rs<br/>AppRegistry + catalog"]
         BUS["bus.rs<br/>MessageBus"]
+        USR["users.rs<br/>UserStore + sessions + API keys"]
+        AUTH["auth.rs<br/>static token helper"]
+        SHARES["shares.rs<br/>ShareStore + ACL"]
         CFG["config.rs<br/>FrameworkConfig"]
-        USR["users.rs<br/>UserStore"]
-        APP["app.rs<br/>App trait"]
-        AUTH["auth.rs<br/>Legacy Token Guard"]
-        HTMLC["html.rs<br/>Embedded Assets"]
+        CSTORE["config_store.rs<br/>locked atomic writer"]
+        LOG["logging.rs<br/>server.log + bus.jsonl"]
+        LQ["log_query.rs<br/>events/server queries"]
+        AUDIT["audit.rs<br/>bus + audit log line"]
+        SET["settings.rs<br/>per-user settings"]
+        HTML["html.rs<br/>embedded assets"]
     end
 
     subgraph "crates/filesync"
         FS["FileSyncApp"]
+        SRV["Server (per-share engines)"]
+        CLI["Client (per-share bindings)"]
+        GUI["filesync-gui<br/>standalone GUI"]
     end
 
     subgraph "crates/filebrowser"
         FB["FileBrowserApp"]
+        LINKS["PUBLIC LINKS<br/>filebrowser_links.json"]
+    end
+
+    subgraph "crates/notes"
+        NOTES["NotesApp"]
     end
 
     MAIN -->|loads| CFG
+    MAIN -->|init| LOG
     MAIN -->|creates| BUS
     MAIN -->|creates| USR
+    MAIN -->|creates| AUTH
+    MAIN -->|creates| SHARES
     MAIN -->|creates| REG
-    MAIN -->|registers| FS
+    MAIN -->|defines catalog + registers| FS
     MAIN -->|registers| FB
-    MAIN -->|starts| HTTP
+    MAIN -->|registers| NOTES
+    MAIN -->|binds + starts| HTTP
 
-    REG -->|manages lifecycle| APP
+    REG -->|wires lifecycle + subscriptions| BUS
     REG -->|routes HTTP| HTTP
-    REG -->|wires subscriptions| BUS
-
-    FS -.->|implements| APP
-    FB -.->|implements| APP
-
     HTTP -->|auth via| USR
     HTTP -->|SSE from| BUS
-    HTTP -->|delegates to| REG
+    HTTP -->|log queries| LQ
+    LOG -->|rotates/logs| LQ
+    HTTP -->|audit| AUDIT
+    CSTORE -->|persists| CFG
+    USR -->|persist| CSTORE
+    SHARES -->|persist| CSTORE
+    REG -->|persist app/framework config| CSTORE
+    FS -->|persist known clients| CSTORE
+    FB -->|persist public links| LINKS
+    FS -->|publish events| BUS
+    FB -->|publish events| BUS
+    NOTES -->|publish events| BUS
+    BUS -->|JSONL logging| LOG
 
-    FS -->|publishes events| BUS
-    FB -->|publishes events| BUS
-
-    BROWSER["Browser / API Client"] -->|HTTPS| HTTP
-    SYNCCLIENT["Sync Client"] -->|TLS 1.3| FS
+    BROWSER["Browser / API Client"] -->|HTTP + SSE| HTTP
+    SYNCCLIENT["Sync Client / filesync-gui"] -->|mutual TLS 1.3| SRV
+    GUI -->|login + spaces-defs + client-requests| HTTP
+    GUI -->|mutual TLS 1.3| SRV
 ```
 
 ---
 
-## 4. Core Modules (`crates/core/src/`)
+## 4. Core Modules
 
-### 4.1 `app.rs` -- The Plugin Contract
+### 4.1 `app.rs` — The Plugin Contract
 
-The `App` trait is the central abstraction. Every application in ByteHive
-implements it. The trait is object-safe (`Send + Sync + 'static`) so apps are
-stored as `Arc<dyn App>`.
+The `App` trait is the central abstraction. It is object-safe
+(`Send + Sync + 'static`) so apps are stored as `Arc<dyn App>`.
 
 ```rust
 pub trait App: Send + Sync + 'static {
-    fn manifest(&self) -> AppManifest;           // Required -- static metadata
-    fn start(&self, ctx: AppContext) -> Result<(), CoreError>; // Required -- spawn threads, return quickly
-    fn stop(&self);                              // Required -- join threads, flush state
+    fn manifest(&self) -> AppManifest;
+    fn start(&self, ctx: AppContext) -> Result<(), CoreError>;
+    fn stop(&self);
 
-    fn handle_http(&self, req: &HttpRequest) -> Option<HttpResponse>; // Default: None
-    fn on_message(&self, msg: &Arc<BusMessage>);                      // Default: no-op
+    fn handle_http(&self, req: &HttpRequest) -> Option<HttpResponse> {
+        None
+    }
+    fn on_message(&self, msg: &Arc<BusMessage>) {}
 }
 ```
 
 #### `AppManifest`
-
-Derives `Debug, Clone`. Returned by `manifest()` to declare an app's identity
-and routing/UI metadata.
 
 | Field | Type | Purpose |
 |-------|------|---------|
@@ -164,399 +202,530 @@ and routing/UI metadata.
 | `version` | `&'static str` | Semantic version |
 | `description` | `&'static str` | Human-readable summary |
 | `http_prefix` | `Option<&'static str>` | API route prefix (e.g. `/api/filesync`) |
-| `ui_prefix` | `Option<&'static str>` | UI route prefix (e.g. `/apps/filesync`) |
-| `nav_label` | `&'static str` | Navigation bar label |
-| `nav_icon` | `&'static str` | Navigation bar icon |
-| `show_in_nav` | `bool` | Whether to show in the navigation bar |
+| `ui_prefix` | `Option<&'static str>` | UI route prefix (e.g. `/apps/notes`) |
+| `nav_label` | `&'static str` | Navigation label |
+| `nav_icon` | `&'static str` | Navigation icon |
+| `show_in_nav` | `bool` | Whether `/api/auth/me/apps` advertises it |
 | `subscriptions` | `&'static [&'static str]` | Bus topic patterns the app subscribes to |
-| `publishes` | `&'static [&'static str]` | Bus topics the app publishes (documentation only) |
+| `publishes` | `&'static [&'static str]` | Bus topics the app publishes (documentation) |
 
 #### `AppContext`
 
-Cloneable context injected into `start()`. Fields:
+Cloneable context injected into `start()`:
 
 | Field | Type | Purpose |
 |-------|------|---------|
 | `bus` | `Arc<MessageBus>` | Shared message bus |
-| `config` | `AppConfig` | App-specific config from `[apps.<name>]` |
-| `shutdown` | `Receiver<()>` (crossbeam) | Shutdown signal |
-| `auth_service` | `Arc<UserStore>` | Credential validation |
+| `config` | `AppConfig` | App config from `[apps.<name>]` |
+| `shutdown` | `Receiver<()>` (crossbeam) | Shutdown signal (also used for SIGTERM-like stops) |
+| `auth_service` | `Arc<UserStore>` | Credential validation and group lookup |
 | `config_path` | `PathBuf` | Path to `config.toml` |
+| `shares` | `Arc<ShareStore>` | Shared multi-share definitions and ACL grants |
 
-Key methods:
-
-- `config_dir()` -- Directory containing `config.toml`
-- `publish(app_name, topic, payload)` -- Convenience wrapper around `bus.publish()`
-- `authenticate(credential) -> Option<AuthContext>` -- Validate a credential via `UserStore`
+Methods: `config_dir()`, `publish(app_name, topic, payload)`,
+`authenticate(credential) -> Option<AuthContext>`.
 
 ---
 
-### 4.2 `bus.rs` -- Message Bus
+### 4.2 `bus.rs` — Message Bus
 
 The message bus is ByteHive's inter-app communication backbone. Apps never call
 each other directly; they publish JSON events to named topics and subscribe to
 topic patterns.
 
-#### Constants
-
-- `BUS_QUEUE_DEPTH = 256` -- Default bounded channel capacity per subscriber.
-
-#### `BusMessage`
-
-| Field | Type | Source |
-|-------|------|--------|
-| `id` | `u64` | Atomic counter, starts at 1 |
-| `source` | `String` | Publishing app name |
-| `topic` | `String` | Dotted topic name |
-| `payload` | `serde_json::Value` | Arbitrary JSON |
-| `timestamp_ms` | `u64` | Milliseconds since UNIX epoch |
-
-#### `BusReceiver`
-
-Wraps a crossbeam `Receiver<Arc<BusMessage>>`. Uses an `Arc`/`Weak` sentinel
-pattern for liveness detection -- the bus holds a `Weak` reference and can detect
-when a subscriber has been dropped.
-
-Implements `Deref` to the inner `Receiver`.
-
-#### `MessageBus` Methods
+- `BUS_QUEUE_DEPTH = 256` — default bounded channel capacity per subscriber.
+- `BusMessage` fields: `id` (atomic counter starting at 1), `source`,
+  `topic`, `payload` (`serde_json::Value`), `timestamp_ms`.
+- `BusReceiver` wraps a crossbeam `Receiver<Arc<BusMessage>>` with an
+  `Arc`/`Weak` liveness token and a per-subscriber `dropped` counter.
 
 | Method | Behaviour |
 |--------|-----------|
-| `new()` | Create an empty bus |
+| `new()` | Empty bus |
 | `subscribe(pattern, queue)` | Subscribe with explicit queue depth |
 | `sub(pattern)` | Subscribe with `BUS_QUEUE_DEPTH` |
-| `publish(source, topic, payload)` | Create `BusMessage`, fan out to matching subscribers |
-| `patterns()` | List all active subscription patterns |
-| `gc()` | Remove dead subscribers (dropped `Weak` references) |
+| `publish(source, topic, payload)` | Create `BusMessage`, fan out to matching subscribers via non-blocking `try_send`; drops are counted per subscriber and logged at WARN |
+| `patterns()` | List active subscription patterns |
+| `gc()` | Remove dead subscribers whose `Weak` token no longer upgrades |
 
-#### Topic Matching Rules
+Topic matching:
 
 | Pattern | Matches |
 |---------|---------|
 | `"*"` | Every topic |
 | `"filesync.transfer"` | Exact match only |
-| `"filesync.*"` | `"filesync.anything"` **and** `"filesync"` itself |
+| `"filesync.*"` | `"filesync.<anything>"` **and** `"filesync"` itself |
 
-#### Publish Semantics
-
-- **Non-blocking** -- Uses `try_send`. If a subscriber's queue is full (256), the
-  message is **dropped for that subscriber only** and a warning is logged.
-- **Fan-out** -- Every matching subscriber receives an `Arc` clone of the same message.
-
-#### Dead Subscriber Cleanup
-
-`gc()` checks each subscriber's `Weak` reference. If the strong count has
-dropped to zero, the subscription is removed.
+Every published message is also consumed by the bus logger (queue depth
+65,536), persisted to `logs/bus/bus.jsonl` with credential-like values redacted.
+`/api/core/events` bridges a `"*"` subscription to SSE.
 
 ---
 
-### 4.3 `registry.rs` -- App Lifecycle
+### 4.3 `registry.rs` — App Lifecycle & Catalog
 
-The `AppRegistry` owns all registered apps and manages their lifecycle.
+`AppRegistry` owns the app catalog, running app slots, and app lifecycle.
 
-#### `AppStatus` Enum
+- `AppFactory = Arc<dyn Fn(&FrameworkConfig) -> Arc<dyn App> + Send + Sync>`
+- `CatalogEntry { manifest, factory }` — built-in app definitions registered
+  with `define_app(factory)`. The manifest is derived from an instance built
+  with the startup config; the factory runs with the current framework config
+  when the app is started.
+- `AppStatus`: `running`, `stopped`, `failed`, `not_configured` (lowercase
+  JSON).
 
-Serialized as lowercase strings: `running`, `stopped`, `failed`.
+`AppInfo` (admin API): `name`, `version`, `description`, `http_prefix`,
+`ui_prefix`, `nav_label`, `nav_icon`, `show_in_nav`, `subscriptions`,
+`publishes`, `status`, `status_detail`, `config_toml`, `config_json`,
+`uptime_secs`.
 
-#### `AppInfo`
-
-Full runtime information exposed via the admin API:
-
-| Field | Type |
-|-------|------|
-| `name` | `String` |
-| `version` | `String` |
-| `description` | `String` |
-| `http_prefix` | `Option<String>` |
-| `ui_prefix` | `Option<String>` |
-| `status` | `AppStatus` |
-| `status_detail` | `Option<String>` |
-| `config_toml` | `String` |
-| `uptime_secs` | `Option<u64>` |
-
-#### `Slot` (Private)
-
-Internal bookkeeping per registered app:
-
-| Field | Type |
-|-------|------|
-| `app` | `Arc<dyn App>` |
-| `manifest` | `AppManifest` |
-| `stop_tx` | Shutdown sender |
-| `config` | `AppConfig` |
-| `status` | `AppStatus` |
-| `status_detail` | `Option<String>` |
-| `started_at` | `Option<Instant>` |
-
-#### `AppRegistry`
-
-Fields: `slots` (`RwLock<Vec<Slot>>`), `bus`, `config`, `user_store`, `config_path`.
+Internal `Slot`: `app`, `manifest`, `stop_tx`, `config`, `status`,
+`status_detail`, `started_at`. `AppRegistry` fields: `slots`, `catalog`,
+`bus`, startup `config`, `user_store`, `config_path`, `shares`.
 
 | Method | Behaviour |
 |--------|-----------|
-| `register(app)` | Add app to registry (dedup check by name) |
-| `start_app(name)` | Create `AppContext`, call `app.start()`, wire subscriptions |
-| `stop_app(name)` | Send shutdown signal, call `app.stop()` |
-| `restart_app(name)` | Stop, 300 ms pause, then start |
-| `update_config(name, toml)` | Update app's config in registry |
-| `all_app_infos()` | Snapshot of all apps as `Vec<AppInfo>` |
-| `app_info(name)` | Single app info |
-| `get(name)` | Raw `Arc<dyn App>` lookup |
-| `manifests()` | All manifests |
-| `route_http(req)` | Route request to matching app |
-| `stop_all()` | Stop all apps in **reverse** registration order |
+| `register(app)` | Validate unique name, read current config section, wire subscription threads, create `AppContext` (with `shares`), call `app.start()`, store slot. A start failure still stores a `failed` slot with detail. |
+| `start_app(name)` | Start a stopped/failed slot, or instantiate+register a catalog app if `[apps.<name>]` is configured |
+| `stop_app(name)` | Signal shutdown, call `app.stop()`, mark stopped; no-op for stopped or unstarted catalog apps |
+| `restart_app(name)` | Stop, wait 300 ms, start; catalog app with no slot is just started |
+| `update_config(name, toml)` | Parse TOML, persist under `[apps.<name>]` via `ConfigStore`, update live slot config (restart required to apply) |
+| `clear_app_config(name)` | Remove `[apps.<name>]` sections; stop and remove an existing slot |
+| `available_app_infos()` | Merge running/registered slots with unconfigured catalog entries for `/api/core/status` & `/api/core/apps` |
+| `available_app_info(name)` | Single slot or catalog info (`/api/core/apps/:name`) |
+| `all_app_infos()` | Slot-only snapshot used by `/api/auth/me/apps` |
+| `get(name)` / `manifests()` | Raw app lookup / manifests |
+| `route_http(req)` | Iterate running slots; if path matches `http_prefix` or `ui_prefix` via `path_matches()`, delegate to `handle_http()`; fallback 404 |
+| `stop_all()` | Stop apps in **reverse** registration order |
+| `framework_section()` / `update_framework_config()` | Read/save `[framework]` via `ConfigStore` |
+| `current_framework_config()` | Reload current config from disk, falling back to startup config |
 
-#### Subscription Wiring (`wire_subscriptions`)
+Subscription wiring: for each manifest pattern, subscribe on the bus and spawn
+a named thread `"{name}-sub-{pattern}"` running a crossbeam `select!` between
+messages (`app.on_message`) and the app's shutdown signal.
 
-For each pattern in `manifest.subscriptions`:
-
-1. Create a bus subscription via `bus.subscribe(pattern, BUS_QUEUE_DEPTH)`
-2. Spawn a named thread `"{name}-sub-{pattern}"`
-3. Thread runs a `crossbeam::select!` loop, dispatching to `app.on_message()`
-   until the shutdown channel fires
-
-#### HTTP Routing (`route_http`)
-
-1. Iterate all running slots
-2. Check if request path matches `http_prefix` or `ui_prefix` via `path_matches()`
-3. Delegate to `app.handle_http(req)`
-4. Return first `Some(HttpResponse)`, or `HttpResponse::not_found()` as fallback
-
-#### Path Matching (`path_matches`)
-
-Returns `true` if the request path starts with the prefix **and** the remainder
-is empty, starts with `/`, or starts with `?`.
+`path_matches(prefix, path)` is true when the path starts with the prefix and
+the remainder is empty, begins with `/`, or begins with `?`.
 
 ---
 
-### 4.4 `http.rs` -- HTTP Server
+### 4.4 `http.rs` — HTTP Server & Authentication
 
-Built on **Axum**. The HTTP server is the only async component in the system.
+Built on **Axum**. `ApiServer` holds the bind address, `AppRegistry` (shared),
+`MessageBus`, legacy `Auth`, `UserStore`, `ShareStore`, `SettingsStore`, and
+`web_root`. `ApiState` is the router state.
 
-#### `ApiServer`
-
-| Field | Type |
-|-------|------|
-| `addr` | `String` |
-| `registry` | `Arc<AppRegistry>` |
-| `bus` | `Arc<MessageBus>` |
-| `auth` | `Arc<Auth>` |
-| `users` | `Arc<UserStore>` |
-| `web_root` | `String` |
-
-- Spawns a thread named `"http-api"` containing a Tokio multi-thread runtime
-  with **2 worker threads**.
-- CORS: allow **any** origin, method, and headers.
+- Spawns a thread named `"http-api"` with a Tokio multi-thread runtime;
+  default **8 worker threads**, overridable via `BYTEHIVE_HTTP_WORKERS` (must
+  be ≥2).
+- `dispatch_to_registry` offloads synchronous `registry.route_http()` calls
+  via `tokio::task::spawn_blocking` so blocking filesystem/ZIP work cannot
+  starve async workers.
+- CORS: allow any origin, method, and header.
 - Request body limit: **512 MiB**.
-- Cookie name: `cc_session` (HttpOnly, SameSite=Lax).
+- Cookie: `cc_session` (HttpOnly, SameSite=Lax; Max-Age from session TTL).
+- `start`, `start_with_listener`, and graceful-shutdown variants are exposed;
+  production binds a `TcpListener` synchronously and fails closed on bind
+  errors.
 
-#### `HttpRequest`
+#### `HttpRequest` / `HttpResponse`
 
-| Field | Type |
-|-------|------|
-| `method` | `String` |
-| `path` | `String` |
-| `query` | `String` |
-| `headers` | `HashMap<String, String>` |
-| `body` | `Vec<u8>` |
-| `auth` | `Option<AuthContext>` |
-
-Method: `json<T>()` -- Deserialise body as JSON.
-
-#### `HttpResponse`
-
-| Field | Type |
-|-------|------|
-| `status` | `u16` |
-| `content_type` | `String` |
-| `headers` | `HashMap<String, String>` |
-| `body` | `Vec<u8>` |
-
-Factory methods:
-
-| Method | Status |
-|--------|--------|
-| `ok_json(value)` | 200, pretty-printed JSON |
-| `ok_html(html)` | 200 |
-| `ok_text(text)` | 200 |
-| `not_found()` | 404 |
-| `unauthorized()` | 401 |
-| `forbidden()` | 403 |
-| `bad_request(msg)` | 400 |
-| `internal_error(msg)` | 500 |
-
-Builder: `with_header(key, val)` -- Add a response header.
+`HttpRequest { method, path, query, headers: HashMap<String,String>, body,
+auth: Option<AuthContext> }` with `json<T>()`. `HttpResponse { status,
+content_type, headers, body }` with helpers `ok_json`, `ok_html`, `ok_text`,
+`not_found`, `unauthorized`, `forbidden`, `bad_request`, `conflict` (409),
+`internal_error`, and `with_header`.
 
 #### Middleware
 
-**`auth_middleware`**
+**`auth_middleware`** (used for `/api/auth` authenticated routes, `/api/*`
+proxy, `/apps/*` proxy):
 
-1. Check if setup is needed (redirect to `/setup` if no users exist)
-2. Resolve auth in priority order: `cc_session` cookie, then `Bearer` token, then `?token=` query parameter
-3. Refresh session if valid
-4. Inject headers: `x-bytehive-user`, `x-bytehive-role`
-5. Proceed to handler
-6. For `/apps/*` routes: unauthenticated requests get a `302` redirect (not `401`)
+1. If `users.needs_setup()` (no users), redirect `302` to `/setup`.
+2. Resolve auth context: `cc_session` cookie session first, then
+   `Authorization: Bearer <token>` or `?token=<token>` via
+   `UserStore::authenticate_credential` (session, API key, or static
+   `http_token` admin token).
+3. Refresh session expiry on valid session-authenticated requests.
+4. Inject `x-bytehive-user` and `x-bytehive-role` (`admin` / `user` /
+   `readonly`) headers and attach `AuthContext` to request extensions.
+5. If unauthenticated: `/apps/*` gets a `302` to `/?redirect=<path>`;
+   everything else gets `401`.
 
-**`admin_middleware`**
+**`admin_middleware`** (used for `/api/core/*` and `/admin`):
 
-1. Same setup check as `auth_middleware`
-2. Requires `ctx.is_admin()` -- returns `403 Forbidden` for non-admin users
+1. Same setup check (`302 /setup`).
+2. Requires an authenticated context with `is_admin()` (member of the
+   `admin` group). Authenticated non-admins get `403` on `/api/core/*`; `/admin`
+   redirects to `/?redirect=/admin`. Unauthenticated `/admin` also redirects to
+   the login SPA; unauthenticated `/api/core/*` gets `401`.
+
+#### Public handlers and assets
+
+- `GET /` → `PORTAL_HTML` (`app.html`); redirects to `/setup` when setup is
+  needed.
+- `GET /admin` → `ADMIN_DASHBOARD_HTML` (the same `app.html` SPA); admin role
+  required.
+- `GET /setup` → `SETUP_HTML` (`setup.html`); redirects to `/` once setup is
+  complete. `setup.html` posts to `/api/auth/setup` and then redirects to `/`,
+  where admins see the onboarding wizard.
+- `GET /web/*path` → files from `web_root` when configured (404 otherwise).
+- Embedded route assets: `/bytehive-icon.svg`, `/bytehive-logo-full.svg`,
+  `/bytehive_icon_32x32.png`, `/bytehive_icon_64x64.png`,
+  `/bytehive-app-core.js`, `/bytehive-app-ops.js`, `/bytehive-app-files.js`,
+  `/bytehive-app-notes.js`.
+- `share_handler` maps `/s/:token` to the registry path
+  `/api/filebrowser/s/:token` without authentication (public share links).
 
 #### SSE (`/api/core/events`)
 
-1. Subscribes to `"*"` on the message bus
-2. Bridges crossbeam to Tokio MPSC via a `"sse-bridge"` thread
-3. Streams `BusMessage` events to the browser via `EventSource`
+Subscribes to `"*"` on the bus, bridges crossbeam → Tokio MPSC on a
+`"sse-bridge"` thread, and streams each event as JSON data:
+`{"id","source","topic","payload","ts"}` (`ts` in epoch ms). Keep-alive is
+enabled.
 
-#### `proxy_handler`
+#### Auth endpoints
 
-Converts an Axum `Request` into an `HttpRequest`, calls `registry.route_http()`,
-and converts the resulting `HttpResponse` back into an Axum `Response`.
+- `POST /api/auth/login` `{username,password}` → creates 8 h session, sets
+  `cc_session`, emits `auth.login`; failures emit `auth.login_failed` (401).
+- `POST /api/auth/setup` `{password}` (public, only when no users) → creates
+  `admin` user in `admin`+`user` groups, auto-logs-in, emits
+  `auth.setup_completed`.
+- `GET /api/auth/me` → current user `{ok,user:{username,display_name,groups}}`;
+  `/api/auth/logout` POST clears cookie/session and emits `auth.logout`.
+- `GET /api/auth/me/apps` → registered apps with `show_in_nav && ui_prefix`,
+  returning name/version/description/nav fields/status (no config or secrets).
+- `GET /api/auth/me/settings` / `PATCH /api/auth/me/settings` → per-user
+  settings via `SettingsStore`; successful patch emits
+  `core.settings.updated` with changed keys.
 
-#### `share_handler`
+#### Log query handlers
 
-Dispatches `/s/:token` requests to `/api/filebrowser/s/{token}` via the registry
-**without authentication** (public share links).
-
----
-
-### 4.5 `config.rs` -- Configuration
-
-#### `FrameworkConfig`
-
-| Section | Fields |
-|---------|--------|
-| `[framework]` | `http_addr` (default `"0.0.0.0:9000"`), `http_token` (default `""`), `web_root` (default `""`), `log_level` (default `"info"`) |
-| `[[users]]` | `username`, `password_hash`, `display_name` |
-| `[[groups]]` | `name`, `description`, `members` (Vec of String) |
-| `[[api_keys]]` | `name`, `key`, `as_user`, `expires_ms` (Option), `created_at` |
-| `[apps.<name>]` | Arbitrary per-app TOML (passed as `AppConfig`) |
-
-Methods:
-
-| Method | Purpose |
-|--------|---------|
-| `load(path)` | Parse config file |
-| `load_raw(path)` | Load as raw TOML string |
-| `app_config(name)` | Extract `[apps.<name>]` section as `AppConfig` |
-
-#### `AppConfig`
-
-Wraps a `toml::Value`. Methods:
-
-| Method | Purpose |
-|--------|---------|
-| `empty()` | Create empty config |
-| `get<T>(key)` | Type-safe value lookup |
-| `raw()` | Access underlying `toml::Value` |
+`GET /api/core/logs/events` and `/api/core/logs/server` resolve the logs root
+from `registry.current_framework_config().logging`, run `log_query` in
+`spawn_blocking`, and return JSON pages (see §11).
 
 ---
 
-### 4.6 `users.rs` -- User Management
+### 4.5 `config.rs` — Configuration Model
 
-#### Built-in Groups
+`FrameworkConfig` sections:
 
-| Constant | Value | Protected |
-|----------|-------|-----------|
-| `GROUP_ADMIN` | `"admin"` | Cannot be deleted |
-| `GROUP_USER` | `"user"` | Cannot be deleted |
+| Section | Fields / types |
+|---------|----------------|
+| `[framework]` | `FrameworkSection { http_addr, http_token, web_root, log_level }` |
+| `[[users]]` | `UserEntry { username, password_hash, display_name }` |
+| `[[groups]]` | `Group { name, description, members }` |
+| `[[api_keys]]` | `ApiKey { name, key, as_user, expires_ms?, created_at }` |
+| `[apps.<name>]` | Arbitrary per-app TOML passed as `AppConfig` |
+| `[logging]` | `LoggingConfig` (all fields have defaults) |
+| `[spaces]` | `SpacesConfig { base_dirs: Vec<String> }` (deserialization alias `shares_settings`) |
+| `[[shares]]` | `ShareDef { id, name, path, owner }` |
+| `[[grants]]` | `GrantDef { share_id, principal_type, principal, role, prefix }` |
 
-#### Core Types
+- `GrantDef`: `principal_type` is `user` or `group`; `principal` is a
+  username/group name; `role` is `viewer`/`editor`; `prefix` is normalized
+  (trimmed, repeated `/` collapsed, `""` = whole share; rejects `..`,
+  absolute prefixes and `.bh_filesync`).
+- `LoggingConfig` defaults: `dir = None` (`<binary dir>/logs`),
+  `max_file_mb = 10`, `max_files = 5`, `retention_days = 14`,
+  `max_total_mb = 500`, `cleanup_interval_secs = 3600`.
+- `FrameworkSection::normalized()` trims address/web_root/log_level but leaves
+  `http_token` verbatim; `validate()` enforces non-empty `host:port` (IPv4,
+  hostname, or bracketed IPv6; port 1..=65535), log level in
+  `trace|debug|info|warn|error`, and no control chars in `web_root`/
+  `http_token`.
+- `FrameworkConfig::from_toml` / `normalize_and_validate` trims every
+  `api_keys[*].as_user` and rejects any empty `as_user` (fail-closed at
+  startup and on every write).
+- `AppConfig` wraps a `toml::Value` with `empty()`, `get<T>()`, `raw()`.
 
-**`UserEntry`**: `username`, `password_hash`, `display_name`
+---
 
-**`Group`**: `name`, `description`, `members` (Vec of String)
+### 4.6 `config_store.rs` — Single Config Writer
 
-**`ApiKey`**: `name`, `key`, `as_user`, `expires_ms` (Option), `created_at`
-- `is_expired()` -- Check expiry against current time
-- `effective_username()` -- Returns `as_user` if set, otherwise `"api-{name}"`
+All persisted edits to `config.toml` go through `ConfigStore`:
 
-**`AuthMethod`** enum: `Session`, `ApiKey { key_name }`, `AdminToken`, `DevMode`
+- Process-wide `CONFIG_FILE_LOCK` serializes read-modify-write cycles.
+- Writes validate the full resulting text as `FrameworkConfig` before
+  replacing the file (fail-closed).
+- Atomic write: unique sibling temp file + `fsync` + `rename` + best-effort
+  parent-directory fsync, preserving existing file permissions.
+- The last known-good file is kept as `<config>.bak` (a corrupt current file
+  never overwrites a valid backup). `restore_backup()` is an explicit recovery
+  operation; normal `load()` never falls back.
+- Section splicing replaces only targeted top-level sections (or all
+  `apps.<name>` and nested `apps.<name>.*` sections) while preserving
+  comments and every unrelated section verbatim.
 
-**`AuthContext`**: `username`, `display_name`, `groups`, `method`
-- `is_admin()` -- User is in `"admin"` group
-- `can_write()` -- User is in `"admin"` or `"user"` group
-- `in_group(name)` -- Group membership check
-- `dev_admin()` -- Create an admin context for dev mode
-- `admin_token()` -- Create an admin context for token auth
+Key methods: `load`, `read_raw`, `read_raw_or`, `with_locked_mut`,
+`with_locked_mut_or`, `splice_sections`, `save_app_config`,
+`remove_app_config`, `save_framework_section`, `splice_shares_grants`,
+`restore_backup`, `write_raw`, plus pure helpers
+`serialize_framework_section`, `serialize_shares_grants`, `serialize_app_config`,
+`splice_app_sections`, `splice_sections`.
 
-**`Session`**: `token`, `username`, `display_name`, `expires_ms`
-- `ttl_secs()` -- Remaining time-to-live
+---
 
-#### `UserStore`
+### 4.7 `users.rs` — Users, Groups, Sessions & API Keys
 
-Central auth service. Fields:
+Built-in groups `admin` and `user` are auto-created if absent and cannot be
+deleted. Access is determined by group membership, not a role field.
 
-| Field | Type | Notes |
-|-------|------|-------|
-| `users` | `RwLock<Vec<UserEntry>>` | |
-| `groups` | `RwLock<Vec<Group>>` | |
-| `api_keys` | `RwLock<Vec<ApiKey>>` | |
-| `sessions` | `RwLock<HashMap<String, Session>>` | In-memory session store |
-| `admin_token` | `String` | Public field |
-| `session_ttl_ms` | `u64` | 8 hours (28,800,000 ms) |
-| `config_path` | `Option<PathBuf>` | |
-| `raw_config` | `RwLock<String>` | Raw TOML for splicing |
+Core types:
 
-Key methods:
+- `UserEntry { username, password_hash, display_name }`
+- `Group { name, description, members }`
+- `ApiKey { name, key, as_user, expires_ms?, created_at }` with
+  `is_expired()` and `effective_username()` (`as_user` if set, otherwise
+  `api-{name}`).
+- `AuthMethod`: `Session`, `ApiKey { key_name }`, `AdminToken`, `DevMode`.
+- `AuthContext { username, display_name, groups, method }` with:
+  - `is_admin()` — member of `admin`
+  - `can_write()` — member of `admin` or `user`
+  - `in_group(name)`
+  - `dev_admin()` / `admin_token()` constructors.
+- `Session { token, username, display_name, expires_ms }` (`ttl_secs()`).
+
+`UserStore` fields: `users`, `groups`, `api_keys`, in-memory `sessions`,
+`admin_token`, `session_ttl_ms` (**8 hours**), optional `config_path`, raw
+config snapshot.
 
 | Method | Behaviour |
 |--------|-----------|
-| `needs_setup()` | True if no users exist |
-| `complete_setup(password)` | Min 8 chars; creates admin user with hashed password |
-| `hash_password(pw)` | Argon2 with `OsRng` |
-| `verify_password(pw, hash)` | Argon2 verify; **rejects legacy SHA-256 hashes** |
-| `login(username, password)` | Verify credentials, create session |
-| `validate(token)` | Validate session token |
-| `refresh(token)` | Extend session expiry |
-| `logout(token)` | Remove session |
-| `authenticate_credential(cred)` | Priority: session, then API key, then admin token (all constant-time) |
-| `persist()` | Splice auth sections into raw config and write to disk |
-| `gc()` | Remove expired sessions |
-
-#### Config Persistence (`splice_auth_sections`)
-
-A line-by-line parser that replaces `[[users]]`, `[[groups]]`, and `[[api_keys]]`
-sections in the raw config TOML while preserving all other content (framework
-settings, app configs, comments between sections).
+| `needs_setup()` | True when no users exist |
+| `complete_setup(password)` | Min 8 chars; creates `admin` display "Administrator", adds it to `admin`/`user` groups, persists |
+| `hash_password` / `verify_password` | Argon2id (`OsRng`); legacy SHA-256 hashes are rejected with `VerifyError::LegacyHash` |
+| `login(username, password)` | Verifies password, creates 8 h session token |
+| `validate(token)` / `refresh(token)` / `logout(token)` | Session lookup/expiry, extend expiry, remove |
+| `authenticate_credential(cred)` | Constant-time checks: session token → non-expired API key → static `admin_token`. API key groups are resolved from `groups_for_user(key.effective_username())` — **never an implicit admin grant** |
+| `list_users` / `add_user` / `update_user` / `remove_user` | User CRUD; removing clears sessions and group memberships |
+| `list_groups` / `add_group` / `remove_group` / `add_member_to_group` / `remove_member_from_group` | Group operations; built-in groups protected |
+| `groups_for_user(username)` | Names of groups whose members include `username` |
+| `list_api_keys` | Redacted `ApiKeyInfo` (no raw key; includes `expired`) |
+| `create_api_key(name, as_user, expires_ms)` | Admin-only at HTTP layer; requires non-empty trimmed `as_user`; generates UUID v4, returns the raw key once (caller must display once) |
+| `revoke_api_key(name)` | Remove key |
+| `persist()` | Splice `[[users]]`, `[[groups]]`, `[[api_keys]]` into the current config via `ConfigStore` |
+| `gc()` | Drop expired sessions and API keys; persist if keys removed |
 
 ---
 
-### 4.7 `auth.rs` -- Legacy Token Guard
+### 4.8 `auth.rs` — Static Token Helper
 
-Simple bearer-token authentication for the framework HTTP endpoint.
+`Auth { token }` is a small helper for the optional static `http_token`:
 
 | Method | Behaviour |
 |--------|-----------|
-| `new()` | Create with token string |
-| `check(headers)` | Extract and verify `Authorization: Bearer <token>` |
-| `verify_token(provided)` | **Constant-time** XOR comparison to prevent timing attacks |
+| `new(token)` | Create with token string |
+| `check(headers)` | Extract/verify `Authorization: Bearer <token>` |
+| `verify_token(provided)` | Constant-time XOR comparison |
 
-**Special case:** An empty token means no authentication is required.
+An empty token returns `true` (disabled). The same `http_token` is also
+stored in `UserStore.admin_token`, where HTTP authentication resolves it to an
+admin `AuthContext` (`username = "admin"`, groups `admin` + `user`).
 
 ---
 
-### 4.8 `html.rs` -- Embedded Assets
+### 4.9 `shares.rs` — Shares, Spaces & ACL Grants
 
-All web assets are compiled into the binary via `include_str!`:
+`ShareStore` owns `[[shares]]`, `[[grants]]`, and `[spaces] base_dirs` state and
+persists every mutation through `ConfigStore::splice_shares_grants`.
+
+- `Role` ordering: `None < Viewer < Editor`; `viewer` = read, `editor` =
+  read + write.
+- `ShareDef`: `id` (UUID or legacy id), `name` (validated; unique
+  case-insensitively), `path`, `owner` (username).
+- `GrantDef`: `share_id`, `principal_type` (`user`/`group`), `principal`,
+  `role` (`viewer`/`editor`), `prefix`.
+- `SpacesConfig.base_dirs`: normalized absolute, existing real directories
+  (no symlinks) under which shares may be created; missing directories are
+  created safely by `set_spaces`. Shares must not overlap each other, contain
+  `.bh_filesync`, or be/contain the config directory.
+- Creating a share writes `.bh_filesync/share-id` marker (`binding` then
+  `bound`); adoption verifies an existing marker id and path; deleting a share
+  removes its config entry, marker and grants but keeps files on disk.
+- `remove_user_cascade` removes that user's direct grants and reassigns their
+  owned shares to `admin`; `remove_group_cascade` removes group grants.
+
+Role evaluation (`role_at` / `role_at_root` / `regions_for`):
+
+1. `admin` group members and the share `owner` are implicit **Editor**.
+2. Otherwise, only grants matching the caller (username for `user` grants, any
+   group membership for `group` grants) apply.
+3. The **longest matching prefix** wins (empty prefix = whole share; non-empty
+   prefixes match the path or its descendants, not the share root itself).
+4. At that prefix, a direct **user grant beats group grants**; among matching
+   group grants the maximum role wins.
+5. No matching grant → `Role::None` (implicit deny; there is no explicit deny
+   grant). Anything not granted is inaccessible.
+
+`regions_for` returns the effective `(prefix, role)` map (longest prefix
+first). `has_descendant_below_editor` supports the "no partial mutation" rule
+for directory operations in File Browser.
+
+---
+
+### 4.10 `settings.rs` — Per-User Settings
+
+`UserSettings` fields and defaults: `theme` (`dark`), `language` (`en`),
+`files_view` (`grid`/`list`), `notes_default_share` (empty),
+`notes_default_folder` (empty). `UserSettingsPatch` is the partial PATCH
+body (`deny_unknown_fields`).
+
+`SettingsStore` stores one file per user at
+`<config_dir>/users/<username>.toml`. Writes are serialized by a process lock
+and atomic (temp + fsync + rename + directory fsync). Validation rejects
+invalid theme/view values, control characters, path separators, `..`,
+`.bh_filesync`, and values over field limits (language ≤16, share name ≤64,
+folder ≤255). Missing settings files load defaults.
+
+---
+
+### 4.11 `audit.rs` — Audit Events
+
+Small helper used by core HTTP handlers. `audit::info(bus, topic, actor,
+payload)` and `audit::warn(...)`:
+
+1. Insert/attach `actor` into the event payload (wrap if non-object).
+2. Publish a bus event with source `"core"`.
+3. Write a matching log record with target `"audit"` at info/warn level:
+   `actor=<actor> topic=<topic> <json>` (the JSON is the redacted-safe event
+   payload; callers must never pass secrets such as passwords, raw API keys,
+   or tokens).
+
+FileBrowser and FileSync similarly publish their events and write
+`audit`-target log lines with the acting user (and share id where relevant).
+The audit log lines land in the server log file and are queryable through the
+server-log API.
+
+---
+
+### 4.12 `logging.rs` — Log Persistence & Rotation
+
+`[logging]` controls two persisted streams under the logs root (default
+`<directory of the bytehive binary>/logs`; `dir` overrides):
+
+```text
+logs/server/server.log        active server log (mirrors stderr records)
+logs/server/server.log.1..N   rotated copies (newest = .1)
+logs/bus/bus.jsonl            active bus log, one JSON object per line
+logs/bus/bus.jsonl.1..N       rotated copies
+```
+
+- **Server log:** `logging::init` wraps the env_logger (configured from
+  `log_level` via `RUST_LOG`) in a `TeeLogger`; every record that passes the
+  stderr filter is written to stderr and to `server.log` in the format
+  `<UTC ISO-8601 ms> <LEVEL> [<target>] <message>\n`.
+- **Bus JSONL:** `spawn_bus_logger` subscribes to `"*"` with a 65,536-message
+  queue and appends one JSON line per message:
+  `{"timestamp":"<UTC ISO ms>","id":N,"source":"...","topic":"...","payload":{...}}`.
+  Payloads are redacted before writing: object keys normalized to lowercase
+  alphanumerics are redacted if they contain `password`, `passwd`, `secret`,
+  `token`, `apikey`, `authorization`, `cookie`, `credential`, or exactly match
+  `login`, `auth`, `pass`, `pwd`, `key`, `session`, `sessionid`; string values
+  starting with `Bearer ` or `Basic ` (case-insensitive) are replaced with
+  `[REDACTED]`.
+- **Rotation:** when a file would exceed `max_file_mb` it shifts
+  `name → name.1 → … → name.<max_files>` and deletes the oldest; with
+  `max_files = 0` the active file is removed instead of keeping numbered
+  copies (`max_file_mb = 0` disables size rotation).
+- **Failure handling:** I/O errors never panic; the server keeps running with
+  stderr/active logs; the first failure and recovery are reported once to
+  stderr; lost records are counted. Bus-logger drops are logged at WARN.
+- **Cleanup:** `spawn_cleanup` runs once at startup then every
+  `cleanup_interval_secs` (0 = startup only). It is shallow-recursive under
+  the logs root and **only deletes rotated files** (`*.log.N`, `*.jsonl.N`):
+  1. delete rotated files older than `retention_days` (0 = keep forever);
+  2. if total size still exceeds `max_total_mb`, delete rotated files
+     oldest-first until under the cap (0 = no cap).
+  Active files are never deleted; if active files alone exceed the cap, the
+  cleanup report/log warns.
+
+---
+
+### 4.13 `log_query.rs` — Log Query API
+
+Read-only queries over the persisted log files. Missing files yield empty
+results; malformed lines/records are skipped. Queries resolve the logs root
+from the current framework `[logging]` config.
+
+#### Bus events — `query_events(root, query)`
+
+- Query params: `since`/`until` (epoch ms, inclusive bounds: skip `< since` or
+  `> until`), `before_id` (return only `id < before_id`), `limit` (default
+  200, clamped 1..=1000), `topic` (substring match), `source` (exact match),
+  `q` (case-insensitive substring across topic, source and serialized payload).
+- Reads active + rotated `bus.jsonl*`, newest first by `id` (tie-break `ts`).
+- Response `EventsPage`:
+  `{events:[{id,ts,source,topic,payload}], has_more, next_before_id}`.
+  `next_before_id` is the last returned event id when `has_more` is true.
+
+#### Server log — `query_server(root, query)`
+
+- Query params: `since`/`until`, `before` (opaque cursor
+  `v1:<rotation>:<line_idx>`), `limit` (default 200, clamped 1..=1000),
+  `level` (case-insensitive exact level match), `q` (case-insensitive
+  substring across message and target).
+- Reads active + rotated `server.log*` newest-line-first. `ServerLine` parses
+  `<ts> LEVEL [target] message`, skipping malformed lines.
+- Response `ServerPage`:
+  `{lines:[{ts,level,target,message,raw}], has_more, next_cursor}`.
+  An invalid cursor returns an error (HTTP 400); `next_cursor` is present
+  only when `has_more`.
+
+---
+
+### 4.14 `trash.rs` — Per-Share Trash
+
+`TrashManager` is created per share root (File Browser keeps one per share;
+FileSync engines each own one). Layout:
+
+```text
+<share>/.bh_filesync/trash/<entry_id>/<original relative path>
+<share>/.bh_filesync/trash/index.json
+```
+
+`TrashEntry` records `id`, `original_path`, `trash_rel_path`,
+`deleted_at_ms`, `size`, `is_dir`, `deleted_by`. Operations:
+
+- `move_to_trash`: moves a file/directory into trash atomically, validates
+  relative paths (rejects traversal, absolute paths, `.bh_filesync`,
+  symlinks), updates `index.json` atomically.
+- `restore_entry_with_dest(id, dest?)`: restores to the original path or an
+  explicit relative destination; returns `TrashRestoreError::DestinationExists`
+  if occupied.
+- `purge_entry` / `empty` / `purge_expired`: permanently remove entries;
+  expiry uses `expiry_days` (`None`/0 = keep forever). Index parsing skips
+  invalid/unsafe entries; reads/writes go through `SafeRoot`.
+
+---
+
+### 4.15 `html.rs` — Embedded Assets
+
+All web assets are compiled into the binary:
 
 | Constant | Source | Purpose |
 |----------|--------|---------|
-| `SETUP_HTML` | `assets/setup.html` | Initial setup page |
-| `PORTAL_HTML` | `assets/portal.html` | Login / portal page |
-| `ADMIN_DASHBOARD_HTML` | `assets/admin.html` | Admin dashboard |
-| `FILEBROWSER_HTML` | `assets/filebrowser.html` | File browser UI |
-| `SHARE_ERROR` | `assets/share_error.html` | Share link error page |
-| `PASSWORD_SHARE` | `assets/password_share.html` | Password-protected share prompt |
-| `FLAT_KIT_CSS` | `assets/flatkit.css` | UI stylesheet |
-| `DODECAHEDRON_SVG` | inline (40x40) | ByteHive icon |
-| `PASSWORD_SHARE_ERROR` | inline | Password share error content |
+| `SETUP_HTML` | `assets/setup.html` | First-run admin password page (`/setup`) |
+| `PORTAL_HTML` | `assets/app.html` | Main SPA (`/`) |
+| `ADMIN_DASHBOARD_HTML` | `assets/app.html` | Same SPA (`/admin`, admin only) |
+| `APP_CORE_JS` | `assets/app-core.js` | SPA core, login, events store/console, shell |
+| `APP_OPS_JS` | `assets/app-ops.js` | Operations UI + setup wizards |
+| `APP_FILES_JS` | `assets/app-files.js` | Files (File Browser) UI |
+| `APP_NOTES_JS` | `assets/app-notes.js` | Notes UI |
+| `NOTES_HTML` | `assets/notes.html` | Standalone notes page (`/apps/notes`) |
+| `FLAT_KIT_CSS` | `assets/shared.css` | Shared stylesheet |
+| `SHARE_ERROR` | `assets/share_error.html` | Public link error page |
+| `PASSWORD_SHARE` | `assets/password_share.html` | Password-protected link prompt |
+| `PASSWORD_SHARE_ERROR` | inline | Password error fragment |
+| `BYTEHIVE_ICON_32_PNG` / `BYTEHIVE_ICON_64_PNG` | `assets/*.png` | PNG icons |
+| `DODECAHEDRON_SVG` | inline SVG | Brand mark |
+
+`http.rs` additionally embeds `bytehive-icon.svg` and `bytehive-logo-full.svg`.
 
 ---
 
-### 4.9 `error.rs` -- CoreError
+### 4.16 `error.rs` — CoreError
 
 ```rust
 enum CoreError {
@@ -570,133 +739,156 @@ enum CoreError {
 }
 ```
 
-- Implements `Display` and `std::error::Error`
-- Implements `From<io::Error>` for ergonomic `?` usage
+Implements `Display`, `std::error::Error`, and `From<io::Error>`.
 
 ---
 
-## 5. The Main Binary (`bin/bytehive`)
+## 5. Bundled Apps
+
+### 5.1 FileSyncApp (`crates/filesync`)
+
+- Manifest: `name = "filesync"`, `http_prefix = /api/filesync`,
+  `ui_prefix = /apps/filesync`, `show_in_nav = false`.
+- Subscribes to: `core.user.deleted`, `share.created`, `share.deleted`,
+  `grant_added`, `grant_revoked`.
+- Publishes: filesync file/stats events, `filesync.client_joined`, and
+  `security.known_client.pending/approved/rejected/revoked/updated`.
+- Config: `mode` (`server`/`client`), `bind_addr` (server), client
+  `shares[]` (`name`, `server_addr`, `local`, `share_id`, `adopt`),
+  `exclude_patterns`, `exclude_regex`, `trash_expiry_days`,
+  `full_scan_interval_secs`.
+- Server mode builds one `SyncEngine` per framework share (from
+  `AppContext.shares`), enforces share markers/ACL through the bound client
+  user, loads `KnownClients` from `[[filesync_known_clients]]` and persists
+  changes via `ConfigStore`, and serves `/api/filesync/*`.
+- Client mode validates per-share bindings, starts one `Client` thread per
+  share, caches the bound `share_id` back into `[[apps.filesync.shares]]`,
+  and exposes adopt/retry/trash APIs.
+- TLS is mutual TLS 1.3 only; certificates are persisted under
+  `<config_dir>/filesync/`. Fingerprints are BLAKE3 hashes of certificate DER.
+- `POST /api/filesync/client-requests` lets any authenticated user register a
+  pending known-client record with `requested_user`; admin approval sets
+  `bound_user` (defaulting to `requested_user`), and `ShareBind` requires a
+  bound user with read access to the share.
+- Standalone `filesync-gui` has its own config
+  (`<platform config dir>/bytehive-filesync/config.toml`), wizard, device
+  approval flow, and dashboard; it does not read framework config.
+- Full protocol/API details live in
+  [`crates/filesync/README.md`](../crates/filesync/README.md).
+
+### 5.2 FileBrowserApp (`crates/filebrowser`)
+
+- Manifest: `name = "filebrowser"`, `http_prefix = /api/filebrowser`,
+  `ui_prefix = /apps/filebrowser`, `show_in_nav = true`, `nav_label = Files`.
+- Publishes: `security.share.created`, `security.share.revoked`,
+  `share.created`, `share.deleted`, `grant_added`, `grant_revoked`,
+  `filebrowser.upload`, `filebrowser.download`, `filebrowser.mkdir`,
+  `filebrowser.delete`, `filebrowser.rename`.
+- Config: only `max_upload_mb` (default 200) and `allow_delete` (default
+  true). App-level `root` keys are ignored; the app serves framework
+  `[[shares]]` exclusively.
+- Starts successfully with no shares; share-scoped endpoints return 409
+  `{"error":"no shares configured"}` until at least one share exists.
+- UI: `GET /apps/filebrowser*` → `302 /#files`; no legacy HTML UI.
+- All operations resolve a share (explicit `share` param/header or the only
+  accessible/configured share) and enforce `ShareStore` roles (viewer read,
+  editor write; admin/owner implicit editor; directory mutation refuses if a
+  descendant is below editor). `/spaces`, `/spaces/:id/adopt`, `/spaces/:id`,
+  `/space-grants`, `/principals`, `/spaces-defs` manage shares and grants.
+- Public links (`/api/filebrowser/share`, `/batch-share`, `/shares`,
+  `DELETE /share`) are persisted in `<config_dir>/filebrowser_links.json`
+  (atomic, 0600, expired/legacy pruned, Argon2id password hashes never
+  returned). `/s/:token` serves a file or ACL-filtered directory ZIP after
+  re-checking the creator's current role; optional password and expiry.
+- Deletions move to the per-share `TrashManager`; trash endpoints list,
+  restore, purge, and purge-expired; `[apps.filesync].trash_expiry_days` is
+  honored.
+- Full API reference: [`crates/filebrowser/README.md`](../crates/filebrowser/README.md).
+
+### 5.3 NotesApp (`crates/notes`)
+
+- Manifest: `name = "notes"`, `http_prefix = /api/notes`,
+  `ui_prefix = /apps/notes`, `show_in_nav = true`, `nav_label = Notes`.
+- Config: `[apps.notes] share_id`, `folder` (default `"Notes"` relative to the
+  share root), `max_note_bytes` (default 1,000,000). Empty `share_id` selects
+  local JSON mode (`<config_dir>/notes.json`); otherwise notes are `.md` files
+  under `<share>/<folder>` with ShareStore ACL checks.
+- UI: `GET /apps/notes` and `/apps/notes/*` serve embedded `notes.html`.
+- API: GET `/list?prefix=`, `/read?path=`, `/search?q=`; POST `/write`,
+  `/mkdir`, `/rename`; DELETE `/delete?path=`. All require a signed-in user.
+- Publishes `notes.created`, `notes.updated`, `notes.deleted`,
+  `notes.renamed` with `share_id`, `path`, `user` (local mode uses
+  `share_id = "local"`).
+- Registered at startup only when `[apps.notes]` exists.
+
+---
+
+## 6. The Main Binary
 
 **File:** `bin/bytehive/src/main.rs`
 
-**CLI:** Single flag `-c` / `--config` (default: `"config.toml"`).
-About string: `"ByteHive personal cloud framework"`.
+- CLI: `-c` / `--config` (default `config.toml`).
+- `load_config`: a missing file starts with built-in defaults and a notice;
+  an unreadable/corrupt/invalid file refuses to start (`exit(1)`), never
+  rewriting the file.
+- Startup sequence:
 
-### Startup Sequence
+```mermaid
+sequenceDiagram
+    participant Main as main()
+    participant Cfg as ConfigStore / FrameworkConfig
+    participant Log as logging.rs
+    participant Bus as MessageBus
+    participant US as UserStore
+    participant Auth as Auth
+    participant Shares as ShareStore
+    participant Reg as AppRegistry
+    participant Apps as Bundled apps
+    participant HTTP as ApiServer
 
-1. Parse CLI args
-2. Load `FrameworkConfig` + raw TOML string
-3. Set `RUST_LOG` environment variable from `framework.log_level`, init `env_logger`
-4. Create `MessageBus`
-5. Create `UserStore` (populated with users, groups, api_keys, admin_token, config_path, raw_config)
-6. Create `Auth` (with `http_token`)
-7. Create `AppRegistry`
-8. **Conditional app registration** -- only if `cfg.apps` contains `"filesync"`:
-   - Register `FileSyncApp::new()`
-   - Register `FileBrowserApp::new(cfg)` -- receives framework config to resolve filesync root
-9. Start `ApiServer` (on `http_addr`)
-10. Main thread sleeps in a **60-second loop** (keeps process alive)
+    Main->>Cfg: load config (fail-closed) + read_raw
+    Main->>Log: init RUST_LOG + TeeLogger (stderr + server.log)
+    Main->>Bus: new()
+    Main->>Log: spawn_bus_logger + spawn_cleanup
+    Main->>US: new(users, groups, api_keys, http_token, config_path, raw)
+    Main->>Auth: new(http_token)
+    Main->>Shares: from_config(cfg, config_path)
+    Main->>Reg: new(bus, cfg, user_store, config_path, shares)
+    Main->>Reg: define_app catalog (filesync, filebrowser, notes)
+    alt [apps.filesync] configured
+        Main->>Reg: register FileSyncApp
+    end
+    alt [apps.filebrowser] or [apps.filesync] configured
+        Main->>Reg: register FileBrowserApp
+    end
+    alt [apps.notes] configured
+        Main->>Reg: register NotesApp
+    end
+    Note over Reg,Apps: register() creates AppContext (incl. shares),<br/>wires subscriptions, calls app.start()
+    Main->>Main: bind TcpListener (fail-closed)
+    Main->>HTTP: start_with_listener
+    Main->>Main: sleep loop (60 s)
+```
 
----
-
-## 6. Design Decisions
-
-### 1. Threads over Async
-
-All app code uses `std::thread` + `crossbeam_channel`. The Axum/Tokio runtime is
-isolated inside `http.rs` with exactly **2 worker threads**. Apps never touch
-async code, which keeps the plugin API simple and avoids coloured-function
-problems.
-
-### 2. One Config File
-
-A single `config.toml` contains `[framework]` settings plus `[apps.<name>]`
-sections for each app. Auth sections (`[[users]]`, `[[groups]]`, `[[api_keys]]`)
-are auto-spliced on writes, preserving all other content.
-
-### 3. Bus-First IPC
-
-Apps communicate exclusively through the message bus by publishing JSON events to
-named topics and subscribing to topic patterns. Apps **never call each other
-directly**, ensuring loose coupling and allowing new apps to observe events
-without modifying existing code.
-
-### 4. Object-Safe App Trait
-
-The `App` trait uses only concrete types in its methods (no generics), allowing
-apps to be stored as `Arc<dyn App>` and managed uniformly by the registry.
-
-### 5. TLS 1.3 Only for Filesync
-
-The sync protocol uses TLS 1.3 exclusively with:
-- Cipher suites: **AES-256-GCM** + **ChaCha20-Poly1305**
-- Mutual TLS with persisted **ECDSA P-384** certificates
-- No fallback to older TLS versions
-
-### 6. TOFU Trust Model
-
-Trust-On-First-Use: the client pins the server's certificate fingerprint on first
-connection. The server maintains a known-clients store with three states:
-**pending**, **allowed**, **rejected**. New clients require explicit approval.
-
-### 7. Config Auto-Persistence
-
-Both `UserStore` and `KnownClients` splice their changes into `config.toml`
-using a line-by-line parser that preserves sections belonging to other components.
-This means auth changes, client approvals, and similar state mutations are
-automatically saved without overwriting unrelated config.
-
-### 8. Embedded Web Assets
-
-HTML, CSS, and SVG files are compiled into the binary via `include_str!`. This
-enables zero-dependency deployment -- the entire application is a single
-executable with no external file dependencies.
-
-### 9. Graceful Shutdown
-
-A crossbeam shutdown channel is created per app and propagated via
-`AppContext.shutdown`. Worker threads monitor this receiver and exit cleanly.
-`stop_all()` shuts down apps in **reverse** registration order.
+- App registration is gated by config sections: `filesync` requires
+  `[apps.filesync]`; `notes` requires `[apps.notes]`; `filebrowser` registers
+  when `[apps.filebrowser]` or `[apps.filesync]` is present (it serves
+  framework shares only).
+- Unconfigured catalog apps appear in `/api/core/status` and `/api/core/apps`
+  with status `not_configured` so the setup wizard can configure and start
+  them.
 
 ---
 
 ## 7. Data Flow: Startup Sequence
 
-```mermaid
-sequenceDiagram
-    participant Main as main()
-    participant Cfg as FrameworkConfig
-    participant Bus as MessageBus
-    participant US as UserStore
-    participant Auth as Auth
-    participant Reg as AppRegistry
-    participant FS as FileSyncApp
-    participant FB as FileBrowserApp
-    participant HTTP as ApiServer
+See the sequence diagram in §6. Three points are worth emphasizing:
 
-    Main->>Cfg: load(config_path)
-    Main->>Cfg: load_raw(config_path)
-    Main->>Main: set RUST_LOG, init env_logger
-    Main->>Bus: new()
-    Main->>US: new(users, groups, api_keys, admin_token, config_path, raw_config)
-    Main->>Auth: new(http_token)
-    Main->>Reg: new(bus, config, user_store, config_path)
-
-    alt cfg.apps contains filesync
-        Main->>FS: FileSyncApp::new()
-        Main->>Reg: register(filesync)
-        Main->>FB: FileBrowserApp::new(cfg)
-        Main->>Reg: register(filebrowser)
-    end
-
-    Main->>Reg: start all registered apps
-    Note over Reg: For each app: create AppContext,<br/>call app.start(), wire_subscriptions()
-
-    Main->>HTTP: start(addr, registry, bus, auth, users, web_root)
-    Note over HTTP: Spawns http-api thread<br/>with Tokio runtime (2 workers)
-
-    Main->>Main: sleep loop (60s intervals)
-```
+1. **Logging comes first** so startup errors are visible and persisted.
+2. **ShareStore is constructed once** and shared with core HTTP, FileBrowser,
+   FileSync and Notes through `AppContext.shares`.
+3. **App start happens during `register()`**; a failing app leaves a `failed`
+   slot with `status_detail` instead of crashing the server.
 
 ---
 
@@ -706,236 +898,383 @@ sequenceDiagram
 sequenceDiagram
     participant Client as Browser / API Client
     participant Axum as Axum Router
-    participant MW as auth_middleware
-    participant Admin as admin_middleware
-    participant Proxy as proxy_handler
+    participant AuthMW as auth_middleware / admin_middleware
+    participant Handler as Core handler / SSE / log query
+    participant Proxy as proxy_handler / share_handler
     participant Reg as AppRegistry
     participant App as App.handle_http
 
     Client->>Axum: HTTP request
-    Axum->>Axum: Match route
-
-    alt Public route (/, /setup, /api/auth/login, etc.)
-        Axum->>Axum: Handle directly, no middleware
-    end
-
-    alt Authenticated route (/api/*, /apps/*)
-        Axum->>MW: auth_middleware
-        MW->>MW: Check needs_setup, redirect if true
-        MW->>MW: Resolve auth: cc_session, Bearer, ?token=
-        MW->>MW: Refresh session if valid
-        MW->>MW: Inject x-bytehive-user, x-bytehive-role
-        MW->>Proxy: proxy_handler
-        Proxy->>Proxy: Convert Axum Request to HttpRequest
-        Proxy->>Reg: route_http(HttpRequest)
-        Reg->>Reg: Iterate running slots, path_matches()
-        Reg->>App: handle_http(req)
-        App-->>Reg: Option of HttpResponse
-        Reg-->>Proxy: HttpResponse or 404
-        Proxy->>Proxy: Convert HttpResponse to Axum Response
-        Proxy-->>Client: HTTP response
-    end
-
-    alt Admin route (/admin, /api/core/*)
-        Axum->>MW: auth_middleware
-        MW->>Admin: admin_middleware
-        Admin->>Admin: Verify ctx.is_admin()
-        alt Not admin
-            Admin-->>Client: 403 Forbidden
+    alt Public route (/setup, /web/*, /api/auth/login, /api/auth/setup, /s/:token, static assets)
+        Axum->>Handler: Handle without auth (or share_handler → registry)
+    else Authenticated route (/api/auth/me*, /api/auth/logout, /api/*, /apps/*)
+        Axum->>AuthMW: auth_middleware
+        AuthMW->>AuthMW: needs_setup → 302 /setup
+        AuthMW->>AuthMW: resolve identity (cc_session, then Bearer/?token=)
+        AuthMW->>AuthMW: refresh session; inject x-bytehive-user/role
+        alt no auth
+            AuthMW-->>Client: 401 (or 302 /?redirect= for /apps/*)
+        else authenticated
+            AuthMW->>Proxy: proceed
+            Proxy->>Reg: route_http(HttpRequest)
+            Reg->>Reg: match running slots by http_prefix/ui_prefix
+            Reg->>App: handle_http(req)
+            App-->>Reg: HttpResponse or None
+            Reg-->>Proxy: HttpResponse or 404
+            Proxy-->>Client: HTTP response
         end
-        Admin->>Axum: Proceed to admin handler
+    else Admin route (/admin, /api/core/*)
+        Axum->>AuthMW: auth_middleware then admin_middleware
+        AuthMW->>AuthMW: require ctx.is_admin()
+        alt not admin
+            AuthMW-->>Client: 403 (or 302 /?redirect=/admin)
+        else admin
+            AuthMW->>Handler: core handler (config, users, shares, logs, etc.)
+            Handler-->>Client: JSON / SSE / file
+        end
     end
 ```
 
+`dispatch_to_registry` performs registry routing inside `spawn_blocking` and
+records timing/body-size log lines. Public share links (`/s/:token`) are
+rewritten to `/api/filebrowser/s/:token` and dispatched through the same
+registry path without an auth context.
+
 ---
 
-## 9. Data Flow: Sync Protocol
+## 9. Data Flow: Sync Protocol & Client Approval
+
+### Sync session (mutual TLS 1.3)
 
 ```mermaid
 sequenceDiagram
-    participant Client as Sync Client
+    participant Client as Sync Client / GUI
     participant TLS as TLS 1.3 Layer
-    participant Server as FileSyncApp Server
+    participant Server as FileSync Server
     participant KC as KnownClients
-    participant FS as Filesystem
+    participant ACL as ShareStore ACL
     participant Bus as MessageBus
 
-    Client->>TLS: TCP connect
-    TLS->>TLS: Mutual TLS 1.3 handshake (ECDSA P-384)
-    Client->>Server: Hello node_id, protocol_version 6
-    Server->>KC: Check client fingerprint
-
-    alt Fingerprint is Pending
-        Server-->>Client: ApprovalPending
-    end
-    alt Fingerprint is Rejected
-        Server-->>Client: Rejected
-    end
-    alt Fingerprint is Allowed
-        Server->>Client: Hello
-        Server->>Client: ManifestExchange full file manifest
-        Client->>Client: Disk-space check
-        Client->>Server: ManifestExchange full file manifest
-
-        Note over Server,Client: Diff manifests to determine needed files
-
-        Server->>Client: Send files client needs
+    Client->>TLS: TCP connect + mutual TLS 1.3 handshake (ECDSA P-384)
+    Client->>Server: Hello node_id, protocol_version 11 (credential ignored)
+    Server->>Server: Verify version 11; fingerprint = BLAKE3(client cert DER)
+    Server->>KC: Lookup/upsert client status
+    alt not allowed / no client record
+        Server-->>Client: ApprovalPending (unknown) or Rejected(code)
+        Note over KC,Bus: new unknown → Pending + security.known_client.pending
+        Client->>Client: retry 30 s (pending) / 300 s (rejected)
+    else allowed
+        Server-->>Client: Hello
+        Client->>Server: ShareListRequest OR ShareBind(share_name, share_id?)
+        Server->>ACL: Resolve bound_user → groups → role regions
+        Server-->>Client: ShareList OR ShareBound(share_id, regions)
+        Note over Server,Client: pre-bind phase max 15 s; bound_user required
+        Client->>Server: LedgerExchange + ManifestExchange
+        Server->>Client: LedgerExchange + ManifestExchange
+        Server->>Client: Bundle/LargeFile*/Delete/Rename (filtered by ACL)
         Server->>Client: SyncComplete
-        Client->>Server: Send files server needs
+        Client->>Server: Bundle/LargeFile*/Delete/Rename (editor paths only)
         Client->>Server: SyncComplete
-        Server->>Bus: Publish sync events
-
-        loop Live Sync
-            FS->>Server: inotify event
-            Server->>Server: Debounce 200ms, batch max 2s
-            Server->>Client: Incremental: Bundle, LargeFile, Delete, Rename
-            Client->>Server: Incremental changes same types
-            Server->>Server: Broadcast to all other connected peers
-            Server->>Bus: Publish change events
+        Server->>Bus: sync_stats, client_joined, change events
+        loop Live sync
+            Server->>Server: inotify watcher (per share, debounce 200 ms)
+            Server->>Client: incremental changes (ACL-filtered)
+            Client->>Server: incremental changes + ActionBatchEnd
+            Server->>Client: ChangeAcknowledgment / ActionBatchAck
+            Server->>Bus: file_changed/deleted/renamed, incremental_stats
         end
     end
 ```
 
----
+- Protocol version **11** must match exactly.
+- Fingerprints are **BLAKE3** hashes of the certificate DER (64 lowercase hex
+  chars).
+- `KnownClients` is persisted as `[[filesync_known_clients]]` with statuses
+  `pending`/`allowed`/`rejected`, optional `bound_user` and `requested_user`.
+- Approval requires a `bound_user` that has read access to the target share;
+  approval defaults `bound_user` from `requested_user` when the approval body
+  omits it.
+- Per-share deletion ledgers (`deletion-ledger.json`), client action journals
+  (`action-journal.jsonl`), quarantine/adopt markers, and tripwire holds
+  protect against stale resurrection and large accidental/server-rescan
+  deletions.
 
-## 10. Data Flow: Message Bus
+### Device approval from the standalone GUI
 
 ```mermaid
 sequenceDiagram
-    participant AppA as App A Publisher
-    participant Ctx as AppContext
-    participant Bus as MessageBus
-    participant SubB as App B Subscriber Thread
-    participant SubC as App C Subscriber Thread
-    participant SSE as SSE Bridge Thread
-    participant Browser as Browser EventSource
+    participant User as User
+    participant GUI as filesync-gui wizard
+    participant HTTP as ByteHive HTTP API
+    participant FS as FileSync server
+    participant Admin as Admin (Ops UI/API)
 
-    AppA->>Ctx: publish(app_name, topic, payload)
-    Ctx->>Bus: publish(source, topic, payload)
-    Bus->>Bus: Atomic increment ID, create Arc of BusMessage
-    Bus->>Bus: Match topic against subscription patterns
-
-    par Fan-out to matching subscribers
-        Bus->>SubB: try_send(Arc of BusMessage)
-        Note over Bus,SubB: Non-blocking. Dropped if queue full at 256.
-        SubB->>SubB: crossbeam select loop
-        SubB->>SubB: app_b.on_message(msg)
-    and
-        Bus->>SubC: try_send(Arc of BusMessage)
-        SubC->>SubC: app_c.on_message(msg)
-    and
-        Bus->>SSE: try_send(Arc of BusMessage) subscribed to *
-        SSE->>SSE: Bridge crossbeam to Tokio MPSC
-        SSE->>Browser: Server-Sent Event
-    end
+    GUI->>HTTP: POST /api/auth/login {username, password}
+    HTTP-->>GUI: 200 + cc_session cookie (kept in memory)
+    GUI->>HTTP: GET /api/filebrowser/spaces-defs (cookie)
+    HTTP-->>GUI: visible shares (id, name, owner, role)
+    GUI->>GUI: ensure filesync/client.der exists, compute BLAKE3 fingerprint
+    GUI->>HTTP: POST /api/filesync/client-requests {fingerprint, node_id}
+    HTTP-->>GUI: {ok, status:"pending", requested_user, bound_user}
+    Admin->>HTTP: POST /api/filesync/known-clients/:fp/approve {bound_user?}
+    Note over FS: bound_user defaults to requested_user
+    GUI->>GUI: Connect saves config; dashboard shows Awaiting approval and retries every 15 s
+    FS-->>GUI: client cert accepted, ShareBound, sync starts
 ```
 
 ---
 
-## 11. Complete HTTP Route Map
+## 10. Data Flow: Message Bus & Audit
 
-### Public Routes (no authentication)
+```mermaid
+sequenceDiagram
+    participant AppA as Publisher (App or core handler)
+    participant Audit as audit helper
+    participant Bus as MessageBus
+    participant SubB as App subscriber thread
+    participant SSE as SSE bridge
+    participant Logger as bus logger (bus.jsonl)
+    participant ServerLog as server.log
 
-| Route | Method | Handler | Description |
-|-------|--------|---------|-------------|
-| `/` | GET | `portal_handler` | Login page; redirects to `/setup` if no users exist |
-| `/setup` | GET | `setup_page_handler` | Initial setup page |
-| `/api/auth/login` | POST | `login_handler` | Body: `{ username, password }` |
-| `/api/auth/setup` | POST | `setup_api_handler` | Body: `{ password }` |
-| `/web/*path` | GET | `static_handler` | Static files from `web_root` directory |
-| `/s/:token` | GET, POST | `share_handler` | Public share links (delegates to filebrowser, no auth) |
-| `/bytehive-icon.svg` | GET | -- | Inline SVG icon |
-| `/bytehive-logo-full.svg` | GET | -- | Inline SVG logo |
+    AppA->>Audit: audit::info(bus, topic, actor, payload)
+    Audit->>ServerLog: log line target="audit" (actor, topic, json)
+    Audit->>Bus: publish(source="core", topic, payload+actor)
+    Bus->>Bus: assign id/ts, match subscription patterns
+    par Fan-out (non-blocking try_send)
+        Bus->>SubB: BusMessage (queue depth 256)
+        SubB->>SubB: app.on_message(msg)
+    and
+        Bus->>SSE: BusMessage (subscribed "*")
+        SSE->>SSE: crossbeam → Tokio MPSC → EventSource JSON {id,source,topic,payload,ts}
+    and
+        Bus->>Logger: BusMessage (queue depth 65536)
+        Logger->>Logger: redact sensitive keys; append bus.jsonl
+    end
+```
 
-### Authenticated Routes
+### Event topics (selected, canonical)
 
-| Route | Method | Handler | Description |
-|-------|--------|---------|-------------|
-| `/api/auth/me` | GET | `me_handler` | Current user info |
-| `/api/auth/logout` | POST | `logout_handler` | End session |
-| `/api/*` | ANY | `proxy_handler` | Routes to app via `registry.route_http()` |
-| `/apps/*` | ANY | `proxy_handler` | Routes to app UI via `registry.route_http()` |
+| Source | Topics |
+|--------|--------|
+| Auth / session | `auth.login`, `auth.login_failed`, `auth.logout`, `auth.setup_completed` |
+| Framework / ops | `core.framework.config_updated`, `core.onboarding.completed`, `core.spaces.updated`, `core.settings.updated` |
+| Apps | `core.app.started`, `core.app.stopped`, `core.app.restarted`, `core.app.failed`, `core.app.config_updated`, `core.app.config_removed` |
+| Users & groups | `core.user.created`, `core.user.updated`, `core.user.deleted`, `core.group.created`, `core.group.deleted`, `core.group.member_added`, `core.group.member_removed` |
+| Security | `security.apikey.created`, `security.apikey.revoked`, `security.known_client.pending/approved/rejected/revoked/updated`, `security.share.created`, `security.share.revoked` |
+| Shares / grants | `share.created`, `share.deleted`, `grant_added`, `grant_revoked` |
+| File Browser | `filebrowser.upload`, `filebrowser.download`, `filebrowser.mkdir`, `filebrowser.delete`, `filebrowser.rename` |
+| FileSync | `filesync.file_changed`, `filesync.file_deleted`, `filesync.file_renamed`, `filesync.conflict_copy`, `filesync.permission_denied`, `filesync.local_only`, `filesync.sync_complete`, `filesync.sync_stats`, `filesync.incremental_stats`, `filesync.root_stats`, `filesync.client_joined` |
+| Notes | `notes.created`, `notes.updated`, `notes.deleted`, `notes.renamed` |
 
-### Admin Routes (admin group required)
+Every audited core mutation emits its bus event and a matching `audit`-target
+server-log line (with actor). Credentials, raw tokens, passwords and API keys
+are never placed in event payloads.
 
-| Route | Method | Handler | Description |
-|-------|--------|---------|-------------|
-| `/admin` | GET | `admin_handler` | Admin dashboard HTML |
-| `/api/core/status` | GET | `core_status_handler` | System status |
-| `/api/core/apps` | GET | `list_apps_handler` | List all registered apps |
-| `/api/core/apps/:name` | GET | `app_info_handler` | Single app info |
-| `/api/core/apps/:name/config` | PUT | `update_config_handler` | Update app config |
-| `/api/core/apps/:name/start` | POST | `start_app_handler` | Start an app |
-| `/api/core/apps/:name/stop` | POST | `stop_app_handler` | Stop an app |
-| `/api/core/apps/:name/restart` | POST | `restart_app_handler` | Restart an app (300 ms pause) |
-| `/api/core/events` | GET | `events_handler` | SSE event stream |
-| `/api/core/users` | GET | `list_users_handler` | List all users |
-| `/api/core/users` | POST | `create_user_handler` | Create a user |
-| `/api/core/users/:username` | PUT | `update_user_handler` | Update a user |
-| `/api/core/users/:username` | DELETE | `delete_user_handler` | Delete a user |
-| `/api/core/groups` | GET | `list_groups_handler` | List all groups |
-| `/api/core/groups` | POST | `create_group_handler` | Create a group |
-| `/api/core/groups/:name` | DELETE | `delete_group_handler` | Delete a group |
-| `/api/core/groups/:name/members/:username` | POST | `add_member_handler` | Add user to group |
-| `/api/core/groups/:name/members/:username` | DELETE | `remove_member_handler` | Remove user from group |
-| `/api/core/apikeys` | GET | `list_apikeys_handler` | List all API keys |
-| `/api/core/apikeys` | POST | `create_apikey_handler` | Create an API key |
-| `/api/core/apikeys/:name` | DELETE | `revoke_apikey_handler` | Revoke an API key |
-| `/api/core/config/export` | GET | `export_config_handler` | Export full config |
+### Web UI events & logs
+
+- `/api/core/events` is an admin-only SSE stream (all bus messages).
+- The admin SPA loads the last **24 hours** of persisted bus events on load
+  (`GET /api/core/logs/events?since=<now-24h>&limit=1000`) into a shared
+  event store, merges/dedups them with live SSE by event id, and the console
+  uses the same store. **Events** tab supports paging older history through
+  `before_id`.
+- The **Events** tab has **Events** and **Server log** source tabs. Server log
+  loads the last 24 hours initially (`GET /api/core/logs/server?since=...`),
+  supports **Refresh** and **Load older** via the returned cursor; level and
+  search filters are client-side over loaded lines.
 
 ---
 
-## 12. Access Model
+## 11. Logging & Log Query API
+
+### Admin-only query endpoints
+
+| Route | Method | Params | Response |
+|-------|--------|--------|----------|
+| `/api/core/logs/events` | GET | `since`, `until`, `before_id`, `limit` (1–1000, default 200), `topic`, `source`, `q` | `{events:[{id,ts,source,topic,payload}],has_more,next_before_id}` newest-first |
+| `/api/core/logs/server` | GET | `since`, `until`, `before` (cursor `v1:rot:line`), `limit` (1–1000, default 200), `level`, `q` | `{lines:[{ts,level,target,message,raw}],has_more,next_cursor}` newest-first |
+
+- Missing log files/directories return empty pages; malformed lines are
+  skipped. Invalid numeric params/limit or an invalid server cursor return
+  `400`.
+- `next_before_id` / `next_cursor` are non-null only when `has_more` is true.
+- Bus `ts` is epoch milliseconds derived from the JSONL `timestamp`; server
+  `ts` is parsed from the log line timestamp. `topic` is a substring filter;
+  `source` is exact; event `q` searches topic/source/payload; server `q`
+  searches message/target; `level` matches exact level case-insensitively.
+
+---
+
+## 12. Complete HTTP Route Map
+
+### Public routes (no authentication)
+
+| Route | Method | Handler | Description |
+|-------|--------|---------|-------------|
+| `/` | GET | `portal_handler` | Main SPA (`app.html`); redirects to `/setup` if no users exist |
+| `/setup` | GET | `setup_page_handler` | Standalone first-run password page (`setup.html`); redirects to `/` after setup |
+| `/api/auth/login` | POST | `login_handler` | Body `{username,password}`; creates session cookie |
+| `/api/auth/setup` | POST | `setup_api_handler` | Body `{password}`; only when no users exist |
+| `/web/*path` | GET | `static_handler` | Static files from `web_root` (404 if unset) |
+| `/s/:token` | GET, POST | `share_handler` | Public share link; forwarded to File Browser `/api/filebrowser/s/:token` |
+| `/bytehive-icon.svg`, `/bytehive-logo-full.svg` | GET | asset handlers | Embedded SVG branding |
+| `/bytehive_icon_32x32.png`, `/bytehive_icon_64x64.png` | GET | asset handlers | Embedded PNG icons |
+| `/bytehive-app-core.js`, `/bytehive-app-ops.js`, `/bytehive-app-files.js`, `/bytehive-app-notes.js` | GET | asset handlers | Embedded SPA scripts |
+
+### Authenticated routes
+
+Session cookie `cc_session`, Bearer API key/token, or `?token=` query param.
+
+| Route | Method | Handler | Description |
+|-------|--------|---------|-------------|
+| `/api/auth/me` | GET | `me_handler` | Current user `{username,display_name,groups}` |
+| `/api/auth/me/apps` | GET | `me_apps_handler` | Registered apps shown in nav with a UI prefix |
+| `/api/auth/me/settings` | GET, PATCH | settings handlers | Per-user UI settings |
+| `/api/auth/logout` | POST | `logout_handler` | Destroy session and clear cookie |
+| `/api/*` | ANY | `proxy_handler` | Route to running app matching `http_prefix` |
+| `/apps/*` | ANY | `proxy_handler` | Route to running app matching `ui_prefix`; unauthenticated → `302 /?redirect=…` |
+| `/apps/filebrowser`, `/apps/filebrowser/*` | GET | FileBrowserApp | `302 /#files` (legacy HTML UI removed) |
+| `/apps/notes`, `/apps/notes/*` | GET | NotesApp | Serves embedded `notes.html` |
+
+### Admin routes (admin group required)
+
+| Route | Method | Description |
+|-------|--------|-------------|
+| `/admin` | GET | Ops SPA (`app.html`) |
+| `/api/core/status` | GET | `{status,framework,apps}` including unconfigured catalog apps |
+| `/api/core/apps` | GET | List available apps (`{apps:[AppInfo]}`) |
+| `/api/core/apps/:name` | GET | App info (slot or unconfigured catalog entry) |
+| `/api/core/apps/:name/config` | PUT | Save `[apps.<name>]` — body `{toml}` |
+| `/api/core/apps/:name/config` | DELETE | Remove app config and stop/remove its slot |
+| `/api/core/apps/:name/start` | POST | Start stopped/failed app or register+start configured catalog app |
+| `/api/core/apps/:name/stop` | POST | Stop a running app |
+| `/api/core/apps/:name/restart` | POST | Restart app (300 ms pause; starts unregistered configured catalog app) |
+| `/api/core/onboarding` | GET | `{completed}` (explicit `[onboarding] completed`, else legacy non-empty `[apps]`) |
+| `/api/core/onboarding/complete` | POST | Persist `[onboarding] completed = true` |
+| `/api/core/config/export` | GET | Export TOML: users (with password hashes), groups, API keys (raw `key` omitted), shares/grants/spaces |
+| `/api/core/framework/config` | GET | Framework settings (`http_token_set` boolean, not token) |
+| `/api/core/framework/config` | PUT | Save `[framework]` (`http_addr`, `web_root`, `log_level`, optional `http_token`; restart to apply) |
+| `/api/core/events` | GET | SSE stream of all bus messages |
+| `/api/core/logs/events` | GET | Query persisted bus events |
+| `/api/core/logs/server` | GET | Query persisted server log lines |
+| `/api/core/spaces` | GET | List `[spaces] base_dirs` |
+| `/api/core/spaces` | PUT | Replace base dirs — body `{base_dirs:[...]}` |
+| `/api/core/shares` | GET | List `[[shares]]` definitions |
+| `/api/core/shares` | POST | Create/adopt share — body `{name,path,adopt_id?}` |
+| `/api/core/shares/:id` | DELETE | Delete share by id or name (files kept; marker/grants removed) |
+| `/api/core/shares/:id/folders` | GET | List nested folders in a share (safe, max depth 16 / 500 entries) |
+| `/api/core/users` | GET, POST | List users / create user (`password`, optional `display_name`, `groups` default `["user"]`) |
+| `/api/core/users/:username` | PUT, DELETE | Update (`display_name?`,`password?`) / delete user (cascades grants, reassigns shares, clears known-client bindings) |
+| `/api/core/groups` | GET, POST | List / create groups |
+| `/api/core/groups/:name` | DELETE | Delete group (built-ins `admin`/`user` protected; cascades group grants) |
+| `/api/core/groups/:name/members/:username` | POST, DELETE | Add/remove member |
+| `/api/core/apikeys` | GET, POST | List API keys (no raw keys) / create (`name`,`as_user`,`expires_ms?`; raw key returned once) |
+| `/api/core/apikeys/:name` | DELETE | Revoke API key |
+
+### App API routes
+
+| Prefix | App | Notes |
+|--------|-----|-------|
+| `/api/filebrowser/*` | FileBrowserApp | Status/discovery, spaces/shares/grants, file ops, public links, trash — see `crates/filebrowser/README.md` |
+| `/api/filebrowser/s/:token` | FileBrowserApp | Public link target (reached via `/s/:token`) |
+| `/api/filesync/*` | FileSyncApp | Status, manifest, rescan, known-clients, client-requests, shares adopt/retry, trash, holds — see `crates/filesync/README.md` |
+| `/api/notes/*` | NotesApp | list/read/write/mkdir/rename/search/delete |
+
+---
+
+## 13. Access Model
+
+### Framework groups & authentication
 
 | Group | Permissions |
 |-------|-------------|
-| **admin** | Full access: all APIs, ops dashboard, user/group/key management |
-| **user** | Read/write access to app APIs (`can_write()` returns `true`) |
-| **any other** | App-defined semantics; `can_write()` returns `false` |
+| `admin` | Full access: all APIs, Ops UI, user/group/API-key/share/log management |
+| `user` | Standard access (`can_write()` true), app APIs subject to share ACLs |
+| Any other | App-defined semantics; `can_write()` false by default |
 
-- `admin` and `user` are **built-in groups** and cannot be deleted.
-- Auth resolution priority: **session cookie** then **Bearer token** then **`?token=` query parameter**.
-- All credential comparisons use **constant-time** operations.
-- Password hashing uses **Argon2** with `OsRng`; legacy SHA-256 hashes are explicitly rejected.
-- Sessions have an **8-hour TTL** (28,800,000 ms) and are refreshed on each valid request.
+- Built-in groups `admin` and `user` cannot be deleted.
+- Auth resolution: valid `cc_session` cookie session first, then
+  `Authorization: Bearer <token>` (or `?token=<token>`) evaluated by
+  `authenticate_credential`: session token → non-expired API key → static
+  `admin_token`. All credential comparisons are constant-time.
+- Passwords use Argon2id; legacy SHA-256 hashes are rejected on login.
+- Sessions have an **8-hour TTL** and refresh on each authenticated request.
+- **API keys** are admin-created only (`/api/core/apikeys`). The raw key is
+  shown once. A key acts as its `as_user` label: its groups are resolved from
+  that user label's *current* group memberships. It never implicitly grants
+  admin — bind it to a user in the `admin` group for full access. Optional
+  `expires_ms`.
+- Static `http_token` (if set) is accepted as an admin token; empty disables
+  it.
+
+### Share ACL (`[[shares]]` / `[[grants]]` / `[spaces]`)
+
+- Grants have `share_id`, `principal_type` (`user`|`group`), `principal`,
+  `role` (`viewer`|`editor`), `prefix`.
+- Effective role: `admin` and share `owner` are always `editor`; otherwise
+  longest matching prefix wins, a direct user grant beats group grants at the
+  same prefix, and among group grants the maximum role wins. No matching grant
+  means denied (implicit deny; no explicit deny grant).
+- `viewer` = read + download; `editor` = read + write (upload, mkdir, delete,
+  rename, copy, write). Directory mutations are refused if a descendant path
+  has a role below editor.
+- File Browser, FileSync (server-side per-connection `AccessView` and live
+  `AccessChanged`/`AccessRevoked`) and Notes (share-backed mode) all enforce
+  the same `ShareStore` roles.
+- Deleting a user removes their direct grants and reassigns their shares to
+  `admin`; deleting a group removes its grants; FileSync also clears
+  `bound_user` on clients bound to a deleted user.
+
+### Public share links
+
+- Created only by a caller with editor access at the target path (or link
+  owner/admin can revoke); target must be inside an existing `ShareDef`.
+- Optional password (Argon2id, never returned by the API) and optional expiry;
+  rate-limited 5 failed attempts / 15 minutes per token.
+- Persisted at `<config_dir>/filebrowser_links.json` (atomic, 0600, pruned of
+  expired/legacy links on load and every 5 minutes).
+- `/s/<token>` accesses the target without framework authentication, but
+  re-checks the link creator's current role on the share before serving. File
+  downloads are read-only; directory downloads are ACL-filtered ZIPs.
 
 ---
 
-## 13. Adding a New App
+## 14. Adding a New App
 
-### Step-by-Step
-
-1. **Create the crate** under `crates/myapp/` with a `Cargo.toml` depending on `bytehive-core` and a `src/lib.rs`.
-
-2. **Implement the `App` trait:**
-   - `manifest()` -- Return an `AppManifest` with a unique name, version, prefixes, etc.
-   - `start(ctx)` -- Spawn worker threads using `std::thread`. Store `JoinHandle`s. Return quickly.
-   - `stop()` -- Signal threads to stop (via `ctx.shutdown`), join all handles, flush state.
-   - `handle_http(req)` -- (Optional) Handle HTTP requests matching your `http_prefix`/`ui_prefix`.
-   - `on_message(msg)` -- (Optional) React to bus messages matching your `subscriptions`.
-
-3. **Add to workspace:** Add `"crates/myapp"` to the `[workspace.members]` array in the root `Cargo.toml`.
-
-4. **Add dependency:** Add `bytehive-myapp` to `bin/bytehive/Cargo.toml`.
-
-5. **Register in main:** In `bin/bytehive/src/main.rs`, call `registry.register(MyApp::new())`.
-
-6. **Add config section:** Add `[apps.myapp]` to `config.toml` with any app-specific settings.
-
-7. **Use the `AppContext`:**
-   - `ctx.shutdown` -- Monitor this `Receiver<()>` in worker threads to detect stop signals.
-   - `ctx.bus` -- Publish events and subscribe to topics for inter-app communication.
-   - `ctx.config` -- Read typed configuration via `config.get::<T>(key)`.
-   - `ctx.auth_service` -- Validate credentials via `ctx.authenticate(credential)`.
+1. **Create the crate** under `crates/myapp/` with a `Cargo.toml` depending on
+   `bytehive-core` and `src/lib.rs`.
+2. **Implement `App`**:
+   - `manifest()` — unique name, version, prefixes, nav metadata,
+     subscriptions, publishes.
+   - `start(ctx)` — validate config via `ctx.config`, spawn threads (use
+     `ctx.shutdown`), store state; return quickly.
+   - `stop()` — signal/join threads, flush state.
+   - `handle_http(req)` — optional; handle paths under `http_prefix` /
+     `ui_prefix`.
+   - `on_message(msg)` — optional; react to subscribed bus topics.
+3. **Add to workspace & binary dependencies** (`Cargo.toml` members,
+   `bin/bytehive/Cargo.toml`).
+4. **Define the app in the catalog** in `bin/bytehive/src/main.rs` with
+   `registry.define_app(Arc::new(|fw| Arc::new(MyApp::new()) ...))`, and
+   register it at startup when its config section exists.
+5. **Add config** under `[apps.myapp]` and document it.
+6. **Use `AppContext`**: `bus`, `config`, `shares` (`ShareStore` ACL),
+   `auth_service`, `config_path`/`config_dir()`, `shutdown`; persist changes
+   through `ConfigStore`.
 
 ### Guidelines
 
-- **Never use async** in your app code. Use `std::thread` + `crossbeam_channel`.
-- **Return from `start()` quickly** -- spawn threads, do not block.
-- **Publish events** for anything other apps might care about.
-- **Use `ctx.shutdown`** in all thread loops to enable graceful shutdown.
-- **Prefix HTTP paths** -- Use `http_prefix` for API routes and `ui_prefix` for UI routes to avoid collisions.
+- **Never use async** in app code; use `std::thread` +
+  `crossbeam_channel`. The Axum/Tokio runtime is isolated to `http.rs`.
+- Return from `start()` quickly.
+- Publish bus events for anything other apps or the UI might observe, and
+  write `audit`-target log lines for mutations with an actor.
+- Use `SafeRoot`/`RelPath` for filesystem access; never follow symlinks or
+  touch `.bh_filesync` from user paths.
+- Prefix HTTP paths with `http_prefix` for API and `ui_prefix` for UI routes
+  to avoid collisions.
 
 ---
 
-*This document is generated from the ByteHive codebase. Update it when the architecture changes.*
+*This document reflects the current codebase. Update it when the architecture
+changes.*

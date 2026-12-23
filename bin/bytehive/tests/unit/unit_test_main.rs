@@ -241,7 +241,7 @@ fn register_filesync_success_server_mode() {
 }
 
 #[test]
-fn register_filebrowser_logs_failure_for_unusable_root() {
+fn register_filebrowser_ignores_legacy_root_and_starts_without_shares() {
     let (d, cfg_path) = tmp_file("config.toml", None);
     let blocker = cfg_path.parent().unwrap().join("blocker");
     std::fs::write(&blocker, b"not a dir").unwrap();
@@ -256,15 +256,8 @@ fn register_filebrowser_logs_failure_for_unusable_root() {
     register_filebrowser(&registry, &cfg);
     let info = registry
         .app_info("filebrowser")
-        .expect("failed app retained");
-    assert_eq!(info.status, bytehive_core::AppStatus::Failed);
-    assert!(
-        info.status_detail
-            .as_deref()
-            .map(|d| !d.is_empty())
-            .unwrap_or(false),
-        "failed registration should keep a detail message"
-    );
+        .expect("filebrowser registered");
+    assert_eq!(info.status, bytehive_core::AppStatus::Running);
     registry.stop_all();
     drop(d);
 }

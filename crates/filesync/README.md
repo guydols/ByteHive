@@ -10,7 +10,7 @@ or standalone via the `filesync-gui` binary.
 | **Binaries** | `filesync-gui` (standalone GUI), `stress-bench` (benchmark suite) |
 | **Nav icon** | 🗂 (U+1F5C2) |
 | **HTTP prefix** | `/api/filesync` |
-| **UI prefix** | `/apps/filesync` |
+| **UI prefix** | `/apps/filesync` (no separate web UI; `show_in_nav = false`) |
 
 ---
 
@@ -26,34 +26,42 @@ or standalone via the `filesync-gui` binary.
 8. [Transport Layer](#transport-layer)
 9. [Server Architecture](#server-architecture)
 10. [Client Architecture](#client-architecture)
-11. [HTTP API](#http-api)
-12. [Bus Events](#bus-events)
-13. [Protocol Constants](#protocol-constants)
-14. [Limitations](#limitations)
+11. [Standalone GUI (`filesync-gui`)](#standalone-gui-filesync-gui)
+12. [HTTP API](#http-api)
+13. [Bus Events](#bus-events)
+14. [Protocol Constants](#protocol-constants)
+15. [Key Dependencies](#key-dependencies)
+16. [Limitations](#limitations)
 
 ---
 
 ## Configuration
 
-All settings live under `[apps.filesync]` in the main ByteHive `config.toml`:
+Framework mode reads `[apps.filesync]` in the main ByteHive `config.toml`:
 
 ```toml
 [apps.filesync]
 mode      = "server"          # or "client"
 bind_addr = "0.0.0.0:7878"   # server only
 
-# Server roots come from ShareStore: `[spaces] base_dirs` + `[[shares]]`.
+# Server roots come from the framework ShareStore:
+# `[spaces] base_dirs` + `[[shares]]` (+ optional `[[grants]]` access).
+#
 # Client mode uses one or more per-share entries:
 [[apps.filesync.shares]]
 name        = "Docs"
 server_addr = "host:7878"
 local       = "/path/to/folder"
-share_id    = ""       # cached after first bind
+share_id    = ""       # cached after first bind (written back automatically)
 adopt       = false    # explicit Adopt for missing/mismatched local marker
 
 # Exclusion rules (optional)
 exclude_patterns = ["*.log", "build/**", "**/.cache/**"]
 exclude_regex    = ['.*\.(tmp|bak)$', '^private/']
+
+# Trash / scan options (optional)
+trash_expiry_days        = 30    # 0/omitted = keep until manually purged
+full_scan_interval_secs  = 3600  # default 3600 (1 hour)
 ```
 
 | Key | Required | Side | Description |
@@ -62,15 +70,26 @@ exclude_regex    = ['.*\.(tmp|bak)$', '^private/']
 | `bind_addr` | server | server | Address the server listens on |
 | `exclude_patterns` | — | both | Shell-style glob patterns to exclude |
 | `exclude_regex` | — | both | Regex rules to exclude (matched against relative path) |
-| `shares[].name` | client | client | Server share name to bind |
-| `shares[].server_addr` | client | client | Address the server connects to |
+| `trash_expiry_days` | — | both | Purge trash entries older than N days (also honored by File Browser) |
+| `full_scan_interval_secs` | — | both | Periodic full rescan interval (default 3600) |
+| `shares[].name` | client | client | Client share binding name (unique) |
+| `shares[].server_addr` | client | client | Sync server address `host:port` |
 | `shares[].local` | client | client | Absolute, non-symlink, non-overlapping local folder |
 | `shares[].share_id` | — | client | Cached server share id (written back on first bind) |
 | `shares[].adopt` | — | client | Explicit Adopt for a missing/mismatched local marker |
 
-> **Note:** Client identity is established via mutual TLS certificates
-> (approved fingerprint bound to a user on the server). `auth_token` is no
-> longer used.
+> **Notes:** There is no single-root mode. Server mode serves the framework
+> `[[shares]]`; app-level single-root keys are ignored. Client
+> authentication uses the TLS client-certificate fingerprint bound to a
+> framework user (known clients). `auth_token` is no longer used, and
+> `Hello.credential` is ignored for compatibility. In client mode at least one
+> `[[apps.filesync.shares]]` binding is required; each binding runs its own
+> client session, local `.bh_filesync` state, and `share_id` cache.
+
+The standalone `filesync-gui` binary does **not** read this file; it has its
+own config at `<platform config dir>/bytehive-filesync/config.toml`
+(`~/.config/bytehive-filesync/config.toml` on Linux). See
+[Standalone GUI](#standalone-gui-filesync-gui).
 
 ---
 
@@ -91,6 +110,7 @@ Built-in rules that are always active:
 
 Every compiled rule carries a diagnostic label (`builtin:`, `glob:`, or
 `regex:`) so that log output clearly indicates which rule excluded a path.
+Excluded paths are silently skipped and never sent, received, or deleted.
 
 ---
 
@@ -100,12 +120,16 @@ Every compiled rule carries a diagnostic label (`builtin:`, `glob:`, or
   verifier.
 - **Cipher suites:** `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`.
 - **Mutual TLS is mandatory** — both server and client present ECDSA P-384
-  self-signed certificates.
+  self-signed certificates; the server requires a client certificate.
 - Certificates are **persisted to disk** for stable identity across restarts:
   - Server: `{config_dir}/filesync/server.der`, `server.key.der`
   - Client: `{config_dir}/filesync/client.der`, `client.key.der`
-- If TLS initialisation fails, an **ephemeral certificate** is generated as a
-  fallback.
+  - Identity loading is fail-closed: if exactly one half of a cert/key pair is
+    missing, startup errors instead of regenerating or overwriting the partial
+    identity. If neither exists, a fresh pair is generated and installed
+    atomically.
+- **Fingerprints** are BLAKE3 hashes of the certificate DER, rendered as 64
+  lowercase hex characters.
 - Custom verifiers:
   - **`AcceptAnyCert`** — used client-side (server cert verified via TOFU
     pinning instead).
@@ -121,39 +145,62 @@ Every compiled rule carries a diagnostic label (`builtin:`, `glob:`, or
 
 Every client that connects is tracked by the server in a **Known Clients**
 registry persisted as `[[filesync_known_clients]]` sections inside the main
-`config.toml` (using a splice mechanism that preserves unrelated config
-content).
+`config.toml` (using ConfigStore section splicing that preserves unrelated
+config content and comments).
 
 Each entry stores:
 
 | Field | Description |
 |-------|-------------|
 | `node_id` | The client's self-reported node identifier |
-| `fingerprint` | SHA-256 fingerprint of the client's TLS certificate |
-| `label` | Optional human-friendly label |
-| `status` | `Pending`, `Allowed`, or `Rejected` |
+| `fingerprint` | BLAKE3 fingerprint of the client's TLS certificate DER |
+| `label` | Optional human-friendly label (max 64 chars) |
+| `status` | `pending`, `allowed`, or `rejected` |
 | `addr` | Last-seen socket address |
 | `first_seen_ms` | Timestamp of first connection |
 | `last_seen_ms` | Timestamp of most recent connection |
+| `bound_user` | Optional framework username the client acts as |
+| `requested_user` | Optional username requested by `POST /client-requests` |
 
 **Workflow:**
 
-1. Unknown client connects → registered as **Pending**.
-2. Bus event `filesync.client_approval_needed` is published.
-3. Server sends the client an `ApprovalPending` message; the client will
-   reconnect every **30 seconds** until approved.
-4. An operator approves or rejects the client via the HTTP API.
-5. Approved clients proceed to sync; rejected clients receive a `Rejected`
-   message and back off for **300 seconds**.
+1. Unknown client connects with a valid TLS certificate → registered as
+   **pending**.
+2. A `security.known_client.pending` bus event is published (and an audit log
+   line written) when the client is first seen.
+3. Server sends the client an `ApprovalPending` message; the client retries
+   every **30 seconds** until approved or rejected.
+4. An operator approves or rejects via the admin API/UI.
+   - **Reject**: client receives `Rejected { code: Forbidden }` and retries
+     after **300 seconds**.
+   - **Approve**: status becomes **allowed**. The optional `bound_user` is set
+     from the approval body; if omitted it defaults to the stored
+     `requested_user` (if any); an explicit JSON `null` clears it. A client
+     without `bound_user` is allowed at the connection level but cannot bind a
+     share (`ShareBind` → `Rejected { code: Forbidden, "client is not bound to
+     a user" }`).
+5. Once bound, the share ACL role is computed from that framework user's
+   current group membership and grants (see ByteHive's ShareStore ACL). The
+   server re-evaluates access on grant/share/user changes and pushes
+   `AccessChanged` or `AccessRevoked`.
+
+**Client-requested approval:** Any authenticated framework user can call
+`POST /api/filesync/client-requests` (server mode only) with
+`{"fingerprint", "node_id"}` (the client fingerprint from its own
+`client.der`). This inserts/updates a **pending** record with
+`requested_user = caller's username` (an allowed/rejected record is returned
+unchanged). An admin still approves it, and approval defaults `bound_user` to
+`requested_user`. The standalone GUI wizard uses this flow.
 
 ### Client → Server: TOFU Pinning
 
 Clients implement **Trust On First Use** for the server certificate:
 
 - On first connection the server's certificate fingerprint is stored in
-  `{identity_dir}/known_servers.toml`.
+  `{identity_dir}/known_servers.toml` (inside `<config_dir>/filesync`).
 - Subsequent connections **must** match the pinned fingerprint; a mismatch
-  aborts the connection with an error.
+  aborts the connection with an error, and an unreadable/corrupt store fails
+  closed (refusing to trust/pin new servers).
 
 Each entry stores: `addr`, `fingerprint`, `first_seen_ms`.
 
@@ -161,86 +208,119 @@ Each entry stores: `addr`, `fingerprint`, `first_seen_ms`.
 
 ## Wire Protocol
 
-**Protocol version: 6.** The version must match exactly between peers.
+**Protocol version: 11.** The version must match exactly between peers;
+mismatches are rejected with `Rejected { code: VersionMismatch }`.
 
 ### Framing
 
 ```text
 ┌──────────────────┬────────────────────────────────┐
 │ 4 bytes (BE u32) │ LZ4-compressed bincode payload │
-│   payload length │                                │
+│   payload length │ (uncompressed-size prefix)     │
 └──────────────────┴────────────────────────────────┘
 ```
 
-Maximum frame size: **32 MiB** (`MAX_FRAME_BYTES`).
+Maximum wire frame size: **32 MiB** (`MAX_FRAME_BYTES`). The declared
+decompressed payload size is also capped at **32 MiB**
+(`MAX_DECOMPRESSED_BYTES`) before allocation/decompression.
 
 ### Message Variants
 
-The `Message` enum has **13 variants**:
+The `Message` enum has **30 variants**:
 
 | Variant | Direction | Purpose |
 |---------|-----------|---------|
-| `Hello` | both | Handshake — carries `node_id` and `protocol_version` |
+| `Hello` | both | Handshake — `node_id`, `protocol_version`, legacy `credential` (ignored) |
 | `ApprovalPending` | S → C | Client is pending operator approval |
-| `Rejected` | S → C | Client has been rejected |
+| `Rejected` | S → C | Client refused (`Forbidden`/`Unknown`/`Offline`/`VersionMismatch`/`Other`) |
 | `ManifestExchange` | both | Full file manifest for diff computation |
-| `Bundle` | both | Batch of small files |
-| `Delete` | both | File deletion |
-| `Rename` | both | File rename |
+| `Bundle` | both | Batch of small files with per-file metadata/content |
+| `ChangeAcknowledgment` | both | Ack a bundle's sequence numbers |
+| `Delete` | both | File deletion batch with timestamp and deleter |
+| `LedgerExchange` | both | Deletion-ledger tombstones (`TombstoneDto`) |
+| `LedgerAck` | both | Acknowledge received ledger count |
 | `SyncComplete` | both | Signals end of initial sync phase |
-| `LargeFileStart` | both | Begin streaming a large file |
+| `LargeFileStart` | both | Begin streaming a large file (metadata, chunks, action stamp) |
 | `LargeFileChunk` | both | One chunk of a large file |
-| `LargeFileEnd` | both | Finish streaming a large file |
+| `LargeFileEnd` | both | Finish streaming; verifies final BLAKE3 hash |
 | `RequestChunks` | both | Request retransmission of missing chunks |
+| `Rename` | both | File rename with live-action timestamp |
 | `InsufficientDiskSpace` | both | Peer lacks disk space to receive a file |
+| `Ping` | both | App-level heartbeat request |
+| `Pong` | both | App-level heartbeat reply |
+| `ActionBatchEnd` | both | Closes a chunk of journalled actions (`upto_seq`) |
+| `ActionBatchAck` | both | Acknowledges a drained action batch |
+| `ShareBind` | C → S | Request binding to a named share (optional cached share id) |
+| `ShareBound` | S → C | Bind accepted with effective `regions` (prefix → role) |
+| `AccessChanged` | S → C | Live ACL change (`regions`) |
+| `AccessRevoked` | S → C | No remaining read access; connection is revoked |
+| `PermissionDenied` | S → C | Write paths denied by ACL with reason |
+| `ShareListRequest` | C → S | Ask which shares the bound user can see |
+| `ShareList` | S → C | Visible shares with the user's top role |
+| `TripwireReport` | C → S | Client-rescan large-delete hold request |
+| `TripwireHold` | S → C | Delete batch held for admin review |
+| `TripwireResolved` | S → C | Hold resolved (confirm/discard, optional path chunks) |
 
 ### Handshake Flow
 
 ```text
-Client                              Server
-  │                                    │
-  │──── Hello ────────────────────▶│
-  │                                    │  (register / check known clients)
-  │◀──── Hello ────────────────────│
-  │                                    │
-  │  ┌─ if Pending ───────────────┐│
-  │◀─┤  ApprovalPending              ││
-  │  └── reconnect in 30 s ──────────┘│
-  │                                    │
-  │  ┌─ if Rejected ──────────────┐│
-  │◀─┤  Rejected                     ││
-  │  └── back off 300 s ─────────────┘│
-  │                                    │
-  │◀──── ManifestExchange ───────────│
-  │──── ManifestExchange ──────────▶│
-  │                                    │
-  │◀──── Bundle / LargeFile* ────────│  (server sends missing files)
-  │◀──── SyncComplete ─────────────│
-  │                                    │
-  │──── Bundle / LargeFile* ───────▶│  (client sends missing files)
-  │──── SyncComplete ────────────▶│
-  │                                    │
-  │◀═══ live incremental sync ══════▶│
+Client                                      Server
+  │                                            │
+  │──── TLS 1.3 mutual handshake ─────────────▶│  (cert fingerprint = BLAKE3(DER))
+  │──── Hello(node_id, v11) ──────────────────▶│  (credential ignored)
+  │◀─── Hello(node_id, v11) ───────────────────│
+  │                                            │  unknown → Pending / Rejected
+  │  ┌─ if Pending ─────────────────────────┐  │
+  │◀─┤ ApprovalPending                      │  │  reconnect every 30 s
+  │  └──────────────────────────────────────┘  │
+  │  ┌─ if Rejected ────────────────────────┐  │
+  │◀─┤ Rejected(code, reason)               │  │  retry after 300 s
+  │  └──────────────────────────────────────┘  │
+  │                                            │  pre-bind phase (15 s max):
+  │──── ShareListRequest ─────────────────────▶│  Hello/ShareList/ShareBind only
+  │◀─── ShareList(shares) ─────────────────────│
+  │──── ShareBind(share_name, share_id?) ─────▶│  requires allowed + bound_user
+  │◀─── ShareBound(share_id, regions) ─────────│  (or Rejected Forbidden/Unknown/Offline)
+  │                                            │
+  │──── LedgerExchange / ManifestExchange ────▶│  initial sync
+  │◀─── LedgerExchange / ManifestExchange ─────│
+  │◀─── Bundle / LargeFile* / Delete / Rename ─│  server sends missing changes
+  │◀─── SyncComplete ──────────────────────────│
+  │──── Bundle / LargeFile* / Delete / Rename ─▶│  client sends missing changes
+  │──── SyncComplete ─────────────────────────▶│
+  │                                            │
+  │◀═══ live incremental sync + Ping/Pong ═════▶│  heartbeat every 15 s / timeout 30 s
 ```
+
+- The first message after TLS must be `Hello`; the version must equal 11.
+- Until `ShareBind` succeeds the server accepts only `ShareListRequest` and
+  `ShareBind` (with a 15 s timeout, `PRE_BIND_TIMEOUT_SECS`). After binding,
+  bind/list messages are rejected.
+- `ShareBind` looks up the cached `share_id` when supplied, otherwise by
+  `share_name`; a mismatched cached id returns `Rejected { code: Unknown }`
+  (the client treats `unknown_cached_id` as a hard error and does not
+  auto-rebind).
+- A share is offline when its marker is missing/mismatched or its engine is
+  absent/not loaded (`RejectCode::Offline`).
 
 ### Small File Transfer
 
 Files smaller than **8 MiB** (`LARGE_FILE_THRESHOLD`) are batched into
 `Bundle` messages. Each bundle holds up to **8 MiB** total
-(`BUNDLE_MAX_BYTES`) or **500 files** (`BUNDLE_MAX_FILES`), whichever limit
-is reached first.
+(`BUNDLE_MAX_BYTES`) or **500 files** (`BUNDLE_MAX_FILES`).
 
 ### Large File Transfer
 
 Files ≥ 8 MiB are streamed in three phases:
 
-1. **`LargeFileStart`** — metadata (path, total size, hash).
+1. **`LargeFileStart`** — metadata (path, total size, hash), chunk count,
+   optional live action timestamp.
 2. **`LargeFileChunk`** (×N) — 8 MiB chunks (`FILE_CHUNK_SIZE`).
-3. **`LargeFileEnd`** — signals completion; receiver verifies BLAKE3 hash.
+3. **`LargeFileEnd`** — final BLAKE3 hash verification; missing chunks trigger
+   `RequestChunks` retransmission.
 
-The receiving side assembles chunks into a **pre-allocated temporary file**
-under `.bh_filesync/transfers/`. Missing chunks can be requested via
-**`RequestChunks`** for retransmission.
+In-flight chunks are staged under `.bh_filesync/transfers/` and committed
+atomically on completion.
 
 ---
 
@@ -258,36 +338,70 @@ The manifest is a `HashMap<PathBuf, FileMetadata>` keyed by relative path.
 | `size` | `u64` | File size in bytes |
 | `hash` | `[u8; 32]` | BLAKE3 content hash |
 | `modified_ms` | `u64` | Last-modified time (ms since epoch) |
+| `change_sequence` | `u64` | Local change ordering for acknowledgements |
 | `is_dir` | `bool` | Whether the entry is a directory |
 
-Manifest building uses `WalkDir` for traversal and `rayon` for parallel
+Manifest building uses `WalkDir`/safe traversal and `rayon` for parallel
 hashing across **4 threads** (`HASH_THREADS`).
 
-### Send List Computation
+### Send List & Conflict Detection
 
-A file is sent to the remote peer when any of these conditions hold:
-
-1. The file is **missing** on the remote side.
-2. The hashes differ **and** the local copy is **newer** (higher `modified_ms`).
-3. The hashes differ, `modified_ms` is equal, **and** the sender is the server
-   (server wins ties).
-
-### Conflict Detection
-
-When both the on-disk file and an incoming file differ from the last-known
-manifest hash, a **conflict copy** is created:
+A file is sent to the remote peer when it is missing remotely, its hash
+differs and it is newer (`modified_ms`), or hashes differ with an equal mtime
+and this side is the server (server wins ties). When both a local file and an
+incoming file differ from the last-known manifest hash, a **conflict copy** is
+created:
 
 ```text
 filename (conflict <unix_secs> <node_id>).ext
 ```
 
 There is no automatic merge — the conflict copy is preserved for manual
-resolution.
+resolution and a `filesync.conflict_copy` event is emitted.
+
+### Deletion Ledger, Journal & Quarantine
+
+- **Deletion ledger** — `<root>/.bh_filesync/deletion-ledger.json` stores
+  tombstones (path, `deleted_at_ms`, deleter, previous hash/mtime, origin)
+  with a **90-day** TTL (`DELETION_LEDGER_TTL_MS`). Tombstones are exchanged via
+  `LedgerExchange`/`LedgerAck` and prevent deleted files from being
+  resurrected by a stale peer; live actions win when newer.
+- **Action journal** — clients persist pending local upsert/delete/rename
+  actions to `<root>/.bh_filesync/action-journal.jsonl` while offline/in
+  flight; entries drain to the server over `ActionBatchEnd`/
+  `ActionBatchAck` and are compacted. Metadata only — content is read at send
+  time.
+- **Quarantine / adopt** — a local marker `.bh_filesync/share-id` identifies
+  the bound share. If a share's local state must be rebuilt (explicit
+  `adopt=true` or API Adopt), the marker moves through a crash-safe `binding`
+  phase that quarantines `deletion-ledger.json`, `manifest-cache.json` and
+  `action-journal.jsonl` under `.bh_filesync/prev-quarantine/` (transfers
+  cleared; `trash/` preserved), then flips to `bound`. A `binding` marker on
+  startup resumes the cleanup.
+- **Tripwire delete holds** — large delete bursts can be held for admin
+  review instead of applied: server-rescan/client-rescan (floor 20 or 10% of
+  the pre-scan manifest) and inbound-ledger (floor 100 or 20% of the server
+  manifest). Holds are in-memory with deterministic `hold_id`s (BLAKE3 of
+  share/origin/paths), surfaced via the admin API/delete-holds UI, and
+  resolved with `confirm`/`discard`.
+
+### ACL Enforcement
+
+The server binds each connection to `(fingerprint → bound_user)` and builds an
+`AccessView` from the framework `ShareStore`. Outbound manifests, bundles,
+renames, deletes and ledger entries are filtered to paths with at least
+`viewer` role; inbound mutations require `editor` at the target path (and
+directory mutations refuse when a descendant region is below editor). Share
+and grant changes trigger `AccessChanged`/`AccessRevoked` (disconnect when no
+read access remains). Clients also enforce the returned per-share path policy,
+keeping read-only regions read-only, retaining local-only files without
+uploading them, and marking detached regions.
 
 ### Path Safety
 
 `safe_relative()` rejects paths containing `..`, leading `/`, or any absolute
-component to prevent directory-traversal attacks.
+component to prevent directory-traversal attacks; all sync I/O goes through
+`SafeRoot`/`RelPath` and skips symlinks and `.bh_filesync`.
 
 ---
 
@@ -295,13 +409,15 @@ component to prevent directory-traversal attacks.
 
 - **Linux-only** — uses `inotify` directly.
 - Watched events: `CREATE`, `CLOSE_WRITE`, `DELETE`, `DELETE_SELF`,
-  `MOVED_FROM`, `MOVED_TO`.
+  `MOVE_SELF`, `MOVED_FROM`, `MOVED_TO` (with `DONT_FOLLOW`).
 - All directories under the sync root are watched recursively; newly created
-  directories receive watches automatically.
+  directories receive watches (including their existing subtrees); symlinks
+  and `.bh_filesync` are never watched.
 - **Rename tracking:** `MOVED_FROM` / `MOVED_TO` pairs are correlated via
-  inotify cookies. Orphaned rename halves time out after **500 ms**.
-- A `CREATE` event without a matching `CLOSE_WRITE` is logged but **not**
-  emitted — the watcher waits for the file to be fully written.
+  inotify cookies and the watch-path map is rewritten in place. Orphaned
+  rename halves time out after **2 seconds** and become a delete.
+- A `CREATE` event without `CLOSE_WRITE` waits for write completion before
+  emitting a change.
 - Poll interval: **50 ms**; event buffer: **64 KiB**.
 
 ### Debouncing & Suppression
@@ -309,9 +425,11 @@ component to prevent directory-traversal attacks.
 | Mechanism | Value | Purpose |
 |-----------|-------|---------|
 | Debounce window | 200 ms (`DEBOUNCE_MS`) | Coalesce rapid changes |
-| Max batch interval | 2 s | Upper bound before flushing |
+| Max batch interval | 2 s (`MAX_BATCH_MS`) | Upper bound before flushing |
 | File stability | 500 ms (`FILE_STABILITY_MS`) | File must be untouched for this long before sending |
+| Change coalescing | 100 ms (`FILE_CHANGE_COALESCE_MS`) | Merge rapid repeated change records |
 | Write suppression | 2 s (`SUPPRESSION_SECS`) | Ignore watcher events for files we just wrote (prevents echo loops) |
+| Future skew clamp | 5 min (`MAX_FUTURE_SKEW_MS`) | Clamp peer-supplied timestamps |
 
 ---
 
@@ -321,82 +439,205 @@ Each peer connection is wrapped in a `Connection` struct providing
 channel-based send/receive over TLS:
 
 - A single **`tls-io` thread** per connection interleaves reads and writes.
-- Read poll timeout: **5 ms** (set *after* TLS handshake completion to avoid
-  `EAGAIN` issues during negotiation).
-- Send queue capacity: **512** (`SEND_QUEUE_DEPTH`).
-- Receive channel capacity: **1024** (`RECV_CHANNEL_DEPTH`).
+- Read poll timeout: **5 ms**; recv channel depth **1024**.
+- Send queue depth: **512** (`SEND_QUEUE_DEPTH`).
 - Peer certificate is extracted after handshake for fingerprinting.
+- App-level heartbeat: `Ping` after 15 s without outbound traffic
+  (`HEARTBEAT_INTERVAL_SECS`), peer considered dead after 30 s without any
+  inbound traffic (`HEARTBEAT_TIMEOUT_SECS`); recv loops poll at 2 s and
+  `SEND_PROGRESS_GRACE_SECS = 5` suppresses timeouts while outbound progress
+  is recent. Heartbeat timeout triggers an immediate reconnect.
 - Queue pressure warnings are logged at **>50% full** and **near-full**.
 
 ---
 
 ## Server Architecture
 
-- **Multi-client:** each accepted client spawns a dedicated thread with its own
-  broadcast channel (capacity **512**, `CLIENT_BROADCAST_DEPTH`).
-- Changes received from one client are **broadcast to all other clients** as
-  pre-serialised frames.
+- **Multi-share:** one `SyncEngine` + watcher/broadcaster per configured
+  `[[shares]]` share; engines are added/removed live on `share.created` /
+  `share.deleted`.
+- **Multi-client:** each accepted client spawns a dedicated thread with its
+  own broadcast channel (capacity **512**, `CLIENT_BROADCAST_DEPTH`).
+- Changes received from one client are **broadcast to all other clients** bound
+  to the same share as pre-serialised frames, filtered by that peer's ACL.
 - Non-blocking accept loop with **20 ms** poll interval.
-- A separate **local change broadcaster** thread watches the filesystem and
-  pushes changes to all connected peers.
-- **Periodic full rescan** every **15 minutes** (`FULL_SCAN_INTERVAL_SECS`).
+- A separate **local change broadcaster** thread per share watches the
+  filesystem and pushes changes to all connected peers.
+- **Periodic full rescan** every **1 hour** by default
+  (`FULL_SCAN_INTERVAL_SECS`, overridable via `full_scan_interval_secs`).
 - **Preemptive disk-space checks** before receiving files; sends
   `InsufficientDiskSpace` if the volume is too full.
+- **Delete holds** trap large delete bursts from server rescans and inbound
+  ledgers; admins resolve them via `/api/filesync/spaces/:id/holds`.
+- **Known-client events** publish `security.known_client.pending/approved/
+  rejected/revoked/updated` (replacing the old `filesync.client_*` approval
+  topics); `filesync.client_joined` still signals a successful session join.
 
 ---
 
 ## Client Architecture
 
-- **Reconnect loop** with exponential backoff:
-  - Normal failures: **1 s → 60 s**.
-  - Rejected by server: **300 s**.
-  - Pending approval: **30 s**.
-- **Suspend/resume detection** (GUI mode): Monitors system uptime to reconnect
-  immediately after suspend.
+- One client session per configured `[[apps.filesync.shares]]` binding (or per
+  GUI `[[shares]]` entry), with independent `.bh_filesync` state and cached
+  share id.
+- **Reconnect loop** with backoff:
+  - Normal failures: **1 s → 60 s** exponential.
+  - Pending approval: retries every **30 s**.
+  - Rejected: **300 s**.
+  - Share offline / needs Adopt: **30 s**.
+  - Revoked / tripwire hold: slow poll / **10 s**.
+  - Unknown cached id: hard error until explicit Retry.
+- **Suspend/resume detection** (GUI mode): monitors system uptime to reconnect
+  immediately after suspend; heartbeat timeout also reconnects immediately.
 - Shutdown check granularity: **100 ms**.
-- **Initial sync order:** receive server files first, then send local files.
+- **Initial sync order:** receive server files first, then send local files;
+  initial state reconciles with the server ledger.
 - A dedicated **`recv-srv` thread** handles incoming messages during live sync.
-- `PendingChanges` accumulator for debouncing and batching outgoing changes.
-- Backlog warnings logged at **>100 pending items**.
-- Two constructors: `standalone` (for `filesync-gui`) and `framework` (for
-  ByteHive integration).
+- Pending changes accumulate for debouncing/batching; backlog warnings logged
+  at **>100 pending items**.
+- Client-side ACL policy tracks `ShareBound.regions`, `AccessChanged`,
+  `AccessRevoked`, and `PermissionDenied`; read-only or denied paths are never
+  uploaded and are reported in status.
+- Client-side rescan tripwires can hold locally; those wait for admin
+  resolution (`WaitingAdmin`) like server-side holds.
+
+---
+
+## Standalone GUI (`filesync-gui`)
+
+A lightweight desktop client with a system tray; it does not need the
+ByteHive framework running.
+
+### Config file
+
+Location: `<platform config dir>/bytehive-filesync/config.toml` (on Linux
+`~/.config/bytehive-filesync/config.toml`). It does **not** read the framework
+`config.toml` or `client_config.toml`.
+
+```toml
+# Optional HTTP base URL of the ByteHive server (used by the wizard for
+# login, share discovery, and device approval requests).
+server_url = "http://192.168.1.10:9000"
+
+# One or more client shares.
+[[shares]]
+name        = "Docs"
+server_addr = "192.168.1.10:7878"   # FileSync sync address (host:port)
+local       = "/home/alice/cloud"
+share_id    = ""                    # cached after first bind
+adopt       = false
+
+exclude_patterns = ["*.log", "build/**"]
+exclude_regex    = ['.*\.(tmp|bak)$']
+log_level        = "info"           # error|warn|info|debug|trace (default info)
+```
+
+- `server_url` is optional (top-level; older configs may omit it) and accepts
+  `http://` or `https://`; trailing `/` is normalized.
+- Unknown top-level keys are preserved across saves.
+- Saves are atomic (same-dir temp + fsync + rename). A differing existing file
+  is backed up to `config.toml.bak` (or a timestamped `config.toml.bak-…` when
+  a backup already exists / the existing file is unparseable).
+
+### Load behavior
+
+| On-disk state | Result |
+|---|---|
+| Missing config file | Start in the **setup wizard** |
+| Valid config | Open the **dashboard** |
+| Invalid/incomplete existing config | Show **Configuration Error** screen; the file is never auto-overwritten. Actions: Open config folder / Retry / Back up & start setup |
+
+A legacy pre-`4b5ac21` config with top-level `server_addr` + `sync_root`
+(+ optional `auth_token`) is automatically migrated to one share named
+`default` (with a backup); `auth_token` is dropped.
+
+### Setup wizard
+
+1. **Server** — Server URL plus sync address; sync address auto-derives
+   `<host>:7878` from the Server URL while untouched.
+2. **Login** — `POST /api/auth/login` against the server URL. The session
+   cookie is kept in memory only (never written to disk or logged).
+3. **Shares** — `GET /api/filebrowser/spaces-defs` lists only shares visible
+   to the signed-in account. Empty state asks the user to contact an
+   administrator or share owner (no self-service share creation). The user
+   picks a share and local folder.
+4. **Review** — Ensures the client identity (`<config dir>/filesync/client.der`)
+   and shows its fingerprint, then calls
+   `POST /api/filesync/client-requests` with the fingerprint and a stable
+   `gui-<hex>` node id. Pending / allowed / rejected / unavailable status is
+   shown; admin approval is required on the server. **Connect** saves the
+   config and opens the dashboard, which shows “Awaiting approval…” and
+   retries every **15 seconds** until allowed.
+
+The Settings window includes Server URL, shares (name, server address, local
+folder, cached share id, adopt), exclusion patterns/regexes, log level, and a
+raw TOML editor with validation/discard.
 
 ---
 
 ## HTTP API
 
-All routes are under the `/api/filesync` prefix.
+All framework routes are under `/api/filesync` and require authentication
+(Bearer API key/token or session cookie). Share-scoped routes accept
+`?share=<id-or-name>` or `x-bytehive-share`; if omitted, the only configured
+share is used (otherwise 400 `share parameter required`).
 
 | Route | Method | Description |
 |-------|--------|-------------|
-| `/api/filesync/status` | `GET` | Mode, root, node_id, file/dir/byte counts, TLS info, pending approvals, exclusion patterns |
-| `/api/filesync/manifest` | `GET` | Full manifest as JSON array |
-| `/api/filesync/rescan` | `POST` | Trigger a manual rescan of the sync root |
-| `/api/filesync/known-clients` | `GET` | List all known clients (server only) |
-| `/api/filesync/known-clients/{fp}/approve` | `POST` | Approve a pending client by fingerprint |
-| `/api/filesync/known-clients/{fp}/reject` | `POST` | Reject a client by fingerprint |
-| `/api/filesync/known-clients/{fp}/label` | `POST` | Set a human-readable label for a client |
-| `/api/filesync/known-clients/{fp}` | `DELETE` | Remove a known client entry |
+| `/api/filesync/status` | `GET` | Mode, node_id, per-share counts/status/roles/holds, client share status, TLS info, pending approvals, exclusions. `/` aliases it. |
+| `/api/filesync/manifest` | `GET` | ACL-filtered manifest (`?share=&prefix=&limit=&cursor=`) → `{share_id,files:[{path,size,modified_ms,is_dir,hash}],total,next_cursor}` |
+| `/api/filesync/rescan` | `POST` | Manual rescan of a share (requires `editor` at share root); returns counts and optional `hold_id` |
+| `/api/filesync/known-clients` | `GET` | List known clients *(admin, server mode)* — returns `clients[]` with `bound_user` and `requested_user` |
+| `/api/filesync/known-clients/:fp/approve` | `POST` | Approve a client *(admin, server mode)*; optional body `{"bound_user": "user"\|null}` (omitted defaults to `requested_user`, explicit null clears); returns `{ok,bound_user}` |
+| `/api/filesync/known-clients/:fp/reject` | `POST` | Reject a client *(admin, server mode)* |
+| `/api/filesync/known-clients/:fp/label` | `POST` | Set label *(admin, server mode)* — body `{"label": "..."}` |
+| `/api/filesync/known-clients/:fp` | `DELETE` | Remove a known client *(admin, server mode)* |
+| `/api/filesync/client-requests` | `POST` | Any authenticated user (server mode): request approval for `{fingerprint,node_id}` → `{ok,status,requested_user,bound_user}` |
+| `/api/filesync/shares/:name/adopt` | `POST` | Request explicit Adopt for a client share binding *(client mode)* |
+| `/api/filesync/shares/:name/retry` | `POST` | Retry a client share binding *(client mode)* |
+| `/api/filesync/spaces/:id/holds` | `GET` | List active delete holds *(admin, server mode)* |
+| `/api/filesync/spaces/:id/holds/:hold_id` | `POST` | Resolve a hold *(admin, server mode)* — body `{"decision":"confirm"\|"discard"}` |
+| `/api/filesync/trash` | `GET` | List visible trash entries for `?share=` |
+| `/api/filesync/trash/:id/restore` | `POST` | Restore an entry (optional body `{"dest":"path"}`), requires editor at target |
+| `/api/filesync/trash/:id` | `DELETE` | Purge one trash entry, requires editor on its original path |
+| `/api/filesync/trash` | `DELETE` | Empty share trash (editor at share root) |
+| `/api/filesync/trash/purge-expired` | `POST` | Purge expired trash entries (editor at share root) |
+
+Known-client mutation routes write `audit`-target log lines and publish
+`security.known_client.*` events with the operator as `actor`.
 
 ---
 
 ## Bus Events
 
-Events are published on the ByteHive message bus.
+Events are published on the ByteHive message bus. All approval events use the
+canonical `security.known_client.*` topics; the old filesync client-approval
+topics are no longer emitted.
 
 | Topic | Key Fields | Trigger |
 |-------|-----------|---------|
-| `filesync.file_changed` | `path`, `node` | File created or modified |
-| `filesync.file_deleted` | `paths[]`, `node` | One or more files removed |
-| `filesync.file_renamed` | `from`, `to`, `node` | File renamed |
-| `filesync.sync_complete` | `node`, `files`, `bytes` | Initial sync finished |
-| `filesync.sync_stats` | `sent`, `received`, `bytes_sent`, `bytes_received` | After initial sync |
-| `filesync.incremental_stats` | `paths`, `bytes` | After an incremental flush |
-| `filesync.root_stats` | `node`, `mode`, `file_count`, `dir_count`, `total_bytes` | Periodic heartbeat (every 60 s) |
-| `filesync.client_joined` | `client_id`, `peer` | New client TCP connection (server) |
-| `filesync.client_approval_needed` | `node_id`, `fingerprint`, `addr` | Unknown client connected (server) |
-| `filesync.client_approved` | — | Client approved via API |
-| `filesync.client_rejected` | — | Client rejected via API |
+| `filesync.file_changed` | `path`, `node`, `share_id?` | File/dir created or modified |
+| `filesync.file_deleted` | `paths[]`, `node`, `deleter?`, `share_id?`, `deleted_at_ms?` | One or more paths removed |
+| `filesync.file_renamed` | `from`, `to`, `node`, `share_id?` | Path renamed |
+| `filesync.conflict_copy` | `original`, `conflict_copy`, `peer`, `node` | Conflict side-copy created |
+| `filesync.permission_denied` | `paths[]`, `reason` | Server denies write paths by ACL (client) |
+| `filesync.local_only` | `paths[]` | Local files kept untouched in read-only regions |
+| `filesync.sync_complete` | `node`, `files_sent`, `files_received`, `bytes_sent`, `bytes_received`, `duration_ms`, local counts | Client initial sync finished |
+| `filesync.sync_stats` | `node`, `peer`, `role`, `files_sent/received`, `bytes_sent/received`, `share_id?` | After initial sync (both sides) |
+| `filesync.incremental_stats` | `node`, `peer`, `files_changed`/`files_deleted`/`bytes_*`, `share_id?` | After incremental flush |
+| `filesync.root_stats` | `node`, `mode`, `file_count`, `dir_count`, `total_bytes`, `root`, `share_id?` | Periodic heartbeat (every 60 s) |
+| `filesync.client_joined` | `client_id`, `share_id`, `connected_peers`, `files_exchanged`, `bytes_exchanged` | Client completed initial sync (server) |
+| `security.known_client.pending` | `fingerprint`, `node_id`, `label`, `addr`, `requested_user`, `actor` (null on first connect) | Unknown client connected or pending client request updated |
+| `security.known_client.approved` | `fingerprint`, `node_id`, `bound_user`, `requested_user`, `actor` | Client approved via API |
+| `security.known_client.rejected` | `fingerprint`, `node_id`, `actor` | Client rejected via API |
+| `security.known_client.revoked` | `fingerprint`, `node_id`, `actor` | Client entry deleted via API |
+| `security.known_client.updated` | `fingerprint`, `node_id`, `label`, `actor` | Label updated via API |
+
+The app also subscribes to framework events: `core.user.deleted` (clears
+`bound_user` on clients and recomputes server access), `share.created` /
+`share.deleted` (starts/stops per-share engines and watchers), and
+`grant_added` / `grant_revoked` (recomputes live access and pushes ACL
+updates).
 
 ---
 
@@ -404,24 +645,37 @@ Events are published on the ByteHive message bus.
 
 | Constant | Value | Description |
 |----------|-------|-------------|
-| `PROTOCOL_VERSION` | 6 | Must match exactly between peers |
+| `PROTOCOL_VERSION` | 11 | Must match exactly between peers |
 | `BUNDLE_MAX_BYTES` | 8 MiB | Max total size of a small-file bundle |
 | `BUNDLE_MAX_FILES` | 500 | Max file count per bundle |
 | `LARGE_FILE_THRESHOLD` | 8 MiB | Files ≥ this size use chunked transfer |
 | `FILE_CHUNK_SIZE` | 8 MiB | Size of each large-file chunk |
 | `MAX_FRAME_BYTES` | 32 MiB | Maximum wire frame size |
+| `MAX_DECOMPRESSED_BYTES` | 32 MiB | Maximum decompressed payload size |
+| `PRE_BIND_TIMEOUT_SECS` | 15 | Pre-ShareBind phase timeout |
 | `DEBOUNCE_MS` | 200 | Watcher debounce window (ms) |
 | `FILE_STABILITY_MS` | 500 | File must be idle this long before sync (ms) |
+| `FILE_CHANGE_COALESCE_MS` | 100 | Rapid change coalescing window (ms) |
 | `SUPPRESSION_SECS` | 2 | Suppress watcher events after our own writes (s) |
+| `MAX_BATCH_MS` | 2000 | Max pending batch wait (ms) |
+| `MAX_FUTURE_SKEW_MS` | 300000 | Clamp future peer timestamps (5 min) |
 | `SEND_QUEUE_DEPTH` | 512 | Per-connection send channel capacity |
 | `CLIENT_BROADCAST_DEPTH` | 512 | Server broadcast channel per client |
 | `HASH_THREADS` | 4 | Parallel BLAKE3 hashing threads |
 | `READ_THREADS` | 4 | Parallel file-read threads |
-| `FULL_SCAN_INTERVAL_SECS` | 900 | Periodic full rescan interval (15 min) |
+| `FULL_SCAN_INTERVAL_SECS` | 3600 | Default periodic full rescan (1 hour) |
 | `METRICS_INTERVAL_SECS` | 60 | `root_stats` bus event interval |
+| `HEARTBEAT_INTERVAL_SECS` | 15 | Ping after idle outbound traffic |
+| `HEARTBEAT_TIMEOUT_SECS` | 30 | Peer timeout without inbound traffic |
+| `HEARTBEAT_POLL_SECS` | 2 | Blocking recv poll for heartbeat maintenance |
+| `SEND_PROGRESS_GRACE_SECS` | 5 | Suppress timeout while recent sends progress |
+| `DELETION_LEDGER_TTL_MS` | 90 days | Tombstone retention |
 | `BH_DIR` | `.bh_filesync` | Internal ByteHive state folder |
-| `TMP_DIR` | `.bh_filesync/transfers` | Temp directory for large-file assembly |
-| `TRASH_DIR` | `.bh_filesync/trash` | Trash folder for deleted files |
+| `TMP_DIR` | `.bh_filesync/transfers` | Temp dir for large-file assembly |
+| `TRASH_DIR` | `.bh_filesync/trash` | Per-share trash folder |
+| `TRASH_INDEX_FILE` | `index.json` | Trash metadata index |
+| `JOURNAL_FILE_NAME` | `action-journal.jsonl` | Pending action journal (client) |
+| `PREV_QUARANTINE_DIR` | `.bh_filesync/prev-quarantine` | Quarantined previous state |
 
 ---
 
@@ -429,9 +683,9 @@ Events are published on the ByteHive message bus.
 
 | Crate | Version | Purpose |
 |-------|---------|---------|
-| `bytehive-core` | workspace | Framework integration |
+| `bytehive-core` | workspace | Framework integration, ShareStore ACL, TrashManager, ConfigStore |
 | `bincode` | 1 | Binary serialisation |
-| `blake3` | 1 | Content hashing |
+| `blake3` | 1 | Content hashing and certificate fingerprints |
 | `lz4_flex` | 0.11 | Frame compression |
 | `rayon` | 1 | Parallel manifest building |
 | `walkdir` | 2 | Recursive directory traversal |
@@ -444,6 +698,7 @@ Events are published on the ByteHive message bus.
 | `tray-icon` | 0.21 | System-tray icon |
 | `dirs` | 6 | Platform config/data directories |
 | `fs2` | 0.4 | File locking and disk-space queries |
+| `reqwest` | 0.11 | GUI wizard HTTP calls (login/share discovery/approval) |
 
 ---
 
@@ -459,8 +714,8 @@ Events are published on the ByteHive message bus.
 - **Self-signed certificates** — no CA chain validation; no protection against
   active MITM (acceptable for trusted LANs).
 - **Exact protocol version match** — peers on different versions cannot
-  communicate (currently v6).
+  communicate (currently v11).
 - **No file encryption at rest** — data is only encrypted in transit.
 - **No bandwidth throttling** — transfers use as much bandwidth as available.
-- **No selective sync** — the entire root directory is synced (exclusion
+- **No selective sync** — the entire share directory is synced (exclusion
   patterns can only *filter out* files, not opt-in to a subset).

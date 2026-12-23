@@ -2252,3 +2252,889 @@ async fn events_sse_requires_auth_and_streams_bus_messages() {
         }
     }
 }
+
+// ───────────────────────────────────────────────────────────────────────────
+// Log history API
+// ───────────────────────────────────────────────────────────────────────────
+
+fn write_logging_config(tmp: &tempfile::TempDir, logs_root: &std::path::Path) {
+    let cfg = format!(
+        "[framework]\nhttp_addr = \"127.0.0.1:9000\"\n\n[logging]\ndir = {:?}\n",
+        logs_root.to_string_lossy()
+    );
+    std::fs::write(tmp.path().join("config.toml"), cfg).unwrap();
+}
+
+#[tokio::test]
+async fn logs_endpoints_auth_validation_filters_pagination_and_rotated_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let logs_root = tmp.path().join("logs");
+    std::fs::create_dir_all(&logs_root).unwrap();
+    write_logging_config(&tmp, &logs_root);
+
+    std::fs::create_dir_all(logs_root.join("bus")).unwrap();
+    std::fs::write(
+        logs_root.join("bus/bus.jsonl.1"),
+        concat!(
+            "{\"timestamp\":\"1970-01-01T00:00:01.000Z\",\"id\":1,\"source\":\"filesync\",\"topic\":\"filesync.x\",\"payload\":{\"k\":\"v1\"}}\n",
+            "not json at all\n",
+            "{\"timestamp\":\"1970-01-01T00:00:02.000Z\",\"id\":2,\"source\":\"core\",\"topic\":\"core.user.created\",\"payload\":{\"username\":\"Alice\"}}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        logs_root.join("bus/bus.jsonl"),
+        concat!(
+            "{\"timestamp\":\"1970-01-01T00:00:03.000Z\",\"id\":3,\"source\":\"core\",\"topic\":\"share.created\",\"payload\":{\"name\":\"Docs\"}}\n",
+            "{\"timestamp\":\"1970-01-01T00:00:04.000Z\",\"id\":4,\"source\":\"core\",\"topic\":\"core.app.started\",\"payload\":{\"app\":\"notes\"}}\n"
+        ),
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(logs_root.join("server")).unwrap();
+    std::fs::write(
+        logs_root.join("server/server.log.1"),
+        concat!(
+            "1970-01-01T00:00:01.000Z INFO  [audit] rotated one\n",
+            "garbage line\n",
+            "1970-01-01T00:00:02.000Z WARN  [core] rotated two\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        logs_root.join("server/server.log"),
+        concat!(
+            "1970-01-01T00:00:03.000Z INFO  [audit] active one\n",
+            "1970-01-01T00:00:04.000Z ERROR [audit] active error\n"
+        ),
+    )
+    .unwrap();
+
+    let (router, _state, _bus, _shares) = router_with(&tmp, users_with_roles(), "", |_| {});
+
+    // Unauthenticated -> 401 JSON.
+    for path in ["/api/core/logs/events", "/api/core/logs/server"] {
+        let resp = send(&router, request(Method::GET, path)).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert!(response_json(resp).await["error"].is_string());
+    }
+
+    // Non-admin -> 403 JSON.
+    let (bob_cookie, _, _) = login(&router, "bob", "bobpass123").await;
+    for path in ["/api/core/logs/events", "/api/core/logs/server"] {
+        let resp = send(
+            &router,
+            with_cookie(request(Method::GET, path), &bob_cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path}");
+        assert!(response_json(resp).await["error"].is_string());
+    }
+
+    let (admin_cookie, _, _) = login(&router, "admin", "adminpass123").await;
+
+    // Bad query params -> 400 JSON.
+    for path in [
+        "/api/core/logs/events?since=abc",
+        "/api/core/logs/events?until=x",
+        "/api/core/logs/events?before_id=xyz",
+        "/api/core/logs/events?limit=nope",
+        "/api/core/logs/server?since=abc",
+        "/api/core/logs/server?until=-2",
+        "/api/core/logs/server?limit=nope",
+        "/api/core/logs/server?before=bogus",
+        "/api/core/logs/server?before=v1:0:999",
+    ] {
+        let resp = send(
+            &router,
+            with_cookie(request(Method::GET, path), &admin_cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+        assert!(response_json(resp).await["error"].is_string(), "{path}");
+    }
+
+    // Events: newest-first pagination across rotated files, malformed skipped.
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::GET, "/api/core/logs/events?limit=2"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body["has_more"], true);
+    assert_eq!(body["next_before_id"], 3);
+    let events = body["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["id"], 4);
+    assert_eq!(events[0]["ts"], 4000);
+    assert_eq!(events[0]["source"], "core");
+    assert_eq!(events[0]["topic"], "core.app.started");
+    assert_eq!(events[0]["payload"]["app"], "notes");
+    assert_eq!(events[1]["id"], 3);
+
+    let resp = send(
+        &router,
+        with_cookie(
+            request(
+                Method::GET,
+                "/api/core/logs/events?limit=2&before_id=3",
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    let body = response_json(resp).await;
+    assert_eq!(body["has_more"], false);
+    assert_eq!(body["next_before_id"], Value::Null);
+    let ids: Vec<u64> = body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![2, 1]);
+
+    for (query, expected_ids) in [
+        ("topic=user.", vec![2]),
+        ("source=filesync", vec![1]),
+        ("q=ALICE", vec![2]),
+        ("since=2000&until=3000", vec![3, 2]),
+        ("q=DOCS", vec![3]),
+    ] {
+        let resp = send(
+            &router,
+            with_cookie(
+                request(Method::GET, &format!("/api/core/logs/events?{query}")),
+                &admin_cookie,
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{query}");
+        let body = response_json(resp).await;
+        let ids: Vec<u64> = body["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, expected_ids, "{query}");
+    }
+
+    // Server log: newest-first pagination with opaque cursor across rotations.
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::GET, "/api/core/logs/server?limit=2"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body["has_more"], true);
+    let cursor = body["next_cursor"].as_str().unwrap().to_string();
+    let lines = body["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["message"], "active error");
+    assert_eq!(lines[0]["level"], "ERROR");
+    assert_eq!(lines[0]["target"], "audit");
+    assert_eq!(lines[0]["ts"], 4000);
+    assert!(lines[0]["raw"].as_str().unwrap().contains("active error"));
+    assert_eq!(lines[1]["message"], "active one");
+
+    let resp = send(
+        &router,
+        with_cookie(
+            request(
+                Method::GET,
+                &format!(
+                    "/api/core/logs/server?limit=2&before={}",
+                    urlencoded(&cursor)
+                ),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body["has_more"], false);
+    assert_eq!(body["next_cursor"], Value::Null);
+    let msgs: Vec<&str> = body["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(msgs, vec!["rotated two", "rotated one"]);
+
+    for (query, expected) in [
+        ("level=warn", vec!["rotated two"]),
+        ("q=ACTIVE", vec!["active error", "active one"]),
+        ("q=core", vec!["rotated two"]),
+        ("since=2000&until=3000", vec!["active one", "rotated two"]),
+    ] {
+        let resp = send(
+            &router,
+            with_cookie(
+                request(Method::GET, &format!("/api/core/logs/server?{query}")),
+                &admin_cookie,
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{query}");
+        let body = response_json(resp).await;
+        let msgs: Vec<&str> = body["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["message"].as_str().unwrap())
+            .collect();
+        assert_eq!(msgs, expected, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn logs_endpoints_missing_logs_dir_return_empty_lists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("no-such-logs-dir");
+    write_logging_config(&tmp, &missing);
+    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), "", |_| {});
+    let (cookie, _, _) = login(&router, "admin", "adminpass123").await;
+
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::GET, "/api/core/logs/events"),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(resp).await,
+        json!({"events": [], "has_more": false, "next_before_id": null})
+    );
+
+    let resp = send(
+        &router,
+        with_cookie(
+            request(Method::GET, "/api/core/logs/server"),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(resp).await,
+        json!({"lines": [], "has_more": false, "next_cursor": null})
+    );
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// Audit events + audit log lines
+// ───────────────────────────────────────────────────────────────────────────
+
+static AUDIT_LOG_RECORDS: std::sync::Mutex<Vec<(log::Level, String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+struct AuditCaptureLogger;
+
+impl log::Log for AuditCaptureLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+
+    fn log(&self, record: &log::Record) {
+        if record.target() == "audit" {
+            AUDIT_LOG_RECORDS.lock().unwrap().push((
+                record.level(),
+                record.target().to_string(),
+                record.args().to_string(),
+            ));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn assert_audit_log(parts: &[&str], level: log::Level) {
+    let logs = AUDIT_LOG_RECORDS.lock().unwrap();
+    let found = logs.iter().any(|(lvl, target, msg)| {
+        *lvl == level
+            && target == "audit"
+            && parts.iter().all(|part| msg.contains(part))
+    });
+    if !found {
+        let dump: Vec<String> = logs
+            .iter()
+            .map(|(lvl, target, msg)| format!("{lvl:?} [{target}] {msg}"))
+            .collect();
+        panic!("missing audit log level={level:?} containing {parts:?}; captured:\n{}", dump.join("\n"));
+    }
+}
+
+fn assert_no_audit_log_contains(secret: &str) {
+    let logs = AUDIT_LOG_RECORDS.lock().unwrap();
+    for (_, _, msg) in logs.iter() {
+        assert!(!msg.contains(secret), "secret {secret:?} leaked in audit log: {msg}");
+    }
+}
+
+fn find_event<'a>(
+    events: &'a [Arc<crate::bus::BusMessage>],
+    topic: &str,
+    predicate: impl Fn(&serde_json::Value) -> bool,
+) -> &'a Arc<crate::bus::BusMessage> {
+    events
+        .iter()
+        .find(|m| m.topic == topic && m.source == "core" && predicate(&m.payload))
+        .unwrap_or_else(|| panic!("missing event {topic}"))
+}
+
+#[tokio::test]
+async fn core_mutations_publish_audit_events_and_audit_logs() {
+    // Install a capturing logger once for this test binary.
+    assert!(log::set_boxed_logger(Box::new(AuditCaptureLogger)).is_ok());
+    log::set_max_level(log::LevelFilter::Info);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let config_path = tmp.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        "# top comment\n[framework]\nhttp_addr = \"127.0.0.1:9000\"\n",
+    )
+    .unwrap();
+    let base = tmp.path().join("base");
+    std::fs::create_dir_all(&base).unwrap();
+    let base_str = base.to_string_lossy().into_owned();
+
+    let mock = EchoApp::new("mock", "/api/mock", "/apps/mock");
+    let (router, _state, bus, _shares) = router_with(&tmp, users_with_roles(), "", |reg| {
+        reg.register(mock.clone()).unwrap();
+    });
+    let rx = bus.subscribe("*", 4096);
+
+    let client = &router;
+
+    // Failed login (warn).
+    let resp = send(
+        client,
+        json_request(
+            Method::POST,
+            "/api/auth/login",
+            json!({"username": "audit_ghost", "password": "wrongpass_audit"}),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Admin login (success).
+    let (admin_cookie, _, _) = login(client, "admin", "adminpass123").await;
+
+    // Users CRUD + user login.
+    let resp = send(
+        client,
+        with_cookie(
+            json_request(
+                Method::POST,
+                "/api/core/users",
+                json!({
+                    "username": "audit_alice",
+                    "password": "alicepass123",
+                    "display_name": "Audit Alice",
+                    "groups": ["user"]
+                }),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = send(
+        client,
+        with_cookie(
+            json_request(
+                Method::PUT,
+                "/api/core/users/audit_alice",
+                json!({"display_name": "Audit Alice B", "password": "newalicepass99"}),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let (alice_cookie, _, _) = login(client, "audit_alice", "newalicepass99").await;
+    let resp = send(
+        client,
+        with_cookie(
+            json_request(
+                Method::PATCH,
+                "/api/auth/me/settings",
+                json!({"theme": "light", "language": "fr"}),
+            ),
+            &alice_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Groups CRUD.
+    let resp = send(
+        client,
+        with_cookie(
+            json_request(
+                Method::POST,
+                "/api/core/groups",
+                json!({"name": "audit_team", "description": "Audit Team", "members": ["audit_alice"]}),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        client,
+        with_cookie(
+            request(
+                Method::POST,
+                "/api/core/groups/audit_team/members/bob",
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        client,
+        with_cookie(
+            request(
+                Method::DELETE,
+                "/api/core/groups/audit_team/members/bob",
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        client,
+        with_cookie(
+            request(Method::DELETE, "/api/core/groups/audit_team"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // API keys: raw key must never enter the bus payload or audit log.
+    let resp = send(
+        client,
+        with_cookie(
+            json_request(
+                Method::POST,
+                "/api/core/apikeys",
+                json!({"name": "audit_key", "as_user": "ci", "expires_ms": 123456789}),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    let raw_key = body["key"].as_str().unwrap().to_string();
+    assert!(!raw_key.is_empty());
+
+    let resp = send(
+        client,
+        with_cookie(
+            request(Method::DELETE, "/api/core/apikeys/audit_key"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Framework config (changed, then preserved).
+    let resp = send(
+        client,
+        with_cookie(
+            json_request(
+                Method::PUT,
+                "/api/core/framework/config",
+                json!({
+                    "http_addr": "0.0.0.0:9101",
+                    "web_root": "/srv/web",
+                    "log_level": "debug",
+                    "http_token": "new-secret-token"
+                }),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        client,
+        with_cookie(
+            json_request(
+                Method::PUT,
+                "/api/core/framework/config",
+                json!({
+                    "http_addr": "0.0.0.0:9101",
+                    "web_root": "/srv/web",
+                    "log_level": "debug",
+                    "http_token": null
+                }),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Onboarding.
+    let resp = send(
+        client,
+        with_cookie(
+            request(Method::POST, "/api/core/onboarding/complete"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Spaces + share create/delete.
+    let resp = send(
+        client,
+        with_cookie(
+            json_request(
+                Method::PUT,
+                "/api/core/spaces",
+                json!({"base_dirs": [base_str]}),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let share_path = base.join("audit-docs");
+    let resp = send(
+        client,
+        with_cookie(
+            json_request(
+                Method::POST,
+                "/api/core/shares",
+                json!({"name": "Audit Docs", "path": share_path.to_string_lossy()}),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let share_id = response_json(resp).await["share"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = send(
+        client,
+        with_cookie(
+            request(
+                Method::DELETE,
+                &format!("/api/core/shares/{share_id}"),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // App config + lifecycle.
+    let resp = send(
+        client,
+        with_cookie(
+            json_request(
+                Method::PUT,
+                "/api/core/apps/mock/config",
+                json!({"toml": "a = 1"}),
+            ),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        client,
+        with_cookie(
+            request(Method::POST, "/api/core/apps/mock/start"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        client,
+        with_cookie(
+            request(Method::POST, "/api/core/apps/mock/stop"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    mock.fail_start.store(true, Ordering::SeqCst);
+    let resp = send(
+        client,
+        with_cookie(
+            request(Method::POST, "/api/core/apps/mock/start"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    mock.fail_start.store(false, Ordering::SeqCst);
+    let resp = send(
+        client,
+        with_cookie(
+            request(Method::POST, "/api/core/apps/mock/restart"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        client,
+        with_cookie(
+            request(Method::DELETE, "/api/core/apps/mock/config"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Delete user (after group/share cleanup) and logout.
+    let resp = send(
+        client,
+        with_cookie(
+            request(Method::DELETE, "/api/core/users/audit_alice"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        client,
+        with_cookie(
+            request(Method::POST, "/api/auth/logout"),
+            &admin_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Setup completion on a fresh instance (public route).
+    let tmp_setup = tempfile::tempdir().unwrap();
+    let (setup_router, _state2, setup_bus, _shares2) =
+        router_with(&tmp_setup, UserStore::empty(), "", |_| {});
+    let setup_rx = setup_bus.subscribe("*", 256);
+    let resp = send(
+        &setup_router,
+        json_request(
+            Method::POST,
+            "/api/auth/setup",
+            json!({"password": "setuppass123"}),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let setup_events: Vec<Arc<crate::bus::BusMessage>> = setup_rx.try_iter().collect();
+
+    // Drain bus events and verify payloads.
+    let events: Vec<Arc<crate::bus::BusMessage>> = rx.try_iter().collect();
+    for msg in events.iter().chain(setup_events.iter()) {
+        assert_eq!(msg.source, "core", "topic {}", msg.topic);
+        assert!(msg.payload["actor"].as_str().is_some(), "missing actor on {}", msg.topic);
+    }
+
+    let login_failed = find_event(&events, "auth.login_failed", |p| {
+        p["username"] == "audit_ghost"
+    });
+    assert_eq!(login_failed.payload["reason"], "invalid_credentials");
+    assert_eq!(login_failed.payload["actor"], "audit_ghost");
+
+    let admin_login = find_event(&events, "auth.login", |p| p["actor"] == "admin");
+    assert_eq!(admin_login.payload["username"], "admin");
+    assert_eq!(admin_login.payload["method"], "password");
+    let alice_login = find_event(&events, "auth.login", |p| {
+        p["actor"] == "audit_alice"
+    });
+    assert_eq!(alice_login.payload["username"], "audit_alice");
+
+    let logout = find_event(&events, "auth.logout", |_| true);
+    assert_eq!(logout.payload["username"], "admin");
+
+    let setup_event = find_event(&setup_events, "auth.setup_completed", |_| true);
+    assert_eq!(setup_event.payload["username"], "admin");
+    assert_eq!(setup_event.payload["actor"], "admin");
+
+    let user_created = find_event(&events, "core.user.created", |p| {
+        p["username"] == "audit_alice"
+    });
+    assert_eq!(user_created.payload["display_name"], "Audit Alice");
+    assert_eq!(user_created.payload["groups"], json!(["user"]));
+    assert_eq!(user_created.payload["actor"], "admin");
+
+    let user_updated = find_event(&events, "core.user.updated", |p| {
+        p["username"] == "audit_alice"
+    });
+    assert_eq!(user_updated.payload["display_name_changed"], true);
+    assert_eq!(user_updated.payload["password_changed"], true);
+    assert_eq!(user_updated.payload["actor"], "admin");
+
+    let user_deleted = find_event(&events, "core.user.deleted", |p| {
+        p["username"] == "audit_alice"
+    });
+    assert_eq!(user_deleted.payload["actor"], "admin");
+
+    let group_created = find_event(&events, "core.group.created", |_| true);
+    assert_eq!(group_created.payload["name"], "audit_team");
+    assert_eq!(group_created.payload["description"], "Audit Team");
+    assert_eq!(group_created.payload["members"], json!(["audit_alice"]));
+
+    let member_added = find_event(&events, "core.group.member_added", |_| true);
+    assert_eq!(member_added.payload["group"], "audit_team");
+    assert_eq!(member_added.payload["username"], "bob");
+    let member_removed = find_event(&events, "core.group.member_removed", |_| true);
+    assert_eq!(member_removed.payload["group"], "audit_team");
+    assert_eq!(member_removed.payload["username"], "bob");
+    let group_deleted = find_event(&events, "core.group.deleted", |_| true);
+    assert_eq!(group_deleted.payload["name"], "audit_team");
+
+    let key_created = find_event(&events, "security.apikey.created", |_| true);
+    assert_eq!(key_created.payload["name"], "audit_key");
+    assert_eq!(key_created.payload["as_user"], "ci");
+    assert_eq!(key_created.payload["expires_ms"], 123456789_u64);
+    let key_revoked = find_event(&events, "security.apikey.revoked", |_| true);
+    assert_eq!(key_revoked.payload["name"], "audit_key");
+
+    let framework_events: Vec<&Arc<crate::bus::BusMessage>> = events
+        .iter()
+        .filter(|m| m.topic == "core.framework.config_updated")
+        .collect();
+    assert_eq!(framework_events.len(), 2);
+    assert_eq!(framework_events[0].payload["http_addr"], "0.0.0.0:9101");
+    assert_eq!(framework_events[0].payload["web_root"], "/srv/web");
+    assert_eq!(framework_events[0].payload["log_level"], "debug");
+    assert_eq!(framework_events[0].payload["http_token_changed"], true);
+    assert_eq!(framework_events[1].payload["http_token_changed"], false);
+    for ev in &framework_events {
+        assert!(ev.payload.get("http_token").is_none());
+    }
+
+    let onboarding = find_event(&events, "core.onboarding.completed", |_| true);
+    assert_eq!(onboarding.payload["actor"], "admin");
+
+    let spaces = find_event(&events, "core.spaces.updated", |_| true);
+    assert_eq!(spaces.payload["base_dirs"], json!([base_str]));
+
+    let share_created = find_event(&events, "share.created", |_| true);
+    assert_eq!(share_created.payload["id"], share_id);
+    assert_eq!(share_created.payload["share_id"], share_id);
+    assert_eq!(share_created.payload["name"], "Audit Docs");
+    assert_eq!(share_created.payload["owner"], "admin");
+    assert_eq!(share_created.payload["actor"], "admin");
+    let share_deleted = find_event(&events, "share.deleted", |_| true);
+    assert_eq!(share_deleted.payload["id"], share_id);
+    assert_eq!(share_deleted.payload["actor"], "admin");
+
+    let app_config_updated = find_event(&events, "core.app.config_updated", |_| true);
+    assert_eq!(app_config_updated.payload["app"], "mock");
+    let app_started = find_event(&events, "core.app.started", |_| true);
+    assert_eq!(app_started.payload["app"], "mock");
+    let app_stopped = find_event(&events, "core.app.stopped", |_| true);
+    assert_eq!(app_stopped.payload["app"], "mock");
+    let app_failed = find_event(&events, "core.app.failed", |_| true);
+    assert_eq!(app_failed.payload["app"], "mock");
+    assert!(app_failed.payload["error"]
+        .as_str()
+        .unwrap()
+        .contains("intentional start failure"));
+    let app_restarted = find_event(&events, "core.app.restarted", |_| true);
+    assert_eq!(app_restarted.payload["app"], "mock");
+    let app_config_removed = find_event(&events, "core.app.config_removed", |_| true);
+    assert_eq!(app_config_removed.payload["app"], "mock");
+
+    let settings = find_event(&events, "core.settings.updated", |_| true);
+    assert_eq!(settings.payload["keys"], json!(["theme", "language"]));
+    assert_eq!(settings.payload["actor"], "audit_alice");
+
+    // Secrets never appear in event payloads.
+    let all_event_json = serde_json::to_string(
+        &events
+            .iter()
+            .chain(setup_events.iter())
+            .map(|m| json!({"topic": &m.topic, "payload": &m.payload}))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    for secret in [
+        "adminpass123",
+        "alicepass123",
+        "newalicepass99",
+        "wrongpass_audit",
+        "new-secret-token",
+        "setuppass123",
+        raw_key.as_str(),
+    ] {
+        assert!(
+            !all_event_json.contains(secret),
+            "secret {secret:?} leaked in event payloads: {all_event_json}"
+        );
+    }
+
+    // Audit log lines exist with target "audit" and accurate levels.
+    assert_audit_log(&["actor=audit_ghost", "topic=auth.login_failed", "audit_ghost"], log::Level::Warn);
+    assert_audit_log(&["actor=admin", "topic=auth.login"], log::Level::Info);
+    assert_audit_log(&["actor=audit_alice", "topic=auth.login"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=auth.logout"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=auth.setup_completed"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.user.created", "audit_alice"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.user.updated", "audit_alice"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.user.deleted", "audit_alice"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.group.created", "audit_team"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.group.member_added", "audit_team"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.group.member_removed", "audit_team"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.group.deleted", "audit_team"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=security.apikey.created", "audit_key"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=security.apikey.revoked", "audit_key"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.framework.config_updated", "http_token_changed"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.onboarding.completed"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.spaces.updated"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=share.created", "Audit Docs"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=share.deleted", "Audit Docs"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.app.config_updated", "mock"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.app.started", "mock"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.app.stopped", "mock"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.app.failed", "mock"], log::Level::Warn);
+    assert_audit_log(&["actor=admin", "topic=core.app.restarted", "mock"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.app.config_removed", "mock"], log::Level::Info);
+    assert_audit_log(&["actor=audit_alice", "topic=core.settings.updated", "theme"], log::Level::Info);
+
+    // Secrets never appear in audit log lines.
+    for secret in [
+        "alicepass123",
+        "newalicepass99",
+        "wrongpass_audit",
+        "new-secret-token",
+        "setuppass123",
+        raw_key.as_str(),
+    ] {
+        assert_no_audit_log_contains(secret);
+    }
+}

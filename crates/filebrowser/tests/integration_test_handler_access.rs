@@ -43,16 +43,14 @@ fn make_app(root: &Path, cfg: FrameworkConfig) -> Arc<FileBrowserApp> {
 }
 
 fn make_app_with_expiry(
-    root: &Path,
+    _root: &Path,
     cfg: FrameworkConfig,
-    expiry_days: Option<u64>,
+    _expiry_days: Option<u64>,
 ) -> Arc<FileBrowserApp> {
     let app = FileBrowserApp::new(&cfg);
     *app.inner.write() = Some(Inner {
-        root: root.to_path_buf(),
         max_upload_bytes: 10 * 1024 * 1024,
         allow_delete: true,
-        trash_manager: bytehive_core::TrashManager::new(root.to_path_buf(), expiry_days),
     });
     app
 }
@@ -75,8 +73,18 @@ fn direct(
         body: body
             .map(|v| serde_json::to_vec(&v).unwrap())
             .unwrap_or_default(),
-        auth,
+        auth: auth.or_else(|| Some(admin())),
     }
+}
+
+fn direct_anon(
+    method: &str,
+    query: &str,
+    body: Option<Value>,
+) -> HttpRequest {
+    let mut r = direct(method, query, body, None);
+    r.auth = None;
+    r
 }
 
 fn direct_raw(
@@ -91,7 +99,7 @@ fn direct_raw(
         query: query.into(),
         headers: HashMap::new(),
         body,
-        auth,
+        auth: auth.or_else(|| Some(admin())),
     }
 }
 
@@ -241,11 +249,10 @@ fn space_create_auth_and_validation_gates() {
     let alice = alice();
 
     // Direct handler auth gates.
-    let no_auth = direct(
+    let no_auth = direct_anon(
         "POST",
         "",
         Some(json!({"name": "Docs", "path": fx.base.join("docs")})),
-        None,
     );
     assert_eq!(app.handle_create_space(&no_auth).status, 401);
     let non_admin = direct(
@@ -363,7 +370,7 @@ fn space_adopt_routes_and_direct_error_branches() {
     );
 
     // Adopt direct handler auth / no path / error branches.
-    let adopt_no_auth = direct("POST", "", Some(json!({"path": named_dir})), None);
+    let adopt_no_auth = direct_anon("POST", "", Some(json!({"path": named_dir})));
     assert_eq!(app.handle_adopt_space(&adopt_no_auth, "adopt-9").status, 401);
     let adopt_non_admin = direct(
         "POST",
@@ -400,7 +407,7 @@ fn space_delete_auth_not_found_forbidden_and_success() {
     assert_eq!(resp.status, 200);
 
     // Delete space: auth/not-found/forbidden/success/again-404.
-    let del_no_auth = direct("DELETE", "", None, None);
+    let del_no_auth = direct_anon("DELETE", "", None);
     assert_eq!(app.handle_delete_space(&del_no_auth, &docs_id).status, 401);
     let del_unknown = direct("DELETE", "", None, Some(admin.clone()));
     assert_eq!(app.handle_delete_space(&del_unknown, "ghost").status, 404);
@@ -432,7 +439,7 @@ fn spaces_defs_no_auth_and_non_admin_owner() {
     };
     let app = make_app(&root, cfg);
 
-    let no_auth = direct("GET", "", None, None);
+    let no_auth = direct_anon("GET", "", None);
     assert_eq!(app.handle_spaces_defs(&no_auth).status, 401);
 
     let owner = user_ctx("owner", &["user"]);
@@ -498,17 +505,17 @@ fn space_grant_handlers_require_auth() {
 
     // No-auth branches for all three direct handlers.
     assert_eq!(
-        app.handle_list_space_grants(&direct("GET", "", None, None))
+        app.handle_list_space_grants(&direct_anon("GET", "", None))
             .status,
         401
     );
     assert_eq!(
-        app.handle_add_space_grant(&direct("POST", "", None, None))
+        app.handle_add_space_grant(&direct_anon("POST", "", None))
             .status,
         401
     );
     assert_eq!(
-        app.handle_remove_space_grant(&direct("DELETE", "", None, None))
+        app.handle_remove_space_grant(&direct_anon("DELETE", "", None))
             .status,
         401
     );
@@ -694,13 +701,14 @@ fn space_grant_remove_validation_body_fallback_and_success() {
 // ---- share creation / link context / batch share ----
 
 #[test]
-fn legacy_create_and_batch_share_branches() {
+fn create_and_batch_share_branches() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
     write_file(&root.join("a.txt"), b"aaa");
     write_file(&root.join("adir/inner.txt"), b"inner");
     std::os::unix::fs::symlink(root.join("a.txt"), root.join("link.txt")).unwrap();
-    let app = make_app(&root, FrameworkConfig::default());
+    let cfg = cfg_one_share(&root, vec![]);
+    let app = make_app(&root, cfg);
 
     // create_share: invalid JSON, root path, directory share.
     assert_eq!(
@@ -709,12 +717,25 @@ fn legacy_create_and_batch_share_branches() {
         400
     );
     assert_eq!(
-        app.handle_create_share(&direct("POST", "", Some(json!({"path": "/"})), None), "alice")
-            .status,
+        app.handle_create_share(
+            &direct(
+                "POST",
+                "",
+                Some(json!({"share": "s1", "prefix": "/"})),
+                None
+            ),
+            "alice"
+        )
+        .status,
         404
     );
     let dir_share = app.handle_create_share(
-        &direct("POST", "", Some(json!({"path": "adir"})), None),
+        &direct(
+            "POST",
+            "",
+            Some(json!({"share": "s1", "prefix": "adir"})),
+            None,
+        ),
         "alice",
     );
     assert_eq!(dir_share.status, 200);
@@ -744,14 +765,22 @@ fn legacy_create_and_batch_share_branches() {
         400
     );
     assert_eq!(
-        app.handle_batch_share(&direct("POST", "", Some(json!({"paths": []})), None), "alice")
-            .status,
+        app.handle_batch_share(
+            &direct("POST", "", Some(json!({"share": "s1", "paths": []})), None),
+            "alice"
+        )
+        .status,
         400
     );
     let too_many: Vec<String> = (0..101).map(|i| format!("f{i}")).collect();
     assert_eq!(
         app.handle_batch_share(
-            &direct("POST", "", Some(json!({"paths": too_many})), None),
+            &direct(
+                "POST",
+                "",
+                Some(json!({"share": "s1", "paths": too_many})),
+                None
+            ),
             "alice"
         )
         .status,
@@ -764,6 +793,7 @@ fn legacy_create_and_batch_share_branches() {
             "POST",
             "",
             Some(json!({
+                "share": "s1",
                 "paths": ["a.txt", "missing.txt", "../x", "/", "link.txt", "adir"],
                 "password": "pw",
                 "expires_hours": 2
@@ -799,7 +829,7 @@ fn shares_mode_create_and_batch_share_and_headers() {
     let eve = user_ctx("eve", &["user"]);
 
     // Direct create_share without auth in shares mode -> 401 from link_share_ctx.
-    let no_auth = direct("POST", "", Some(json!({"share": "s1", "prefix": "a.txt"})), None);
+    let no_auth = direct_anon("POST", "", Some(json!({"share": "s1", "prefix": "a.txt"})));
     assert_eq!(app.handle_create_share(&no_auth, "eve").status, 401);
     // Unknown share -> 404.
     let ghost = direct(
@@ -838,7 +868,7 @@ fn shares_mode_create_and_batch_share_and_headers() {
     assert_eq!(app.handle_create_share(&by_share_header, "eve").status, 200);
 
     // Batch share in shares mode.
-    let no_auth_batch = direct("POST", "", Some(json!({"paths": ["a.txt"]})), None);
+    let no_auth_batch = direct_anon("POST", "", Some(json!({"paths": ["a.txt"]})));
     assert_eq!(app.handle_batch_share(&no_auth_batch, "eve").status, 401);
     let viewer_batch = app
         .handle_http(&http_req(
@@ -883,7 +913,7 @@ fn symlink_root_handler_open_errors() {
     write_file(&real.join("f.txt"), b"data");
     let link = tmp.path().join("rootlink");
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    let app = make_app(&link, FrameworkConfig::default());
+    let app = make_app(&link, cfg_one_share(&link, vec![]));
 
     assert_eq!(app.handle_ls(&direct("GET", "", None, None)).status, 400);
     assert_eq!(
@@ -928,13 +958,26 @@ fn symlink_root_handler_open_errors() {
         400
     );
     assert_eq!(
-        app.handle_create_share(&direct("POST", "", Some(json!({"path": "f.txt"})), None), "alice")
-            .status,
+        app.handle_create_share(
+            &direct(
+                "POST",
+                "",
+                Some(json!({"share": "s1", "prefix": "f.txt"})),
+                None
+            ),
+            "alice"
+        )
+        .status,
         400
     );
     assert_eq!(
         app.handle_batch_share(
-            &direct("POST", "", Some(json!({"paths": ["f.txt"]})), None),
+            &direct(
+                "POST",
+                "",
+                Some(json!({"share": "s1", "paths": ["f.txt"]})),
+                None
+            ),
             "alice"
         )
         .status,
@@ -988,7 +1031,7 @@ fn symlink_root_handler_open_errors() {
     );
 
     // Public share access also fails root open with an HTML error page.
-    insert_link(&app, "toksym", "", "", "f.txt", false, "alice");
+    insert_link(&app, "toksym", "s1", "f.txt", "f.txt", false, "alice");
     let resp = app.handle_share_access(&direct("GET", "", None, None), "toksym");
     assert!(resp.content_type.contains("text/html"));
 }
@@ -1003,7 +1046,7 @@ fn upload_mkdir_delete_download_edge_cases() {
     std::fs::create_dir_all(root.join("adir")).unwrap();
     write_file(&root.join("outside.txt"), b"out");
     std::os::unix::fs::symlink(root.join("outside.txt"), root.join("link.txt")).unwrap();
-    let app = make_app(&root, FrameworkConfig::default());
+    let app = make_app(&root, cfg_one_share(&root, vec![]));
 
     // Upload target is a file -> 500.
     let resp = app.handle_upload(&direct_raw(
@@ -1078,7 +1121,7 @@ fn file_fixture(files: &[(&str, &[u8])]) -> (TempDir, Arc<FileBrowserApp>) {
     for (rel, contents) in files {
         write_file(&root.join(*rel), *contents);
     }
-    let app = make_app(root, FrameworkConfig::default());
+    let app = make_app(root, cfg_one_share(root, vec![]));
     (tmp, app)
 }
 
@@ -1502,7 +1545,7 @@ fn detect_cache_hit_stale_and_thumb() {
 // ---- public share access ----
 
 #[test]
-fn share_access_legacy_paths_and_directories() {
+fn share_access_links_paths_and_directories() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
     write_file(&root.join("dir/inner.txt"), b"inner");
@@ -1513,10 +1556,10 @@ fn share_access_legacy_paths_and_directories() {
         write_file(&unreadable, b"secret");
         std::fs::set_permissions(&unreadable, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
     }
-    let app = make_app(&root, FrameworkConfig::default());
+    let app = make_app(&root, cfg_one_share(&root, vec![]));
 
     // Directory share zips contents.
-    insert_link(&app, "dirtok", "", "", "dir", true, "alice");
+    insert_link(&app, "dirtok", "s1", "dir", "dir", true, "owner");
     let resp = app
         .handle_http(&http_req("GET", "/s/dirtok/", "", None, None))
         .unwrap();
@@ -1526,16 +1569,16 @@ fn share_access_legacy_paths_and_directories() {
     assert!(names.iter().any(|n| n == "sub/deep.txt"));
 
     // Root path share -> resolve_rel None -> HTML not found page.
-    insert_link(&app, "roottok", "", "", "/", false, "alice");
+    insert_link(&app, "roottok", "s1", "", "/", false, "owner");
     let resp = app.handle_share_access(&direct("GET", "", None, None), "roottok");
     assert!(resp.content_type.contains("text/html"));
     // Traversal path -> parse error page.
-    insert_link(&app, "badtok", "", "", "../secret", false, "alice");
+    insert_link(&app, "badtok", "s1", "", "../secret", false, "owner");
     let resp = app.handle_share_access(&direct("GET", "", None, None), "badtok");
     assert!(resp.content_type.contains("text/html"));
     // Unreadable file -> 500 (root bypasses chmod; skip that assertion as root).
     if !is_root {
-        insert_link(&app, "notok", "", "", "unreadable.txt", false, "alice");
+        insert_link(&app, "notok", "s1", "", "unreadable.txt", false, "owner");
         let resp = app.handle_share_access(&direct("GET", "", None, None), "notok");
         std::fs::set_permissions(&unreadable, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
         assert_eq!(resp.status, 500);
@@ -1622,7 +1665,12 @@ fn rewrite_trash_timestamps(root: &Path, deleted_at_ms: u64) {
 fn legacy_trash_flow_restore_dest_purge_empty_expired() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
-    let app = make_app_with_expiry(&root, FrameworkConfig::default(), Some(1));
+    let raw = format!(
+        "[[shares]]\nid = \"s1\"\nname = \"Docs\"\npath = {:?}\nowner = \"owner\"\n\n[apps.filesync]\ntrash_expiry_days = 1\n",
+        root.to_string_lossy()
+    );
+    let cfg = FrameworkConfig::from_toml(&raw).unwrap();
+    let app = make_app(&root, cfg);
 
     // Delete one file and list trash.
     write_file(&root.join("one.txt"), b"one");

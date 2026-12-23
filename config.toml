@@ -10,8 +10,8 @@
 [framework]
 
 # HTTP server bind address.
-# Portal: http://<host>:<port>/       (login required)
-# Ops:    http://<host>:<port>/admin  (admin group required)
+# Web app: http://<host>:<port>/       (login required; setup wizard on first run)
+# Ops:     http://<host>:<port>/admin  (admin group required)
 http_addr = "0.0.0.0:9000"
 
 # Optional static admin bearer token.  Prefer named [[api_keys]] instead —
@@ -20,7 +20,7 @@ http_addr = "0.0.0.0:9000"
 http_token = ""
 
 # Optional custom web root for static file serving (/web/*).
-# Leave empty to use the built-in portal.
+# Leave empty to use the built-in embedded SPA assets.
 web_root = ""
 
 log_level = "info"
@@ -168,8 +168,10 @@ created_at = 1773176839540
 # API Keys
 #
 # Named bearer tokens for programmatic / service access.
-# All API keys grant admin-equivalent access.
-# The `key` value is sent as:  Authorization: Bearer <key>
+# Keys are created by admins only. An API key acts as its `as_user` label:
+# group membership is resolved from that user label's current group
+# memberships, never granted implicitly — bind a key to a user in the "admin"
+# group for full access. The `key` value is sent as:  Authorization: Bearer <key>
 #
 # Generate a key:  python3 -c "import uuid; print(uuid.uuid4())"
 #
@@ -180,7 +182,7 @@ created_at = 1773176839540
 # [[api_keys]]
 # name       = "ci-pipeline"
 # key        = "00000000-0000-0000-0000-000000000000"   # replace with real UUID
-# as_user    = "ci"                                      # label in audit logs
+# as_user    = "ci"                                      # user label whose current groups apply
 # # expires_ms = 1999999999000                           # optional Unix-ms expiry
 
 # [[api_keys]]
@@ -232,12 +234,12 @@ created_at = 1773176839540
 mode      = "server"
 bind_addr = "0.0.0.0:7878"
 
-# Server roots come from ShareStore (`[[shares]]`), not from
-# `[apps.filesync].root`. Create shares with the setup wizard (configured in
-# the FileSync step), the admin API (`PUT /api/core/spaces` +
-# `POST /api/core/shares`), or directly here. Each share's `path` must be
-# inside one of `[spaces] base_dirs` (see below) and is written with a
-# `.bh_filesync/share-id` marker when created through the app/API.
+# Server roots come from ShareStore (`[[shares]]`), not app config.
+# Create shares with the setup wizard (configured in the FileSync step), the
+# admin API (`PUT /api/core/spaces` + `POST /api/core/shares`), or directly
+# here. Each share's `path` must be inside one of `[spaces] base_dirs` (see
+# below) and is written with a `.bh_filesync/share-id` marker when created
+# through the app/API.
 #
 # [spaces]
 # base_dirs = ["/srv/bytehive"]
@@ -248,8 +250,17 @@ bind_addr = "0.0.0.0:7878"
 # path  = "/srv/bytehive/docs"
 # owner = "admin"
 #
-# Clients authenticate via known-clients fingerprint approval and bind
-# approved fingerprints to users.
+# [[grants]]   # optional local access ACL (files are denied unless granted)
+# share_id       = "00000000-0000-0000-0000-000000000000"
+# principal_type = "user"        # "user" or "group"
+# principal      = "alice"
+# role           = "viewer"      # "viewer" (read) or "editor" (read + write)
+# prefix         = "docs"        # "" = whole share; longest matching prefix wins
+#
+# Clients authenticate via mutual TLS known-clients fingerprint approval and
+# bind approved fingerprints to framework users. A signed-in user can request
+# approval for a device via POST /api/filesync/client-requests; an admin
+# approves it in Operations → Security → Known Clients.
 
 # Trash settings
 # ──────────────
@@ -263,8 +274,8 @@ bind_addr = "0.0.0.0:7878"
 # trash_expiry_days = 30
 
 # full_scan_interval_secs — how often to do a full filesystem re-scan to
-#   catch changes that inotify may have missed.  Default: 900 (15 minutes).
-# full_scan_interval_secs = 900
+#   catch changes that inotify may have missed.  Default: 3600 (1 hour).
+# full_scan_interval_secs = 3600
 
 exclude_patterns = [
     # ── Python ────────────────────────────────────────────────
@@ -347,17 +358,17 @@ exclude_regex = [
 # adopt       = false   # explicit Adopt for missing/mismatched local marker
 #
 # Client auth uses the approved TLS client-certificate fingerprint bound to a
-# user on the server (known-clients). auth_token is no longer used; the legacy
-# root key is client-only/File Browser fallback, not a server share root.
+# user on the server (known-clients). auth_token is no longer used.
 
 
 [apps.filebrowser]
 max_upload_mb = 200
 allow_delete  = false
-# root is optional when at least one [[shares]] entry is configured; when
-# omitted the app falls back to legacy [apps.filesync].root and then to the
-# first configured share path. With shares configured, File Browser serves
-# those shares.
+# File Browser serves the framework shares defined in [[shares]] (the same
+# shares served by a server-mode Filesync and selectable by Notes). There is
+# no single-root mode: app-level `root` keys are ignored. With no shares
+# configured the app still starts, but share-scoped endpoints return 409
+# {"error":"no shares configured"} until a share exists.
 
 
 # -----------------------------------------------------------------------------

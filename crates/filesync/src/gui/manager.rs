@@ -15,6 +15,32 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// How often a session that is waiting for administrator approval retries.
+const APPROVAL_RETRY_DELAY: Duration = Duration::from_secs(15);
+
+/// Whether a session error means the server is holding this client pending
+/// administrator approval.
+fn is_awaiting_approval_error(message: &str) -> bool {
+    message.contains("awaiting_approval") || message.contains("ApprovalPending")
+}
+
+/// Map a session error to the dashboard connection status.
+fn session_error_status(
+    message: &str,
+    client_status: &ClientShareStatus,
+) -> ConnectionStatus {
+    if is_awaiting_approval_error(message) {
+        return ConnectionStatus::AwaitingApproval;
+    }
+    match client_status {
+        ClientShareStatus::HardError(_) | ClientShareStatus::Offline(_) => {
+            ConnectionStatus::Error(client_status.label().to_string())
+        }
+        ClientShareStatus::Revoked => ConnectionStatus::Error("Revoked".into()),
+        _ => ConnectionStatus::Error(message.to_string()),
+    }
+}
+
 pub struct SyncManager {
     pub state: SharedState,
     /// Per-share GUI states keyed by share name. The primary (first
@@ -584,13 +610,16 @@ fn share_session_loop(
                     );
                 } else {
                     let msg = e.to_string();
+                    let awaiting_approval = is_awaiting_approval_error(msg.as_str());
                     if is_heartbeat_timeout(&e) {
                         state
                             .write()
                             .log_event(format!("[{}] Heartbeat timeout — reconnecting immediately.", share.name));
                         skip_wait = true;
                     }
-                    if msg.contains("unknown_cached_id") {
+                    if awaiting_approval {
+                        wait = APPROVAL_RETRY_DELAY;
+                    } else if msg.contains("unknown_cached_id") {
                         hard_wait = true;
                     } else if msg.contains("share_offline") || msg.contains("needs_adopt") {
                         wait = Duration::from_secs(30);
@@ -601,14 +630,16 @@ fn share_session_loop(
                     }
                     let mut s = state.write();
                     let status = client.status();
-                    s.status = match status.status {
-                        ClientShareStatus::HardError(_) | ClientShareStatus::Offline(_) => {
-                            ConnectionStatus::Error(status.status.label().to_string())
-                        }
-                        ClientShareStatus::Revoked => ConnectionStatus::Error("Revoked".into()),
-                        _ => ConnectionStatus::Error(msg.clone()),
-                    };
-                    s.log_event(format!("[{}] Connection error: {msg}", share.name));
+                    s.status = session_error_status(msg.as_str(), &status.status);
+                    if awaiting_approval {
+                        s.log_event(format!(
+                            "[{}] Awaiting administrator approval — retrying in {} s.",
+                            share.name,
+                            APPROVAL_RETRY_DELAY.as_secs()
+                        ));
+                    } else {
+                        s.log_event(format!("[{}] Connection error: {msg}", share.name));
+                    }
                 }
             }
         }
@@ -671,3 +702,7 @@ pub fn refresh_manifest_stats(engine: &SyncEngine, state: &SharedState) {
     s.total_bytes = total_bytes;
     s.last_connected = Some(Instant::now());
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/unit_test_gui_manager.rs"]
+mod tests;
