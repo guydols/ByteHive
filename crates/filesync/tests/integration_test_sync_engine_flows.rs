@@ -602,15 +602,20 @@ fn large_file_veto_symlink_missing_chunks_and_abort_paths() {
     assert!(matches!(res, FinishResult::Committed));
     assert!(!root.join("veto.bin").exists());
 
-    // Symlink target rejected at begin.
+    // Symlink target ignored at begin (no staging, no write).
     #[cfg(unix)]
     {
         fs::write(root.join("target.txt"), b"target").unwrap();
         std::os::unix::fs::symlink(root.join("target.txt"), root.join("link.bin")).unwrap();
-        let err = engine
+        engine
             .begin_large_file(meta("link.bin", body, 100, h), 1)
-            .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            .unwrap();
+        assert!(!staging_path(root, Path::new("link.bin")).exists());
+        assert!(fs::symlink_metadata(root.join("link.bin"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(root.join("target.txt")).unwrap(), b"target");
     }
 
     // MissingChunks, then duplicate chunk, then completing chunk signals
@@ -715,7 +720,8 @@ fn commit_large_file_veto_symlink_and_readonly_conflict_branches() {
     assert!(!root.join("cv.bin").exists());
     assert!(!staging_path(root, &rel).exists());
 
-    // Symlink target appearing after begin is rejected at commit.
+    // Symlink target appearing after begin is skipped at commit (staging
+    // removed, symlink and its target untouched).
     let body2 = b"sym-content";
     let h2 = hash_of(body2);
     let rel2 = PathBuf::from("csym.bin");
@@ -729,11 +735,12 @@ fn commit_large_file_veto_symlink_and_readonly_conflict_branches() {
     {
         fs::write(root.join("outside.txt"), b"outside").unwrap();
         std::os::unix::fs::symlink(root.join("outside.txt"), root.join("csym.bin")).unwrap();
-        let err = engine.finish_large_file(&rel2, h2).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let res = engine.finish_large_file(&rel2, h2).unwrap();
+        assert!(matches!(res, FinishResult::Committed));
         assert!(!staging_path(root, &rel2).exists());
         let meta_link = fs::symlink_metadata(root.join("csym.bin")).unwrap();
         assert!(meta_link.file_type().is_symlink());
+        assert_eq!(fs::read(root.join("outside.txt")).unwrap(), b"outside");
         fs::remove_file(root.join("csym.bin")).unwrap();
     }
 
@@ -823,17 +830,22 @@ fn apply_rename_symlink_and_retransmit_and_convergence() {
     let root = dir.path();
     let engine = make_engine(root, "node");
 
-    // Symlink destination rejected.
+    // Symlink destination is ignored: rename skipped, source and target
+    // remain untouched.
     #[cfg(unix)]
     {
         fs::write(root.join("src.txt"), b"src").unwrap();
         fs::write(root.join("target.txt"), b"target").unwrap();
         std::os::unix::fs::symlink(root.join("target.txt"), root.join("dst-link")).unwrap();
-        let err = engine
+        engine
             .apply_rename(&PathBuf::from("src.txt"), &PathBuf::from("dst-link"))
-            .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            .unwrap();
         assert!(root.join("src.txt").exists());
+        assert_eq!(fs::read(root.join("target.txt")).unwrap(), b"target");
+        assert!(fs::symlink_metadata(root.join("dst-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
 
         // Symlink source is refused without touching either side.
         std::os::unix::fs::symlink(root.join("src.txt"), root.join("src-link")).unwrap();

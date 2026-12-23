@@ -730,7 +730,13 @@ impl Server {
             self.start_share_runtime(&id);
         }
 
-        info!("filesync server listening on {} (TLS 1.3)", self.bind_addr);
+        info!(
+            "filesync server listening on {} (TLS 1.3, protocol v{}, max_frame={} MiB, max_decompressed={} MiB)",
+            self.bind_addr,
+            PROTOCOL_VERSION,
+            MAX_FRAME_BYTES / (1024 * 1024),
+            MAX_DECOMPRESSED_BYTES / (1024 * 1024),
+        );
         debug!("filesync server: accept loop started");
 
         loop {

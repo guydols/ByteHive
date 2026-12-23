@@ -1059,7 +1059,7 @@ fn action_drain_partial_ack_tripwire_ignored_and_unexpected() {
         other => panic!("expected ack 2, got {other:?}"),
     }
 
-    // Failing bundle (symlink target) makes the next batch ack partial.
+    // Symlink target is ignored and does not fail the batch.
     conn.send(&Message::Bundle(FileBundle {
         files: vec![file_data("symlink.txt", b"bad", now, Some(now))],
         bundle_id: 2,
@@ -1067,8 +1067,8 @@ fn action_drain_partial_ack_tripwire_ignored_and_unexpected() {
     .unwrap();
     conn.send(&Message::ActionBatchEnd { upto_seq: 5 }).unwrap();
     match recv(&conn) {
-        Message::ActionBatchAck { upto_seq } => assert_eq!(upto_seq, 2),
-        other => panic!("expected partial ack 2, got {other:?}"),
+        Message::ActionBatchAck { upto_seq } => assert_eq!(upto_seq, 5),
+        other => panic!("expected ack 5, got {other:?}"),
     }
 
     // Tripwire report and ignored frames during drain.
@@ -1230,7 +1230,8 @@ fn live_editor_bundle_success_and_failure() {
             .unwrap_or(false)
     });
 
-    // Bundle failure (symlink target) => applied failure, partial ack.
+    // Symlink target is skipped, the batch still succeeds, and the link's
+    // target is never overwritten.
     fx.conn
         .send(&Message::Bundle(FileBundle {
             files: vec![file_data("symlink.txt", b"bad", now, Some(now))],
@@ -1238,16 +1239,16 @@ fn live_editor_bundle_success_and_failure() {
         }))
         .unwrap();
     fx.conn.send(&Message::ActionBatchEnd { upto_seq: 7 }).unwrap();
-    expect_ack(&fx.conn, 0);
+    expect_ack(&fx.conn, 7);
     assert_eq!(
         std::fs::read(fx.root.join("symlink.txt")).unwrap(),
         b"outside",
-        "failed bundle must not overwrite the symlink target"
+        "ignored bundle must not overwrite the symlink target"
     );
     assert_eq!(
         std::fs::read(fx.root.join("from_bundle.txt")).unwrap(),
         b"bundle-data",
-        "successful bundle content must survive the failed batch"
+        "successful bundle content must survive the ignored symlink entry"
     );
 }
 
@@ -1273,7 +1274,8 @@ fn live_editor_rename_success_and_failure() {
         "rename must preserve content"
     );
 
-    // Rename failure (symlink destination).
+    // Rename to a symlink destination is ignored; batch succeeds, source and
+    // symlink target stay untouched.
     std::fs::write(fx.root.join("from_bundle.txt"), b"bundle-data").unwrap();
     fx.conn
         .send(&Message::Rename {
@@ -1283,15 +1285,15 @@ fn live_editor_rename_success_and_failure() {
         })
         .unwrap();
     fx.conn.send(&Message::ActionBatchEnd { upto_seq: 8 }).unwrap();
-    expect_ack(&fx.conn, 0);
+    expect_ack(&fx.conn, 8);
     assert_eq!(
         std::fs::read(fx.root.join("symlink.txt")).unwrap(),
         b"outside",
-        "failed rename must not overwrite the symlink target"
+        "ignored rename must not overwrite the symlink target"
     );
     assert!(
         fx.root.join("from_bundle.txt").exists(),
-        "failed rename must leave the source in place"
+        "ignored rename must leave the source in place"
     );
 }
 
@@ -1462,7 +1464,7 @@ fn live_editor_large_file_hash_mismatch_rejects_commit() {
 }
 
 #[test]
-fn live_editor_large_file_start_on_symlink_rejected() {
+fn live_editor_large_file_start_on_symlink_ignored() {
     let fx = LiveEditorFixture::new("live_editor_large_symlink");
     let now = now_ms();
 
@@ -1477,11 +1479,11 @@ fn live_editor_large_file_start_on_symlink_rejected() {
         })
         .unwrap();
     fx.conn.send(&Message::ActionBatchEnd { upto_seq: 14 }).unwrap();
-    expect_ack(&fx.conn, 11);
+    expect_ack(&fx.conn, 14);
     assert_eq!(
         std::fs::read(fx.root.join("symlink.txt")).unwrap(),
         b"outside",
-        "rejected large-file start must not overwrite the symlink target"
+        "ignored large-file start must not overwrite the symlink target"
     );
 }
 
