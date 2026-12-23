@@ -671,7 +671,7 @@ updates).
 | `HEARTBEAT_INTERVAL_SECS` | 15 | Ping after idle outbound traffic |
 | `HEARTBEAT_TIMEOUT_SECS` | 30 | Peer timeout without inbound traffic |
 | `HEARTBEAT_POLL_SECS` | 2 | Blocking recv poll for heartbeat maintenance |
-| `SEND_PROGRESS_GRACE_SECS` | 5 | Suppress timeout while recent sends progress |
+| `SEND_PROGRESS_GRACE_SECS` | 30 | Suppress timeout while recent sends/writes make progress |
 | `DELETION_LEDGER_TTL_MS` | 90 days | Tombstone retention |
 | `BH_DIR` | `.bh_filesync` | Internal ByteHive state folder |
 | `TMP_DIR` | `.bh_filesync/transfers` | Temp dir for large-file assembly |

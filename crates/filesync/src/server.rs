@@ -790,7 +790,13 @@ impl Server {
 fn recv_with_heartbeat(conn: &Connection) -> io::Result<Message> {
     loop {
         match conn.recv_timeout(Duration::from_secs(HEARTBEAT_POLL_SECS)) {
-            Ok(msg) => return Ok(msg),
+            Ok(msg) => {
+                // Keep heartbeats flowing even while continuously receiving
+                // bulk traffic (e.g. a slow initial download), not only when
+                // the recv queue is idle.
+                conn.heartbeat_maintenance()?;
+                return Ok(msg);
+            }
             Err(e)
                 if e.kind() == io::ErrorKind::TimedOut
                     || e.kind() == io::ErrorKind::WouldBlock =>

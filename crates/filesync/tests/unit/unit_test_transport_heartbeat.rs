@@ -8,7 +8,7 @@ fn test_conn(send_depth: usize) -> (Connection, Receiver<Option<Frame>>) {
     let conn = Connection {
         recv_rx: Mutex::new(recv_rx),
         send_tx,
-        last_send_wall: Mutex::new(now),
+        last_send_wall: Arc::new(Mutex::new(now)),
         last_recv_wall: Arc::new(Mutex::new(now)),
         peer_cert: None,
     };
@@ -29,6 +29,19 @@ fn suppresses_timeout_when_send_progress_recent() {
     set_walls(
         &conn,
         Duration::from_secs(2),
+        Duration::from_secs(HEARTBEAT_TIMEOUT_SECS + 1),
+    );
+    assert!(conn.heartbeat_maintenance().is_ok());
+}
+
+#[test]
+fn suppresses_timeout_during_long_backpressure_progress() {
+    let (conn, _rx) = test_conn(8);
+    // Queue full for an extended bulk transfer: enqueue progress is 12 s old
+    // (inside the 30 s grace) while no inbound frames arrived for >30 s.
+    set_walls(
+        &conn,
+        Duration::from_secs(12),
         Duration::from_secs(HEARTBEAT_TIMEOUT_SECS + 1),
     );
     assert!(conn.heartbeat_maintenance().is_ok());
@@ -226,7 +239,7 @@ fn recv_paths_timeout_error_and_disconnect() {
     let conn = Connection {
         recv_rx: Mutex::new(recv_rx),
         send_tx,
-        last_send_wall: Mutex::new(now),
+        last_send_wall: Arc::new(Mutex::new(now)),
         last_recv_wall: Arc::new(Mutex::new(now)),
         peer_cert: None,
     };
