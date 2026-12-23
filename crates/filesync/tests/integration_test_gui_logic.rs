@@ -182,6 +182,7 @@ fn manager_engine_lifecycle_trash_and_manifest_stats() {
         exclude_patterns: vec![],
         exclude_regex: vec![],
         log_level: None,
+        server_url: String::new(),
     };
     manager.start_with_config_root(cfg, tmp.path().join("config-root"));
 

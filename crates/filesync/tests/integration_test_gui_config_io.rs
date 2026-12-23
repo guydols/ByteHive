@@ -29,6 +29,7 @@ fn config_dir_path_load_and_save_round_trip() {
         exclude_patterns: vec!["*.tmp".into()],
         exclude_regex: vec![r"\.bak$".into()],
         log_level: Some("debug".into()),
+        server_url: String::new(),
     };
     cfg.save_to_dir(&dir).unwrap();
     assert!(expected_path.is_file());

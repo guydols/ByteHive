@@ -701,6 +701,7 @@ dependencies = [
  "rayon",
  "rcgen",
  "regex",
+ "reqwest",
  "rfd",
  "rustls",
  "rustls-pki-types",
