@@ -423,6 +423,7 @@ fn build_router(state: ApiState) -> Router {
         .route("/setup", post(setup_api_handler));
 
     let api_proxy = Router::new()
+        .route("/events", get(user_events_handler))
         .fallback(proxy_handler)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1678,6 +1679,46 @@ async fn events_handler(
         .to_string();
         Ok::<_, Infallible>(Event::default().data(data))
     });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+async fn user_events_handler(
+    State(s): State<ApiState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let rx = s
+        .bus
+        .subscribe("*", crate::user_events::USER_EVENTS_QUEUE_DEPTH);
+    let (tx, rx_tok) =
+        tokio::sync::mpsc::unbounded_channel::<(Arc<BusMessage>, serde_json::Value)>();
+    let shares = Arc::clone(&s.shares);
+    std::thread::Builder::new()
+        .name("user-sse-bridge".into())
+        .spawn(move || {
+            for msg in rx {
+                if let Some(payload) =
+                    crate::user_events::visible_share_event(&shares, &auth, &msg)
+                {
+                    if tx.send((msg, payload)).is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .ok();
+    let stream = UnboundedReceiverStream::new(rx_tok).map(
+        |(msg, payload): (Arc<BusMessage>, serde_json::Value)| {
+            let data = json!({
+                "id": msg.id,
+                "source": msg.source,
+                "topic": msg.topic,
+                "payload": payload,
+                "ts": msg.timestamp_ms,
+            })
+            .to_string();
+            Ok::<_, Infallible>(Event::default().data(data))
+        },
+    );
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 

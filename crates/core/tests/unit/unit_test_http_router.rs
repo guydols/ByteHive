@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::app::{App, AppContext, AppManifest};
-use crate::config::FrameworkConfig;
+use crate::config::{FrameworkConfig, GrantDef, ShareDef};
 use crate::error::CoreError;
 use axum::http::{header, HeaderName, Method};
 use serde_json::{json, Value};
@@ -24,8 +24,23 @@ fn router_with(
     web_root: &str,
     configure: impl FnOnce(&Arc<AppRegistry>),
 ) -> (Router, ApiState, Arc<MessageBus>, Arc<ShareStore>) {
+    router_with_config(
+        tmp,
+        users,
+        web_root,
+        Arc::new(FrameworkConfig::default()),
+        configure,
+    )
+}
+
+fn router_with_config(
+    tmp: &tempfile::TempDir,
+    users: Arc<UserStore>,
+    web_root: &str,
+    config: Arc<FrameworkConfig>,
+    configure: impl FnOnce(&Arc<AppRegistry>),
+) -> (Router, ApiState, Arc<MessageBus>, Arc<ShareStore>) {
     let bus = MessageBus::new();
-    let config = Arc::new(FrameworkConfig::default());
     let config_path = tmp.path().join("config.toml");
     let shares = ShareStore::from_config(&config, Some(config_path.clone()));
     let registry = AppRegistry::new(
@@ -2251,6 +2266,95 @@ async fn events_sse_requires_auth_and_streams_bus_messages() {
             saw_event = true;
         }
     }
+}
+
+#[tokio::test]
+async fn user_events_sse_requires_auth_and_filters_by_share_acl() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = Arc::new(FrameworkConfig {
+        shares: vec![ShareDef {
+            id: "s1".into(),
+            name: "Docs".into(),
+            path: "/tmp/s1".into(),
+            owner: "admin".into(),
+        }],
+        grants: vec![GrantDef {
+            share_id: "s1".into(),
+            principal_type: "user".into(),
+            principal: "bob".into(),
+            role: "viewer".into(),
+            prefix: "docs".into(),
+        }],
+        ..Default::default()
+    });
+    let (router, _state, bus, _shares) =
+        router_with_config(&tmp, users_with_roles(), "", config, |_| {});
+    let (cookie, _, _) = login(&router, "bob", "bobpass123").await;
+
+    let resp = send(&router, request(Method::GET, "/api/events")).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response_json(resp).await,
+        json!({"error": "authentication required"})
+    );
+
+    let resp = send(
+        &router,
+        with_cookie(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/events")
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(header_str(&resp, header::CONTENT_TYPE).contains("text/event-stream"));
+
+    let mut stream = resp.into_body().into_data_stream();
+    // Publish an event for an unreadable sibling path first, then an allowed
+    // event. Bus delivery is FIFO; if the sibling leaked it would arrive
+    // before (or alongside) the allowed frame we wait for.
+    bus.publish(
+        "unit-test",
+        "filebrowser.upload",
+        json!({"share_id": "s1", "path": "private/secret.txt", "actor": "admin"}),
+    );
+    bus.publish(
+        "unit-test",
+        "filebrowser.upload",
+        json!({"share_id": "s1", "path": "docs/readme.txt", "actor": "admin", "extra": 1}),
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut text = String::new();
+    while !text.contains("docs/readme.txt") {
+        let chunk = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .expect("timed out waiting for filtered SSE frame")
+            .expect("SSE stream ended before allowed event")
+            .expect("SSE stream error");
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(
+        !text.contains("private/secret.txt"),
+        "unreadable path leaked: {text}"
+    );
+    let data_line = text
+        .lines()
+        .find(|line| line.starts_with("data: "))
+        .unwrap_or_else(|| panic!("missing SSE data frame: {text}"));
+    let frame: Value = serde_json::from_str(&data_line["data: ".len()..]).expect("SSE frame JSON");
+    assert_eq!(frame["topic"], "filebrowser.upload");
+    assert_eq!(frame["source"], "unit-test");
+    assert!(frame["id"].as_u64().is_some(), "{frame}");
+    assert!(frame["ts"].as_u64().is_some(), "{frame}");
+    assert_eq!(frame["payload"]["path"], "docs/readme.txt");
+    assert_eq!(frame["payload"]["actor"], "admin");
+    assert_eq!(frame["payload"]["extra"], 1);
 }
 
 // ───────────────────────────────────────────────────────────────────────────
