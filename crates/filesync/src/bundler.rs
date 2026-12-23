@@ -63,7 +63,13 @@ pub fn stream_messages(
         let meta = match safe.metadata(&rp) {
             Ok(Some(m)) => m,
             Ok(None) => {
-                warn!("bundler: missing path {rel:?}");
+                // Transient temp files (git/cargo/editor atomic writes) can
+                // vanish between watcher capture and bundling; skip quietly.
+                debug!("bundler: skipping vanished path {rel:?}");
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                debug!("bundler: skipping vanished path {rel:?}: {e}");
                 continue;
             }
             Err(e) => {
