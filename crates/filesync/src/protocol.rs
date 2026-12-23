@@ -8,13 +8,20 @@ pub const BUNDLE_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const BUNDLE_MAX_FILES: usize = 500;
 pub const LARGE_FILE_THRESHOLD: u64 = 8 * 1024 * 1024;
 pub const FILE_CHUNK_SIZE: usize = 8 * 1024 * 1024;
-pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum compressed wire frame size. Large manifests (hundreds of
+/// thousands of entries) compress to tens of MiB, so keep headroom above
+/// bundle/chunk sizes.
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Upper bound on the decompressed payload size (the 4-byte little-endian LZ4
 /// length prefix inside a frame body). Both `read_message` and the transport
 /// `FrameReader` reject a larger declared size *before* allocating or
 /// decompressing, so a peer cannot force a huge allocation / CPU burn with a
 /// tiny compressed frame.
-pub const MAX_DECOMPRESSED_BYTES: usize = MAX_FRAME_BYTES;
+///
+/// This is intentionally larger than [`MAX_FRAME_BYTES`]: bincode manifests
+/// contain per-entry paths and hashes and expand significantly when
+/// decompressed (e.g. ~195k entries ≈ 55 MiB raw vs ~20 MiB compressed).
+pub const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 pub const PROTOCOL_VERSION: u32 = 11;
 /// Seconds a connection may stay in the pre-ShareBind phase (Hello/ShareList).
 pub const PRE_BIND_TIMEOUT_SECS: u64 = 15;

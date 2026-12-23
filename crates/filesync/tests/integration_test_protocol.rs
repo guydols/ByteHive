@@ -414,6 +414,27 @@ fn read_message_rejects_oversized_decompressed_size_without_allocating() {
     }
 }
 
+#[test]
+fn roundtrip_payload_larger_than_legacy_decompressed_cap() {
+    // A large compressible bundle: bincode payload exceeds 32 MiB but the
+    // compressed wire frame stays small. Large manifests expand similarly when
+    // decompressed, so MAX_DECOMPRESSED_BYTES must exceed MAX_FRAME_BYTES.
+    let content = vec![b'a'; 40 * 1024 * 1024];
+    let msg = bundle_msg("large.txt", &content);
+    let frame = serialise_message(&msg).unwrap();
+    assert!(
+        frame.len() < 1024 * 1024,
+        "compressible payload should stay small on the wire: {}",
+        frame.len()
+    );
+    match read_message(&mut Cursor::new(frame)).unwrap() {
+        Message::Bundle(b) => {
+            assert_eq!(b.files[0].content.len(), content.len());
+        }
+        other => panic!("expected Bundle, got {other:?}"),
+    }
+}
+
 struct FailingWriter;
 
 impl Write for FailingWriter {

@@ -1308,6 +1308,15 @@ impl Client {
                         format!("access_revoked: {reason}"),
                     ));
                 }
+                Message::Rejected { code, reason } => {
+                    error!(
+                        "filesync session: rejected while waiting for LedgerExchange ({code}): {reason}"
+                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("client_rejected: {reason}"),
+                    ));
+                }
                 other => {
                     error!("filesync session: expected LedgerExchange from server");
                     debug!(
@@ -1440,6 +1449,15 @@ impl Client {
                         ));
                     }
                     continue;
+                }
+                Message::Rejected { code, reason } => {
+                    error!(
+                        "filesync session: rejected while waiting for ManifestExchange ({code}): {reason}"
+                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("client_rejected: {reason}"),
+                    ));
                 }
                 other => {
                     error!("filesync session: expected ManifestExchange from server");
@@ -1850,6 +1868,15 @@ impl Client {
                             "tripwire_resync: hold resolved",
                         ));
                     }
+                }
+                Message::Rejected { code, reason } => {
+                    error!(
+                        "filesync session: rejected during initial sync ({code}): {reason}"
+                    );
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("client_rejected: {reason}"),
+                    ));
                 }
                 other => {
                     warn!("filesync session: unexpected message during initial-sync recv phase");
@@ -2738,6 +2765,10 @@ fn recv_loop(
                 );
                 return;
             }
+            Ok(Message::Rejected { code, reason }) => {
+                error!("{prefix}: server rejected session ({code}): {reason}");
+                return;
+            }
             Ok(Message::ChangeAcknowledgment {
                 bundle_id,
                 sequence_numbers,
@@ -3373,6 +3404,12 @@ fn await_action_ack(
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     format!("tripwire_resync: {hold_id} done={done}"),
+                ));
+            }
+            Message::Rejected { code, reason } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("client_rejected: {reason}"),
                 ));
             }
             other => {

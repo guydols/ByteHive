@@ -220,9 +220,12 @@ mismatches are rejected with `Rejected { code: VersionMismatch }`.
 └──────────────────┴────────────────────────────────┘
 ```
 
-Maximum wire frame size: **32 MiB** (`MAX_FRAME_BYTES`). The declared
-decompressed payload size is also capped at **32 MiB**
-(`MAX_DECOMPRESSED_BYTES`) before allocation/decompression.
+Maximum wire frame size: **64 MiB** (`MAX_FRAME_BYTES`). The declared
+decompressed payload size is capped at **256 MiB** (`MAX_DECOMPRESSED_BYTES`)
+before allocation/decompression. The decompressed cap is intentionally larger
+than the wire frame cap because bincode manifests expand significantly when
+decompressed (for example, ~195k entries compress to ~20 MiB on the wire but
+expand to ~55 MiB raw).
 
 ### Message Variants
 
@@ -650,8 +653,8 @@ updates).
 | `BUNDLE_MAX_FILES` | 500 | Max file count per bundle |
 | `LARGE_FILE_THRESHOLD` | 8 MiB | Files ≥ this size use chunked transfer |
 | `FILE_CHUNK_SIZE` | 8 MiB | Size of each large-file chunk |
-| `MAX_FRAME_BYTES` | 32 MiB | Maximum wire frame size |
-| `MAX_DECOMPRESSED_BYTES` | 32 MiB | Maximum decompressed payload size |
+| `MAX_FRAME_BYTES` | 64 MiB | Maximum wire frame size |
+| `MAX_DECOMPRESSED_BYTES` | 256 MiB | Maximum decompressed payload size |
 | `PRE_BIND_TIMEOUT_SECS` | 15 | Pre-ShareBind phase timeout |
 | `DEBOUNCE_MS` | 200 | Watcher debounce window (ms) |
 | `FILE_STABILITY_MS` | 500 | File must be idle this long before sync (ms) |

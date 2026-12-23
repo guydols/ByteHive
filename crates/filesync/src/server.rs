@@ -948,12 +948,55 @@ fn handle_client(
     bind_timeout: Duration,
 ) -> io::Result<()> {
     let conn = Arc::new(Connection::new_server(stream, tls_config)?);
+    let notified = AtomicBool::new(false);
+    let result = handle_client_session(
+        Arc::clone(&conn),
+        addr,
+        shared,
+        active_conns,
+        bind_timeout,
+        &notified,
+    );
+    if let Err(ref e) = result {
+        let kind = e.kind();
+        if !notified.load(Ordering::SeqCst)
+            && !matches!(
+                kind,
+                io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::NotConnected
+            )
+        {
+            // Best-effort protocol error so the peer does not just see a bare
+            // TLS EOF when the server aborts a live session.
+            let _ = conn.send(&Message::Rejected {
+                code: RejectCode::Other,
+                reason: format!("server error: {e}"),
+            });
+        }
+    }
+    conn.shutdown();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_client_session(
+    conn: Arc<Connection>,
+    addr: String,
+    shared: Shared,
+    active_conns: Arc<RwLock<Vec<Arc<Connection>>>>,
+    bind_timeout: Duration,
+    notified: &AtomicBool,
+) -> io::Result<()> {
     debug!("filesync: TLS handshake complete with new client");
 
     let client_fp = match &conn.peer_cert {
         Some(der) => cert_fingerprint(der),
         None => {
             warn!("filesync: client at {addr} did not present a certificate — rejecting");
+            notified.store(true, Ordering::SeqCst);
             let _ = conn.send(&Message::Rejected {
                 code: RejectCode::Forbidden,
                 reason: "no client certificate presented".into(),
@@ -983,6 +1026,7 @@ fn handle_client(
                 let reason = format!(
                     "protocol version mismatch — server={PROTOCOL_VERSION}, client={protocol_version}"
                 );
+                notified.store(true, Ordering::SeqCst);
                 let _ = conn.send(&Message::Rejected {
                     code: RejectCode::VersionMismatch,
                     reason: reason.clone(),
@@ -1036,6 +1080,7 @@ fn handle_client(
                             &client_fp[..16]
                         );
                     }
+                    notified.store(true, Ordering::SeqCst);
                     let _ = conn.send(&Message::ApprovalPending {
                         fingerprint: client_fp,
                     });
@@ -1049,6 +1094,7 @@ fn handle_client(
                         "filesync: rejected client {who} (fp: {}…)",
                         &client_fp[..16]
                     );
+                    notified.store(true, Ordering::SeqCst);
                     let _ = conn.send(&Message::Rejected {
                         code: RejectCode::Forbidden,
                         reason: "client rejected by administrator".into(),
@@ -1063,10 +1109,11 @@ fn handle_client(
             node_id
         }
         _ => {
+            notified.store(true, Ordering::SeqCst);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "filesync: expected Hello as first message",
-            ))
+            ));
         }
     };
 
@@ -1084,6 +1131,7 @@ fn handle_client(
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                 let reason = "timed out waiting for ShareBind";
+                notified.store(true, Ordering::SeqCst);
                 let _ = conn.send(&Message::Rejected {
                     code: RejectCode::Other,
                     reason: reason.into(),
@@ -1122,6 +1170,7 @@ fn handle_client(
                     warn!(
                         "filesync: ShareBind rejected for {node_id}: {code} — {reason}"
                     );
+                    notified.store(true, Ordering::SeqCst);
                     let _ = conn.send(&Message::Rejected {
                         code,
                         reason: reason.clone(),
@@ -1133,6 +1182,7 @@ fn handle_client(
                 let reason = format!(
                     "expected ShareBind or ShareListRequest before binding, got {other:?}"
                 );
+                notified.store(true, Ordering::SeqCst);
                 let _ = conn.send(&Message::Rejected {
                     code: RejectCode::Other,
                     reason: reason.clone(),
@@ -1178,15 +1228,20 @@ fn handle_client(
                     sample,
                 )?;
             }
-            Message::ShareBind { .. } => return Err(reject_already_bound(&conn, "ShareBind")),
+            Message::ShareBind { .. } => {
+                notified.store(true, Ordering::SeqCst);
+                return Err(reject_already_bound(&conn, "ShareBind"));
+            }
             Message::ShareListRequest => {
-                return Err(reject_already_bound(&conn, "ShareListRequest"))
+                notified.store(true, Ordering::SeqCst);
+                return Err(reject_already_bound(&conn, "ShareListRequest"));
             }
             _ => {
+                notified.store(true, Ordering::SeqCst);
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "filesync: expected LedgerExchange",
-                ))
+                ));
             }
         }
     };
@@ -1361,6 +1416,7 @@ fn handle_client(
         &share_id,
         &access,
         &shared.bus,
+        notified,
     )?;
     let remote = filter_manifest_outbound(&access.read(), &remote_raw);
     let r_files = remote.files.values().filter(|m| !m.is_dir).count();
@@ -1416,6 +1472,7 @@ fn handle_client(
                 "filesync: not enough disk space on server for {client_id} — \
                  {avail} B available, {bytes_from_client} B required; aborting sync"
             );
+            notified.store(true, Ordering::SeqCst);
             let _ = conn.send(&Message::InsufficientDiskSpace {
                 available_bytes: avail,
                 required_bytes: bytes_from_client,
@@ -1532,8 +1589,14 @@ fn handle_client(
                     bytes_received += applied.bytes;
                 }
             }
-            Message::ShareBind { .. } => return Err(reject_already_bound(&conn, "ShareBind")),
-            Message::ShareListRequest => return Err(reject_already_bound(&conn, "ShareListRequest")),
+            Message::ShareBind { .. } => {
+                notified.store(true, Ordering::SeqCst);
+                return Err(reject_already_bound(&conn, "ShareBind"));
+            }
+            Message::ShareListRequest => {
+                notified.store(true, Ordering::SeqCst);
+                return Err(reject_already_bound(&conn, "ShareListRequest"));
+            }
             Message::SyncComplete => {
                 debug!(
                     "filesync: received SyncComplete from {client_id} — initial sync complete in {}ms",
@@ -1549,6 +1612,7 @@ fn handle_client(
                     "filesync: client {client_id} reports insufficient disk space during upload — \
                      {available_bytes} B available, {required_bytes} B required; aborting sync"
                 );
+                notified.store(true, Ordering::SeqCst);
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
                     format!(
@@ -1734,6 +1798,7 @@ fn recv_action_drain(
     share_id: &str,
     access: &Arc<RwLock<AccessView>>,
     _bus: &Option<Arc<MessageBus>>,
+    notified: &AtomicBool,
 ) -> io::Result<Manifest> {
     let mut last_acked: u64 = 0;
     let mut chunk_failed = false;
@@ -1755,8 +1820,14 @@ fn recv_action_drain(
                     sample,
                 )?;
             }
-            Message::ShareBind { .. } => return Err(reject_already_bound(conn, "ShareBind")),
-            Message::ShareListRequest => return Err(reject_already_bound(conn, "ShareListRequest")),
+            Message::ShareBind { .. } => {
+                notified.store(true, Ordering::SeqCst);
+                return Err(reject_already_bound(conn, "ShareBind"));
+            }
+            Message::ShareListRequest => {
+                notified.store(true, Ordering::SeqCst);
+                return Err(reject_already_bound(conn, "ShareListRequest"));
+            }
             Message::ActionBatchEnd { upto_seq } => {
                 engine.flush_ledger();
                 let ack_upto = if chunk_failed {
@@ -1785,6 +1856,7 @@ fn recv_action_drain(
                     "filesync: client {client_id} reports insufficient disk space — \
                      {available_bytes} B available, {required_bytes} B required; aborting sync"
                 );
+                notified.store(true, Ordering::SeqCst);
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
                     format!(
