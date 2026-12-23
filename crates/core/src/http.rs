@@ -1,7 +1,9 @@
+use crate::audit;
 use crate::auth::Auth;
 use crate::bus::{BusMessage, MessageBus};
 use crate::config::FrameworkSection;
 use crate::config_store::ConfigStore;
+use crate::log_query::{EventsQuery, ServerQuery};
 use crate::html::{
     ADMIN_DASHBOARD_HTML, APP_CORE_JS, APP_FILES_JS, APP_NOTES_JS, APP_OPS_JS,
     BYTEHIVE_ICON_32_PNG, BYTEHIVE_ICON_64_PNG, PORTAL_HTML, SETUP_HTML,
@@ -394,10 +396,9 @@ fn build_router(state: ApiState) -> Router {
         .route("/apps/:name/start", post(start_app_handler))
         .route("/apps/:name/stop", post(stop_app_handler))
         .route("/apps/:name/restart", post(restart_app_handler))
-        .route(
-            "/framework/config",
-            get(framework_config_get_handler).put(framework_config_put_handler),
-        )
+        .route("/framework/config", get(framework_config_get_handler).put(framework_config_put_handler))
+        .route("/logs/events", get(logs_events_handler))
+        .route("/logs/server", get(logs_server_handler))
         .route("/events", get(events_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -637,6 +638,7 @@ struct LoginBody {
 
 async fn login_handler(State(s): State<ApiState>, Json(body): Json<LoginBody>) -> Response {
     let users = s.users.clone();
+    let attempted_username = body.username.clone();
     let result = tokio::task::spawn_blocking(move || users.login(&body.username, &body.password))
         .await
         .unwrap_or_else(|e| {
@@ -647,6 +649,15 @@ async fn login_handler(State(s): State<ApiState>, Json(body): Json<LoginBody>) -
     match result {
         Some(sess) => {
             let groups = s.users.groups_for_user(&sess.username);
+            audit::info(
+                &s.bus,
+                "auth.login",
+                &sess.username,
+                json!({
+                    "username": &sess.username,
+                    "method": "password",
+                }),
+            );
             let cookie = format!(
                 "cc_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
                 sess.token,
@@ -666,15 +677,30 @@ async fn login_handler(State(s): State<ApiState>, Json(body): Json<LoginBody>) -
             )
                 .into_response()
         }
-        None => (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"ok":false,"error":"invalid username or password"})),
-        )
-            .into_response(),
+        None => {
+            audit::warn(
+                &s.bus,
+                "auth.login_failed",
+                &attempted_username,
+                json!({
+                    "username": &attempted_username,
+                    "reason": "invalid_credentials",
+                }),
+            );
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"ok":false,"error":"invalid username or password"})),
+            )
+                .into_response()
+        }
     }
 }
 
-async fn logout_handler(State(s): State<ApiState>, headers: HeaderMap) -> impl IntoResponse {
+async fn logout_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     if let Some(tok) = headers
         .get("cookie")
         .and_then(|v| v.to_str().ok())
@@ -682,6 +708,12 @@ async fn logout_handler(State(s): State<ApiState>, headers: HeaderMap) -> impl I
     {
         s.users.logout(tok);
     }
+    audit::info(
+        &s.bus,
+        "auth.logout",
+        &ctx.username,
+        json!({ "username": &ctx.username }),
+    );
     (
         StatusCode::OK,
         [(
@@ -800,10 +832,34 @@ async fn me_settings_patch_handler(
                 .into_response()
         }
     };
+    let mut changed_keys = Vec::new();
+    if patch.theme.is_some() {
+        changed_keys.push("theme");
+    }
+    if patch.language.is_some() {
+        changed_keys.push("language");
+    }
+    if patch.files_view.is_some() {
+        changed_keys.push("files_view");
+    }
+    if patch.notes_default_share.is_some() {
+        changed_keys.push("notes_default_share");
+    }
+    if patch.notes_default_folder.is_some() {
+        changed_keys.push("notes_default_folder");
+    }
     let store = s.settings.clone();
-    let username = ctx.username;
+    let username = ctx.username.clone();
     match tokio::task::spawn_blocking(move || store.patch(&username, &patch)).await {
-        Ok(Ok(settings)) => Json(json!({"ok": true, "settings": settings})).into_response(),
+        Ok(Ok(settings)) => {
+            audit::info(
+                &s.bus,
+                "core.settings.updated",
+                &ctx.username,
+                json!({ "keys": changed_keys }),
+            );
+            Json(json!({"ok": true, "settings": settings})).into_response()
+        }
         Ok(Err(e)) => settings_error_response(e),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -852,6 +908,13 @@ async fn setup_api_handler(State(s): State<ApiState>, Json(body): Json<SetupBody
     if let Err(e) = s.users.complete_setup(&body.password) {
         return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error":e}))).into_response();
     }
+
+    audit::info(
+        &s.bus,
+        "auth.setup_completed",
+        "admin",
+        json!({ "username": "admin" }),
+    );
 
     match s.users.login("admin", &body.password) {
         Some(sess) => {
@@ -1002,14 +1065,25 @@ async fn onboarding_get_handler(State(s): State<ApiState>) -> impl IntoResponse 
     Json(json!({"completed": completed}))
 }
 
-async fn onboarding_complete_handler(State(s): State<ApiState>) -> Response {
+async fn onboarding_complete_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Response {
     let store = ConfigStore::new(s.registry.config_path().to_path_buf());
     let result = tokio::task::spawn_blocking(move || {
         store.splice_sections(&["onboarding"], "[onboarding]\ncompleted = true\n")
     })
     .await;
     match result {
-        Ok(Ok(())) => Json(json!({"ok": true, "completed": true})).into_response(),
+        Ok(Ok(())) => {
+            audit::info(
+                &s.bus,
+                "core.onboarding.completed",
+                &ctx.username,
+                json!({}),
+            );
+            Json(json!({"ok": true, "completed": true})).into_response()
+        }
         Ok(Err(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -1049,14 +1123,23 @@ struct UpdateSpacesBody {
 
 async fn put_spaces_handler(
     State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
     Json(b): Json<UpdateSpacesBody>,
 ) -> Response {
     match s.shares.set_spaces(b.base_dirs) {
-        Ok(spaces) => Json(json!({
-            "ok": true,
-            "base_dirs": spaces.base_dirs,
-        }))
-        .into_response(),
+        Ok(spaces) => {
+            audit::info(
+                &s.bus,
+                "core.spaces.updated",
+                &ctx.username,
+                json!({ "base_dirs": &spaces.base_dirs }),
+            );
+            Json(json!({
+                "ok": true,
+                "base_dirs": spaces.base_dirs,
+            }))
+            .into_response()
+        }
         Err(e) => share_error_response(e),
     }
 }
@@ -1085,9 +1168,10 @@ async fn create_share_handler(
     };
     match result {
         Ok(share) => {
-            s.bus.publish(
-                "core",
+            audit::info(
+                &s.bus,
                 "share.created",
+                &owner,
                 json!({
                     "share_id": &share.id,
                     "id": &share.id,
@@ -1102,7 +1186,11 @@ async fn create_share_handler(
     }
 }
 
-async fn delete_share_handler(State(s): State<ApiState>, Path(id): Path<String>) -> Response {
+async fn delete_share_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Response {
     let Some(share) = s
         .shares
         .get_share(&id)
@@ -1116,9 +1204,10 @@ async fn delete_share_handler(State(s): State<ApiState>, Path(id): Path<String>)
     };
     match s.shares.delete_share(&share.id) {
         Ok(removed) => {
-            s.bus.publish(
-                "core",
+            audit::info(
+                &s.bus,
                 "share.deleted",
+                &ctx.username,
                 json!({
                     "share_id": &removed.id,
                     "id": &removed.id,
@@ -1169,6 +1258,7 @@ struct UpdateFrameworkConfigBody {
 
 async fn framework_config_put_handler(
     State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
     Json(b): Json<UpdateFrameworkConfigBody>,
 ) -> Response {
     let mut section = FrameworkSection {
@@ -1189,27 +1279,49 @@ async fn framework_config_put_handler(
 
     let requested_token = b.http_token;
     let reg = Arc::clone(&s.registry);
-    let result = tokio::task::spawn_blocking(move || -> Result<(), (StatusCode, String)> {
-        if requested_token.is_none() {
-            let existing = reg
-                .framework_section()
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            section.http_token = existing.http_token;
-            section
-                .validate()
+    let result = tokio::task::spawn_blocking(
+        move || -> Result<(FrameworkSection, bool), (StatusCode, String)> {
+            let existing = reg.framework_section();
+            let http_token_changed = match (&requested_token, &existing) {
+                (Some(t), Ok(ex)) => t != &ex.http_token,
+                (Some(t), Err(_)) => !t.is_empty(),
+                (None, _) => false,
+            };
+            if requested_token.is_none() {
+                let existing = existing.map_err(|e| {
+                    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                })?;
+                section.http_token = existing.http_token;
+                section
+                    .validate()
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            }
+            reg.update_framework_config(&section)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        }
-        reg.update_framework_config(&section)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
-    })
+            Ok((section, http_token_changed))
+        },
+    )
     .await;
 
     match result {
-        Ok(Ok(())) => Json(json!({
-            "ok": true,
-            "message": "Saved. Restart the server to apply."
-        }))
-        .into_response(),
+        Ok(Ok((section, http_token_changed))) => {
+            audit::info(
+                &s.bus,
+                "core.framework.config_updated",
+                &ctx.username,
+                json!({
+                    "http_addr": section.http_addr,
+                    "web_root": section.web_root,
+                    "log_level": section.log_level,
+                    "http_token_changed": http_token_changed,
+                }),
+            );
+            Json(json!({
+                "ok": true,
+                "message": "Saved. Restart the server to apply."
+            }))
+            .into_response()
+        }
         Ok(Err((status, msg))) => {
             (status, Json(json!({"error": msg}))).into_response()
         }
@@ -1329,11 +1441,20 @@ struct UpdateConfigBody {
 
 async fn update_config_handler(
     State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
     Path(name): Path<String>,
     Json(b): Json<UpdateConfigBody>,
 ) -> Response {
     match s.registry.update_config(&name, &b.toml) {
-        Ok(()) => Json(json!({"ok":true,"message":"Saved. Restart to apply."})).into_response(),
+        Ok(()) => {
+            audit::info(
+                &s.bus,
+                "core.app.config_updated",
+                &ctx.username,
+                json!({ "app": &name }),
+            );
+            Json(json!({"ok":true,"message":"Saved. Restart to apply."})).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":e.to_string()})),
@@ -1344,10 +1465,19 @@ async fn update_config_handler(
 
 async fn delete_app_config_handler(
     State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
     Path(name): Path<String>,
 ) -> Response {
     match s.registry.clear_app_config(&name) {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => {
+            audit::info(
+                &s.bus,
+                "core.app.config_removed",
+                &ctx.username,
+                json!({ "app": &name }),
+            );
+            Json(json!({"ok":true})).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":e.to_string()})),
@@ -1356,15 +1486,37 @@ async fn delete_app_config_handler(
     }
 }
 
-async fn start_app_handler(State(s): State<ApiState>, Path(name): Path<String>) -> Response {
+async fn start_app_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(name): Path<String>,
+) -> Response {
     let reg = Arc::clone(&s.registry);
-    match tokio::task::spawn_blocking(move || reg.start_app(&name)).await {
-        Ok(Ok(())) => Json(json!({"ok":true})).into_response(),
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error":e.to_string()})),
-        )
-            .into_response(),
+    let app_name = name.clone();
+    match tokio::task::spawn_blocking(move || reg.start_app(&app_name)).await {
+        Ok(Ok(())) => {
+            audit::info(
+                &s.bus,
+                "core.app.started",
+                &ctx.username,
+                json!({ "app": &name }),
+            );
+            Json(json!({"ok":true})).into_response()
+        }
+        Ok(Err(e)) => {
+            let message = e.to_string();
+            audit::warn(
+                &s.bus,
+                "core.app.failed",
+                &ctx.username,
+                json!({ "app": &name, "error": &message }),
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": message})),
+            )
+                .into_response()
+        }
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error":"task panicked"})),
@@ -1373,15 +1525,37 @@ async fn start_app_handler(State(s): State<ApiState>, Path(name): Path<String>) 
     }
 }
 
-async fn stop_app_handler(State(s): State<ApiState>, Path(name): Path<String>) -> Response {
+async fn stop_app_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(name): Path<String>,
+) -> Response {
     let reg = Arc::clone(&s.registry);
-    match tokio::task::spawn_blocking(move || reg.stop_app(&name)).await {
-        Ok(Ok(())) => Json(json!({"ok":true})).into_response(),
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error":e.to_string()})),
-        )
-            .into_response(),
+    let app_name = name.clone();
+    match tokio::task::spawn_blocking(move || reg.stop_app(&app_name)).await {
+        Ok(Ok(())) => {
+            audit::info(
+                &s.bus,
+                "core.app.stopped",
+                &ctx.username,
+                json!({ "app": &name }),
+            );
+            Json(json!({"ok":true})).into_response()
+        }
+        Ok(Err(e)) => {
+            let message = e.to_string();
+            audit::warn(
+                &s.bus,
+                "core.app.failed",
+                &ctx.username,
+                json!({ "app": &name, "error": &message }),
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": message})),
+            )
+                .into_response()
+        }
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error":"task panicked"})),
@@ -1390,18 +1564,91 @@ async fn stop_app_handler(State(s): State<ApiState>, Path(name): Path<String>) -
     }
 }
 
-async fn restart_app_handler(State(s): State<ApiState>, Path(name): Path<String>) -> Response {
+async fn restart_app_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(name): Path<String>,
+) -> Response {
     let reg = Arc::clone(&s.registry);
-    match tokio::task::spawn_blocking(move || reg.restart_app(&name)).await {
-        Ok(Ok(())) => Json(json!({"ok":true})).into_response(),
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error":e.to_string()})),
-        )
-            .into_response(),
+    let app_name = name.clone();
+    match tokio::task::spawn_blocking(move || reg.restart_app(&app_name)).await {
+        Ok(Ok(())) => {
+            audit::info(
+                &s.bus,
+                "core.app.restarted",
+                &ctx.username,
+                json!({ "app": &name }),
+            );
+            Json(json!({"ok":true})).into_response()
+        }
+        Ok(Err(e)) => {
+            let message = e.to_string();
+            audit::warn(
+                &s.bus,
+                "core.app.failed",
+                &ctx.username,
+                json!({ "app": &name, "error": &message }),
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": message})),
+            )
+                .into_response()
+        }
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error":"task panicked"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn logs_events_handler(
+    State(s): State<ApiState>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let query = match EventsQuery::from_params(&crate::log_query::parse_params(uri.query())) {
+        Ok(q) => q,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    };
+    let reg = Arc::clone(&s.registry);
+    match tokio::task::spawn_blocking(move || {
+        let fw = reg.current_framework_config();
+        let root = crate::logging::resolve_log_dir(&fw.logging);
+        crate::log_query::query_events(&root, &query)
+    })
+    .await
+    {
+        Ok(page) => Json(page).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "log query task panicked"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn logs_server_handler(
+    State(s): State<ApiState>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let query = match ServerQuery::from_params(&crate::log_query::parse_params(uri.query())) {
+        Ok(q) => q,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+    };
+    let reg = Arc::clone(&s.registry);
+    match tokio::task::spawn_blocking(move || {
+        let fw = reg.current_framework_config();
+        let root = crate::logging::resolve_log_dir(&fw.logging);
+        crate::log_query::query_server(&root, &query)
+    })
+    .await
+    {
+        Ok(Ok(page)) => Json(page).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "log query task panicked"})),
         )
             .into_response(),
     }
@@ -1461,7 +1708,12 @@ struct CreateUserBody {
     groups: Vec<String>,
 }
 
-async fn create_user_handler(State(s): State<ApiState>, Json(b): Json<CreateUserBody>) -> Response {
+async fn create_user_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+    Json(b): Json<CreateUserBody>,
+) -> Response {
+    let display_name = b.display_name.clone();
     let entry = UserEntry {
         username: b.username.clone(),
         password_hash: UserStore::hash_password(&b.password),
@@ -1481,6 +1733,17 @@ async fn create_user_handler(State(s): State<ApiState>, Json(b): Json<CreateUser
             log::warn!("create_user: add to group '{group}': {e}");
         }
     }
+    let groups = s.users.groups_for_user(&b.username);
+    audit::info(
+        &s.bus,
+        "core.user.created",
+        &ctx.username,
+        json!({
+            "username": &b.username,
+            "display_name": &display_name,
+            "groups": groups,
+        }),
+    );
     Json(json!({"ok":true})).into_response()
 }
 
@@ -1492,19 +1755,47 @@ pub struct UpdateUserBody {
 
 async fn update_user_handler(
     State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
     Path(username): Path<String>,
     Json(b): Json<UpdateUserBody>,
 ) -> Response {
+    let display_name_changed = match &b.display_name {
+        Some(new_name) => s
+            .users
+            .list_users()
+            .into_iter()
+            .find(|u| u.username == username)
+            .map(|u| u.display_name != *new_name)
+            .unwrap_or(false),
+        None => false,
+    };
+    let password_changed = b.password.is_some();
     match s
         .users
         .update_user(&username, b.display_name, b.password.as_deref())
     {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => {
+            audit::info(
+                &s.bus,
+                "core.user.updated",
+                &ctx.username,
+                json!({
+                    "username": &username,
+                    "display_name_changed": display_name_changed,
+                    "password_changed": password_changed,
+                }),
+            );
+            Json(json!({"ok":true})).into_response()
+        }
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
     }
 }
 
-async fn delete_user_handler(State(s): State<ApiState>, Path(username): Path<String>) -> Response {
+async fn delete_user_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(username): Path<String>,
+) -> Response {
     match s.users.remove_user(&username) {
         Ok(()) => {
             // Cascade: remove user grants + reassign owned shares to admin.
@@ -1512,10 +1803,11 @@ async fn delete_user_handler(State(s): State<ApiState>, Path(username): Path<Str
                 log::error!("delete_user cascade for '{username}': {e}");
             }
             // Filesync clears KnownClient.bound_user on this event.
-            s.bus.publish(
-                "core",
-                "core.user_deleted",
-                json!({ "username": username }),
+            audit::info(
+                &s.bus,
+                "core.user.deleted",
+                &ctx.username,
+                json!({ "username": &username }),
             );
             Json(json!({"ok":true})).into_response()
         }
@@ -1538,6 +1830,7 @@ struct CreateGroupBody {
 
 async fn create_group_handler(
     State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
     Json(b): Json<CreateGroupBody>,
 ) -> Response {
     let group = Group {
@@ -1545,18 +1838,36 @@ async fn create_group_handler(
         description: b.description,
         members: b.members,
     };
+    let payload = json!({
+        "name": &group.name,
+        "description": &group.description,
+        "members": &group.members,
+    });
     match s.users.add_group(group) {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => {
+            audit::info(&s.bus, "core.group.created", &ctx.username, payload);
+            Json(json!({"ok":true})).into_response()
+        }
         Err(e) => (StatusCode::CONFLICT, Json(json!({"error":e}))).into_response(),
     }
 }
 
-async fn delete_group_handler(State(s): State<ApiState>, Path(name): Path<String>) -> Response {
+async fn delete_group_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(name): Path<String>,
+) -> Response {
     match s.users.remove_group(&name) {
         Ok(()) => {
             if let Err(e) = s.shares.remove_group_cascade(&name) {
                 log::error!("delete_group cascade for '{name}': {e}");
             }
+            audit::info(
+                &s.bus,
+                "core.group.deleted",
+                &ctx.username,
+                json!({ "name": &name }),
+            );
             Json(json!({"ok":true})).into_response()
         }
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
@@ -1565,20 +1876,38 @@ async fn delete_group_handler(State(s): State<ApiState>, Path(name): Path<String
 
 async fn add_member_handler(
     State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
     Path((group, username)): Path<(String, String)>,
 ) -> Response {
     match s.users.add_member_to_group(&group, &username) {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => {
+            audit::info(
+                &s.bus,
+                "core.group.member_added",
+                &ctx.username,
+                json!({ "group": &group, "username": &username }),
+            );
+            Json(json!({"ok":true})).into_response()
+        }
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
     }
 }
 
 async fn remove_member_handler(
     State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
     Path((group, username)): Path<(String, String)>,
 ) -> Response {
     match s.users.remove_member_from_group(&group, &username) {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => {
+            audit::info(
+                &s.bus,
+                "core.group.member_removed",
+                &ctx.username,
+                json!({ "group": &group, "username": &username }),
+            );
+            Json(json!({"ok":true})).into_response()
+        }
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
     }
 }
@@ -1597,6 +1926,7 @@ struct CreateApiKeyBody {
 
 async fn create_apikey_handler(
     State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
     Json(b): Json<CreateApiKeyBody>,
 ) -> Response {
     if b.as_user.trim().is_empty() {
@@ -1606,18 +1936,45 @@ async fn create_apikey_handler(
         )
             .into_response();
     }
+    let key_name = b.name.clone();
+    let as_user = b.as_user.trim().to_string();
+    let expires_ms = b.expires_ms;
     match s.users.create_api_key(b.name, b.as_user, b.expires_ms) {
-        Ok(key) => Json(
-            json!({"ok":true,"key":key,"note":"Store this value — it will not be shown again."}),
-        )
-        .into_response(),
+        Ok(key) => {
+            audit::info(
+                &s.bus,
+                "security.apikey.created",
+                &ctx.username,
+                json!({
+                    "name": &key_name,
+                    "as_user": &as_user,
+                    "expires_ms": expires_ms,
+                }),
+            );
+            Json(
+                json!({"ok":true,"key":key,"note":"Store this value — it will not be shown again."}),
+            )
+            .into_response()
+        }
         Err(e) => (StatusCode::CONFLICT, Json(json!({"error":e}))).into_response(),
     }
 }
 
-async fn revoke_apikey_handler(State(s): State<ApiState>, Path(name): Path<String>) -> Response {
+async fn revoke_apikey_handler(
+    State(s): State<ApiState>,
+    Extension(ctx): Extension<AuthContext>,
+    Path(name): Path<String>,
+) -> Response {
     match s.users.revoke_api_key(&name) {
-        Ok(()) => Json(json!({"ok":true})).into_response(),
+        Ok(()) => {
+            audit::info(
+                &s.bus,
+                "security.apikey.revoked",
+                &ctx.username,
+                json!({ "name": &name }),
+            );
+            Json(json!({"ok":true})).into_response()
+        }
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
     }
 }

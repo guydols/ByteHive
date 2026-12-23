@@ -64,6 +64,7 @@ pub fn grant(share_id: &str, principal: &str, role: &str, prefix: &str) -> Grant
 
 pub struct TestServer {
     pub server: Arc<Server>,
+    pub bus: Arc<MessageBus>,
     pub addr: String,
     pub shares: Arc<ShareStore>,
     pub engines: HashMap<String, Arc<SyncEngine>>,
@@ -140,13 +141,14 @@ pub fn start_server_with_config(
     let tls_dir = dir.join("tls");
     std::fs::create_dir_all(&tls_dir).unwrap();
     let tls = build_server_tls_config(&tls_dir).unwrap();
+    let bus = MessageBus::new();
     let server = Server::new(
         Arc::clone(&registry),
         Arc::clone(&shares),
         UserStore::empty(),
         node_id,
         addr.clone(),
-        MessageBus::new(),
+        Arc::clone(&bus),
         Arc::clone(&known),
         tls,
     );
@@ -161,6 +163,7 @@ pub fn start_server_with_config(
     });
     TestServer {
         server,
+        bus,
         addr,
         shares,
         engines,

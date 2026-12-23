@@ -309,7 +309,7 @@ impl App for FileSyncApp {
             nav_icon: "\u{1F5C2}",
             show_in_nav: false,
             subscriptions: &[
-                "core.user_deleted",
+                "core.user.deleted",
                 "share.created",
                 "share.deleted",
                 "grant_added",
@@ -323,9 +323,11 @@ impl App for FileSyncApp {
                 "filesync.incremental_stats",
                 "filesync.root_stats",
                 "filesync.client_joined",
-                "filesync.client_approval_needed",
-                "filesync.client_approved",
-                "filesync.client_rejected",
+                "security.known_client.pending",
+                "security.known_client.approved",
+                "security.known_client.rejected",
+                "security.known_client.revoked",
+                "security.known_client.updated",
             ],
         }
     }
@@ -576,15 +578,21 @@ impl App for FileSyncApp {
         // Admin-only surface: all of /known-clients, plus every unmatched
         // mutating fallthrough path. Matched share routes (/rescan, /trash*)
         // perform their own role-based authorization inside the handler.
+        // `/client-requests` is intentionally excluded: any authenticated
+        // user may request a binding for their own device.
         let is_known = is_known_clients_path(sub);
         let is_hold = is_hold_path(sub);
+        let is_client_request = req.method == "POST" && sub == "/client-requests";
         let is_share_mutation = (req.method == "POST" && sub == "/rescan")
             || (req.method == "GET" && sub == "/trash")
             || (req.method == "DELETE" && (sub == "/trash" || sub.starts_with("/trash/")))
             || (req.method == "POST"
                 && (sub == "/trash/purge-expired"
                     || (sub.starts_with("/trash/") && sub.ends_with("/restore"))));
-        if is_known || is_hold || (!is_read_only_method(&req.method) && !is_share_mutation) {
+        if is_known
+            || is_hold
+            || (!is_client_request && !is_read_only_method(&req.method) && !is_share_mutation)
+        {
             if let Some(resp) = admin_gate(req) {
                 return Some(resp);
             }
@@ -641,19 +649,22 @@ impl App for FileSyncApp {
                     .iter()
                     .map(|c| {
                         json!({
-                            "node_id":       c.node_id,
-                            "fingerprint":   c.fingerprint,
-                            "label":         c.label,
-                            "status":        c.status.as_str(),
-                            "addr":          c.addr,
-                            "first_seen_ms": c.first_seen_ms,
-                            "last_seen_ms":  c.last_seen_ms,
-                            "bound_user":    c.bound_user,
+                            "node_id":        c.node_id,
+                            "fingerprint":    c.fingerprint,
+                            "label":          c.label,
+                            "status":         c.status.as_str(),
+                            "addr":           c.addr,
+                            "first_seen_ms":  c.first_seen_ms,
+                            "last_seen_ms":   c.last_seen_ms,
+                            "bound_user":     c.bound_user,
+                            "requested_user": c.requested_user,
                         })
                     })
                     .collect();
                 Some(HttpResponse::ok_json(json!({ "clients": clients })))
             }
+
+            ("POST", "/client-requests") => Some(self.handle_client_request(state, req)),
 
             ("POST", sub) if sub.starts_with("/known-clients/") && sub.ends_with("/approve") => {
                 let fp = sub
@@ -668,15 +679,25 @@ impl App for FileSyncApp {
                     Ok(v) => v,
                     Err(e) => return Some(HttpResponse::bad_request(e)),
                 };
-                let (node_id, label, bound_user) = {
+                let actor = actor_name(req);
+                let (node_id, label, bound_user, requested_user) = {
                     let mut kc = kc_arc.lock();
-                    if kc.get(fp).is_none() {
+                    let Some(existing_requested) =
+                        kc.get(fp).map(|c| c.requested_user.clone())
+                    else {
                         return Some(HttpResponse::not_found(format!(
                             "no client with fingerprint {fp}"
                         )));
-                    }
-                    if let Some(bound) = bound_update {
-                        kc.set_bound_user(fp, bound);
+                    };
+                    match bound_update {
+                        Some(bound) => {
+                            kc.set_bound_user(fp, bound);
+                        }
+                        None => {
+                            if let Some(req_user) = existing_requested {
+                                kc.set_bound_user(fp, Some(req_user));
+                            }
+                        }
                     }
                     if !kc.set_status(fp, ClientStatus::Allowed) {
                         return Some(HttpResponse::not_found(format!(
@@ -684,22 +705,32 @@ impl App for FileSyncApp {
                         )));
                     }
                     let (node_id, label) = client_identity(&kc, fp);
-                    let bound_user = kc.get(fp).and_then(|c| c.bound_user.clone());
-                    (node_id, label, bound_user)
+                    let c = kc.get(fp).expect("client exists");
+                    (
+                        node_id,
+                        label,
+                        c.bound_user.clone(),
+                        c.requested_user.clone(),
+                    )
                 };
                 state.bus.publish(
                     "filesync",
-                    "filesync.client_approved",
+                    "security.known_client.approved",
                     json!({
                         "fingerprint": fp,
                         "node_id": node_id,
                         "bound_user": bound_user,
+                        "requested_user": requested_user,
+                        "actor": actor,
                     }),
                 );
                 log::info!(
-                    "filesync: client approved — {} fp={}…",
+                    target: "audit",
+                    "filesync: client approved — {} fp={}… bound_user={} requested_user={} actor={actor}",
                     crate::known_hosts::client_ref(&node_id, &label),
-                    &fp[..16.min(fp.len())]
+                    &fp[..16.min(fp.len())],
+                    bound_user.as_deref().unwrap_or("(none)"),
+                    requested_user.as_deref().unwrap_or("(none)"),
                 );
                 Some(HttpResponse::ok_json(json!({
                     "ok": true,
@@ -716,6 +747,7 @@ impl App for FileSyncApp {
                         "known-clients management is only available in server mode".to_string(),
                     ));
                 };
+                let actor = actor_name(req);
                 let (node_id, label) = {
                     let mut kc = kc_arc.lock();
                     if !kc.set_status(fp, ClientStatus::Rejected) {
@@ -727,11 +759,16 @@ impl App for FileSyncApp {
                 };
                 state.bus.publish(
                     "filesync",
-                    "filesync.client_rejected",
-                    json!({ "fingerprint": fp, "node_id": node_id }),
+                    "security.known_client.rejected",
+                    json!({
+                        "fingerprint": fp,
+                        "node_id": node_id,
+                        "actor": actor,
+                    }),
                 );
                 log::info!(
-                    "filesync: client rejected — {} fp={}…",
+                    target: "audit",
+                    "filesync: client rejected — {} fp={}… actor={actor}",
                     crate::known_hosts::client_ref(&node_id, &label),
                     &fp[..16.min(fp.len())]
                 );
@@ -760,16 +797,29 @@ impl App for FileSyncApp {
                     Ok(l) => l,
                     Err(e) => return Some(HttpResponse::bad_request(e)),
                 };
-                let mut kc = kc_arc.lock();
-                if !kc.set_label(fp, &label) {
-                    return Some(HttpResponse::not_found(format!(
-                        "no client with fingerprint {fp}"
-                    )));
-                }
-                let node_id = kc.get(fp).map(|c| c.node_id.clone()).unwrap_or_default();
-                drop(kc);
+                let actor = actor_name(req);
+                let node_id = {
+                    let mut kc = kc_arc.lock();
+                    if !kc.set_label(fp, &label) {
+                        return Some(HttpResponse::not_found(format!(
+                            "no client with fingerprint {fp}"
+                        )));
+                    }
+                    kc.get(fp).map(|c| c.node_id.clone()).unwrap_or_default()
+                };
+                state.bus.publish(
+                    "filesync",
+                    "security.known_client.updated",
+                    json!({
+                        "fingerprint": fp,
+                        "node_id": node_id,
+                        "label": label,
+                        "actor": actor,
+                    }),
+                );
                 log::info!(
-                    "filesync: client label changed — node={node_id} fp={}… label={}",
+                    target: "audit",
+                    "filesync: client label changed — node={node_id} fp={}… label={} actor={actor}",
                     &fp[..16.min(fp.len())],
                     if label.is_empty() {
                         "(cleared)".to_string()
@@ -787,18 +837,33 @@ impl App for FileSyncApp {
                         "known-clients management is only available in server mode".to_string(),
                     ));
                 };
-                let mut kc = kc_arc.lock();
-                if kc.remove(fp) {
-                    log::info!(
-                        "filesync: client entry removed — fp={}…",
-                        &fp[..16.min(fp.len())]
-                    );
-                    Some(HttpResponse::ok_json(json!({ "ok": true })))
-                } else {
-                    Some(HttpResponse::not_found(format!(
-                        "no client with fingerprint {fp}"
-                    )))
-                }
+                let actor = actor_name(req);
+                let node_id = {
+                    let mut kc = kc_arc.lock();
+                    let node_id = kc.get(fp).map(|c| c.node_id.clone()).unwrap_or_default();
+                    if !kc.remove(fp) {
+                        return Some(HttpResponse::not_found(format!(
+                            "no client with fingerprint {fp}"
+                        )));
+                    }
+                    node_id
+                };
+                state.bus.publish(
+                    "filesync",
+                    "security.known_client.revoked",
+                    json!({
+                        "fingerprint": fp,
+                        "node_id": node_id,
+                        "actor": actor,
+                    }),
+                );
+                log::info!(
+                    target: "audit",
+                    "filesync: client entry removed — {} fp={}… actor={actor}",
+                    crate::known_hosts::client_ref(&node_id, ""),
+                    &fp[..16.min(fp.len())]
+                );
+                Some(HttpResponse::ok_json(json!({ "ok": true })))
             }
 
             ("GET", "/trash") => Some(self.handle_trash_list(state, req)),
@@ -825,7 +890,7 @@ impl App for FileSyncApp {
 
     fn on_message(&self, msg: &Arc<BusMessage>) {
         match msg.topic.as_str() {
-            "core.user_deleted" => {
+            "core.user.deleted" => {
                 let Some(username) = msg.payload.get("username").and_then(|v| v.as_str()) else {
                     return;
                 };
@@ -1000,6 +1065,17 @@ fn require_auth(req: &HttpRequest) -> Result<AuthContext, HttpResponse> {
     }
 }
 
+/// Best-effort actor name for audit logs / bus events. Admin-gated routes and
+/// the client-request route always have an authenticated context; fall back to
+/// "unknown" instead of panicking if one ever reaches a handler without it.
+fn actor_name(req: &HttpRequest) -> String {
+    req.auth
+        .as_ref()
+        .map(|a| a.username.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 fn selected_share(state: &State, req: &HttpRequest) -> Result<bytehive_core::config::ShareDef, HttpResponse> {
     let q = query_params(&req.query);
     let sel = q
@@ -1049,6 +1125,167 @@ fn view_for(state: &State, auth: &AuthContext, share_id: &str) -> AccessView {
 }
 
 impl FileSyncApp {
+    /// `POST /api/filesync/client-requests` (any authenticated user) —
+    /// request a known-client binding for a device fingerprint.
+    /// Body: `{"fingerprint": "...", "node_id": "..."}`.
+    fn handle_client_request(&self, state: &Arc<State>, req: &HttpRequest) -> HttpResponse {
+        let auth = match require_auth(req) {
+            Ok(a) => a,
+            Err(r) => return r,
+        };
+
+        let Some(ref kc_arc) = state.known_clients else {
+            return HttpResponse::bad_request(
+                "client requests are only available in server mode".to_string(),
+            );
+        };
+        if state.cfg.mode != "server" {
+            return HttpResponse::bad_request(
+                "client requests are only available in server mode".to_string(),
+            );
+        }
+
+        let body = match req.json() {
+            Ok(v) => v,
+            Err(_) => {
+                return HttpResponse::bad_request(
+                    "body must be JSON with string \"fingerprint\" and \"node_id\" fields"
+                        .to_string(),
+                )
+            }
+        };
+        let Some(raw_fp) = body.get("fingerprint").and_then(|v| v.as_str()) else {
+            return HttpResponse::bad_request(
+                "body must include a string \"fingerprint\" field".to_string(),
+            );
+        };
+        let Some(raw_node_id) = body.get("node_id").and_then(|v| v.as_str()) else {
+            return HttpResponse::bad_request(
+                "body must include a string \"node_id\" field".to_string(),
+            );
+        };
+        let fp = match crate::known_hosts::validate_fingerprint(raw_fp) {
+            Ok(fp) => fp,
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let node_id = match crate::known_hosts::validate_node_id(raw_node_id) {
+            Ok(node_id) => node_id,
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let requested_user = match crate::known_hosts::validate_requested_user(&auth.username) {
+            Ok(user) => user,
+            Err(e) => return HttpResponse::bad_request(e),
+        };
+        let actor = requested_user.clone();
+
+        let mut kc = kc_arc.lock();
+        let existing_status = kc.get(&fp).map(|c| c.status.clone());
+        match existing_status {
+            None => {
+                kc.insert_pending_request(&node_id, &fp, Some(requested_user.clone()));
+                let (status, rec_node_id, label, addr, requested_now, bound_user) = {
+                    let c = kc.get(&fp).expect("inserted pending client");
+                    (
+                        c.status.clone(),
+                        c.node_id.clone(),
+                        c.label.clone(),
+                        c.addr.clone(),
+                        c.requested_user.clone(),
+                        c.bound_user.clone(),
+                    )
+                };
+                drop(kc);
+                state.bus.publish(
+                    "filesync",
+                    "security.known_client.pending",
+                    json!({
+                        "fingerprint": &fp,
+                        "node_id": &rec_node_id,
+                        "label": &label,
+                        "addr": &addr,
+                        "requested_user": &requested_now,
+                        "actor": &actor,
+                    }),
+                );
+                log::info!(
+                    target: "audit",
+                    "filesync: client request registered — {} fp={}… requested_user={} actor={actor}",
+                    crate::known_hosts::client_ref(&rec_node_id, &label),
+                    &fp[..16.min(fp.len())],
+                    requested_user
+                );
+                HttpResponse::ok_json(json!({
+                    "ok": true,
+                    "status": status.as_str(),
+                    "requested_user": requested_now,
+                    "bound_user": bound_user,
+                }))
+            }
+            Some(ClientStatus::Pending) => {
+                let (old_requested, rec_node_id, label, addr, bound_user) = {
+                    let c = kc.get(&fp).expect("pending client exists");
+                    (
+                        c.requested_user.clone(),
+                        c.node_id.clone(),
+                        c.label.clone(),
+                        c.addr.clone(),
+                        c.bound_user.clone(),
+                    )
+                };
+                let changed = old_requested.as_deref() != Some(requested_user.as_str());
+                if changed {
+                    kc.set_requested_user(&fp, Some(requested_user.clone()));
+                }
+                let requested_now = if changed {
+                    Some(requested_user.clone())
+                } else {
+                    old_requested
+                };
+                drop(kc);
+                if changed {
+                    state.bus.publish(
+                        "filesync",
+                        "security.known_client.pending",
+                        json!({
+                            "fingerprint": &fp,
+                            "node_id": &rec_node_id,
+                            "label": &label,
+                            "addr": &addr,
+                            "requested_user": &requested_now,
+                            "actor": &actor,
+                        }),
+                    );
+                    log::info!(
+                        target: "audit",
+                        "filesync: client request updated — {} fp={}… requested_user={} actor={actor}",
+                        crate::known_hosts::client_ref(&rec_node_id, &label),
+                        &fp[..16.min(fp.len())],
+                        requested_user
+                    );
+                }
+                HttpResponse::ok_json(json!({
+                    "ok": true,
+                    "status": ClientStatus::Pending.as_str(),
+                    "requested_user": requested_now,
+                    "bound_user": bound_user,
+                }))
+            }
+            Some(other) => {
+                let (requested_now, bound_user) = {
+                    let c = kc.get(&fp).expect("client exists");
+                    (c.requested_user.clone(), c.bound_user.clone())
+                };
+                drop(kc);
+                HttpResponse::ok_json(json!({
+                    "ok": true,
+                    "status": other.as_str(),
+                    "requested_user": requested_now,
+                    "bound_user": bound_user,
+                }))
+            }
+        }
+    }
+
     /// `GET /api/filesync/spaces/:id/holds` (admin-only) — list active
     /// tripwire holds: `{hold_id, share_id, origin, device, node_id,
     /// fingerprint, user/bound_user, count, sample}`.

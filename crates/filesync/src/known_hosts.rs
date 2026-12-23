@@ -45,6 +45,10 @@ pub struct KnownClient {
     /// is deleted).
     #[serde(default)]
     pub bound_user: Option<String>,
+    /// Optional user requested by the client when asking to be bound
+    /// (set through the authenticated client-request endpoint).
+    #[serde(default)]
+    pub requested_user: Option<String>,
 }
 
 /// Validate an optional `bound_user` value: trim, reject control/bidi chars,
@@ -56,6 +60,53 @@ pub fn validate_bound_user(raw: &str) -> Result<Option<String>, String> {
     } else {
         Ok(Some(label))
     }
+}
+
+/// Validate a required non-empty username (`requested_user` / `bound_user`
+/// from an HTTP caller): same rules as [`validate_bound_user`], but an empty
+/// value is rejected instead of becoming `None`.
+pub fn validate_requested_user(raw: &str) -> Result<String, String> {
+    match validate_bound_user(raw)? {
+        Some(user) => Ok(user),
+        None => Err("username must not be empty".into()),
+    }
+}
+
+/// Maximum node id length for client-request validation, counted in Unicode
+/// scalar values after trimming.
+pub const MAX_NODE_ID_CHARS: usize = 128;
+
+/// Validate a client-supplied node id: trim, reject empty/control/bidi chars,
+/// cap at [`MAX_NODE_ID_CHARS`] characters.
+pub fn validate_node_id(raw: &str) -> Result<String, String> {
+    let node_id = raw.trim();
+    if node_id.is_empty() {
+        return Err("node_id must not be empty".into());
+    }
+    if node_id.chars().any(is_unsafe_label_char) {
+        return Err("node_id must not contain control characters".into());
+    }
+    if node_id.chars().count() > MAX_NODE_ID_CHARS {
+        return Err(format!(
+            "node_id must be at most {MAX_NODE_ID_CHARS} characters"
+        ));
+    }
+    Ok(node_id.to_string())
+}
+
+/// Validate and normalise a client certificate fingerprint: trim and
+/// lowercase, requiring exactly 64 ASCII hex characters (BLAKE3 output).
+pub fn validate_fingerprint(raw: &str) -> Result<String, String> {
+    let fp = raw.trim().to_ascii_lowercase();
+    if fp.len() != 64 || !fp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("fingerprint must be exactly 64 ASCII hex characters".into());
+    }
+    Ok(fp)
+}
+
+fn normalize_optional_user(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Maximum label length, counted in Unicode scalar values (after trimming).
@@ -237,10 +288,58 @@ impl KnownClients {
                 first_seen_ms: now,
                 last_seen_ms: now,
                 bound_user,
+                requested_user: None,
             });
             self.save();
             true
         }
+    }
+
+    /// Set or clear the optional `requested_user` on an existing Pending
+    /// client. Returns false if the client is absent or not pending.
+    pub fn set_requested_user(
+        &mut self,
+        fingerprint: &str,
+        requested_user: Option<String>,
+    ) -> bool {
+        let requested_user = normalize_optional_user(requested_user);
+        match self.clients.iter_mut().find(|c| {
+            c.fingerprint == fingerprint && c.status == ClientStatus::Pending
+        }) {
+            Some(c) => {
+                c.requested_user = requested_user;
+                self.save();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Insert a Pending client record for a client request if no record with
+    /// `fingerprint` exists. Returns true if a new record was inserted.
+    pub fn insert_pending_request(
+        &mut self,
+        node_id: &str,
+        fingerprint: &str,
+        requested_user: Option<String>,
+    ) -> bool {
+        if self.clients.iter().any(|c| c.fingerprint == fingerprint) {
+            return false;
+        }
+        let now = now_ms();
+        self.clients.push(KnownClient {
+            node_id: node_id.to_string(),
+            fingerprint: fingerprint.to_string(),
+            label: String::new(),
+            status: ClientStatus::Pending,
+            addr: String::new(),
+            first_seen_ms: now,
+            last_seen_ms: now,
+            bound_user: None,
+            requested_user: normalize_optional_user(requested_user),
+        });
+        self.save();
+        true
     }
 
     pub fn set_status(&mut self, fingerprint: &str, status: ClientStatus) -> bool {

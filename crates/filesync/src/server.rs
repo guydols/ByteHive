@@ -991,15 +991,15 @@ fn handle_client(
             }
             debug!("filesync: received Hello from {node_id} proto={protocol_version}");
 
-            let (status, is_new, label) = {
+            let (status, is_new, label, requested_user) = {
                 let mut kc = shared.known_clients.lock();
                 let is_new = kc.upsert_pending(&node_id, &client_fp, &addr);
                 let status = kc.status(&client_fp).unwrap_or(ClientStatus::Pending);
-                let label = kc
+                let (label, requested_user) = kc
                     .get(&client_fp)
-                    .map(|c| c.label.clone())
+                    .map(|c| (c.label.clone(), c.requested_user.clone()))
                     .unwrap_or_default();
-                (status, is_new, label)
+                (status, is_new, label, requested_user)
             };
             let who = crate::known_hosts::client_ref(&node_id, &label);
 
@@ -1019,11 +1019,14 @@ fn handle_client(
                         if let Some(ref bus) = shared.bus {
                             bus.publish(
                                 "filesync",
-                                "filesync.client_approval_needed",
+                                "security.known_client.pending",
                                 serde_json::json!({
-                                    "node_id":     node_id,
-                                    "fingerprint": client_fp,
-                                    "addr":        addr,
+                                    "fingerprint":    &client_fp,
+                                    "node_id":        &node_id,
+                                    "label":          &label,
+                                    "addr":           &addr,
+                                    "requested_user": &requested_user,
+                                    "actor":          serde_json::Value::Null,
                                 }),
                             );
                         }

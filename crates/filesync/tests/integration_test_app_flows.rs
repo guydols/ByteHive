@@ -282,13 +282,24 @@ fn manifest_metadata_and_messages_before_start_are_safe() {
     let m = app.manifest();
     assert_eq!(m.name, "filesync");
     assert_eq!(m.http_prefix, Some("/api/filesync"));
-    assert!(m.subscriptions.contains(&"core.user_deleted"));
-    assert!(m.publishes.contains(&"filesync.client_approved"));
+    assert!(m.subscriptions.contains(&"core.user.deleted"));
+    for topic in [
+        "security.known_client.pending",
+        "security.known_client.approved",
+        "security.known_client.rejected",
+        "security.known_client.revoked",
+        "security.known_client.updated",
+    ] {
+        assert!(m.publishes.contains(&topic), "manifest publishes {topic}");
+    }
+    assert!(!m.publishes.contains(&"filesync.client_approved"));
+    assert!(!m.publishes.contains(&"filesync.client_approval_needed"));
+    assert!(!m.publishes.contains(&"filesync.client_rejected"));
     assert!(!m.show_in_nav);
 
     // Messages before start are ignored safely.
     for (topic, payload) in [
-        ("core.user_deleted", json!({"username": "alice"})),
+        ("core.user.deleted", json!({"username": "alice"})),
         ("share.created", json!({})),
         ("share.deleted", json!({"share_id": "s1"})),
         ("grant_added", json!({})),
@@ -1124,9 +1135,9 @@ fn client_mode_bus_messages_and_registry_lifecycle() {
     // Bus messages in client mode: user_deleted guards, grants no-op, unknown
     // share ignored, then share.created registers an engine and scans.
     for (topic, payload) in [
-        ("core.user_deleted", json!({})),
-        ("core.user_deleted", json!({"username": "   "})),
-        ("core.user_deleted", json!({"username": "ghost"})),
+        ("core.user.deleted", json!({})),
+        ("core.user.deleted", json!({"username": "   "})),
+        ("core.user.deleted", json!({"username": "ghost"})),
         ("grant_added", json!({"share_id": "s1"})),
         ("grant_revoked", json!({})),
         ("share.created", json!({"share_id": "nope"})),
@@ -1206,7 +1217,7 @@ fn server_user_deleted_clears_known_client_binding() {
         fx.app.on_message(&Arc::new(BusMessage {
             id: 1,
             source: "core".into(),
-            topic: "core.user_deleted".into(),
+            topic: "core.user.deleted".into(),
             payload,
             timestamp_ms: 0,
         }));
@@ -1214,7 +1225,7 @@ fn server_user_deleted_clears_known_client_binding() {
     fx.app.on_message(&Arc::new(BusMessage {
         id: 2,
         source: "core".into(),
-        topic: "core.user_deleted".into(),
+        topic: "core.user.deleted".into(),
         payload: json!({"username": "alice"}),
         timestamp_ms: 0,
     }));
