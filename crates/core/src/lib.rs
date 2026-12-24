@@ -15,6 +15,7 @@ pub mod safefs;
 pub mod settings;
 pub mod shares;
 pub mod trash;
+pub mod user_events;
 pub mod users;
 
 pub use app::{App, AppContext, AppManifest};

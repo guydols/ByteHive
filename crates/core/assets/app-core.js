@@ -217,6 +217,9 @@
      Shared state, identity and view registry
      ========================================================================== */
   const OPS_TABS = ['overview', 'events', 'security', 'users', 'settings'];
+  const OPS_SETTINGS_SCOPES = ['framework', 'filesync', 'filebrowser', 'notes'];
+  const OPS_SEC_TABS = ['clients', 'keys', 'holds'];
+  const OPS_USERS_TABS = ['users', 'groups'];
   const NAV = [
     { id: 'home', label: 'Home', icon: 'home', key: 'h', folio: '01' },
     { id: 'files', label: 'Files', icon: 'files', key: 'f', folio: '02' },
@@ -2218,29 +2221,149 @@
   /* ==========================================================================
      Router + view registry
      ========================================================================== */
+  function safeDecodeSegment(seg) {
+    try { return decodeURIComponent(seg); } catch (e) { return seg; }
+  }
+
   function parseHash(raw) {
-    let h = String(raw == null ? '' : raw).replace(/^#/, '');
-    try { h = decodeURIComponent(h); } catch (e) {}
-    h = h.trim();
+    const h = String(raw == null ? '' : raw).replace(/^#/, '').trim();
     if (!h) return null;
-    const parts = h.split('/').filter(function (p) { return p !== ''; });
-    if (!parts.length) return null;
-    const view = parts[0];
-    if (view === 'home' || view === 'files' || view === 'notes') return { view: view, opts: {} };
-    if (view === 'ops') {
-      const tab = parts[1] && OPS_TABS.indexOf(parts[1]) !== -1 ? parts[1] : 'overview';
-      return { view: 'ops', opts: { tab: tab } };
+    const rawParts = h.split('/');
+    const first = safeDecodeSegment(rawParts[0] || '');
+    if (!first) return null;
+    const restRaw = rawParts.slice(1);
+    const rest = [];
+    for (let i = 0; i < restRaw.length; i++) {
+      if (restRaw[i] === '') continue;
+      rest.push(safeDecodeSegment(restRaw[i]));
+    }
+    if (first === 'home') return { view: 'home', opts: {} };
+    if (first === 'files') {
+      if (!rest.length) return { view: 'files', opts: {} };
+      const share = rest[0];
+      const dir = rest.slice(1).filter(function (p) { return p !== ''; }).join('/');
+      return { view: 'files', opts: { share: share, dir: dir } };
+    }
+    if (first === 'notes') {
+      const path = rest.filter(function (p) { return p !== ''; }).join('/');
+      return { view: 'notes', opts: path ? { path: path } : {} };
+    }
+    if (first === 'ops') {
+      const tab = rest[0] && OPS_TABS.indexOf(rest[0]) !== -1 ? rest[0] : 'overview';
+      const opts = { tab: tab };
+      const sub = rest[1] || '';
+      if (tab === 'settings' && OPS_SETTINGS_SCOPES.indexOf(sub) !== -1) opts.scope = sub;
+      else if (tab === 'security' && OPS_SEC_TABS.indexOf(sub) !== -1) opts.secTab = sub;
+      else if (tab === 'users' && OPS_USERS_TABS.indexOf(sub) !== -1) opts.usersTab = sub;
+      return { view: 'ops', opts: opts };
     }
     return null;
   }
 
+  function pathSegmentsForHash(path) {
+    const clean = String(path == null ? '' : path).replace(/^\/+|\/+$/g, '');
+    if (!clean) return [];
+    const raw = clean.split('/');
+    const out = [];
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] === '') continue;
+      out.push(encodeURIComponent(raw[i]));
+    }
+    return out;
+  }
+
   function hashFor(view, opts) {
+    opts = opts && typeof opts === 'object' ? opts : {};
     if (view === 'ops') {
-      const tab = opts && OPS_TABS.indexOf(opts.tab) !== -1 ? opts.tab : 'overview';
+      const tab = opts.tab && OPS_TABS.indexOf(opts.tab) !== -1 ? opts.tab : 'overview';
+      if (tab === 'settings') {
+        return 'ops/settings' + (opts.scope && OPS_SETTINGS_SCOPES.indexOf(opts.scope) !== -1 ? '/' + encodeURIComponent(opts.scope) : '');
+      }
+      if (tab === 'security') {
+        return 'ops/security' + (opts.secTab && OPS_SEC_TABS.indexOf(opts.secTab) !== -1 ? '/' + encodeURIComponent(opts.secTab) : '');
+      }
+      if (tab === 'users') {
+        return 'ops/users' + (opts.usersTab && OPS_USERS_TABS.indexOf(opts.usersTab) !== -1 ? '/' + encodeURIComponent(opts.usersTab) : '');
+      }
       return 'ops/' + tab;
     }
-    if (view === 'files' || view === 'notes' || view === 'home') return view;
+    if (view === 'files') {
+      const share = opts.share === undefined || opts.share === null ? '' : String(opts.share);
+      if (!share) return 'files';
+      const parts = ['files', encodeURIComponent(share)];
+      const dirSegs = pathSegmentsForHash(opts.dir);
+      for (let i = 0; i < dirSegs.length; i++) parts.push(dirSegs[i]);
+      return parts.join('/');
+    }
+    if (view === 'notes') {
+      const segs = pathSegmentsForHash(opts.path);
+      if (!segs.length) return 'notes';
+      return 'notes/' + segs.join('/');
+    }
+    if (view === 'home') return 'home';
     return 'home';
+  }
+
+  function normalizeRouteInput(view, opts) {
+    opts = opts && typeof opts === 'object' ? Object.assign({}, opts) : {};
+    if (view === 'overview' || view === 'events' || view === 'security' || view === 'users' || view === 'settings') {
+      opts = Object.assign({}, opts, { tab: view });
+      view = 'ops';
+    }
+    if (view !== 'home' && view !== 'files' && view !== 'notes' && view !== 'ops') view = 'home';
+    if (view === 'ops') {
+      const tab = opts.tab && OPS_TABS.indexOf(opts.tab) !== -1 ? opts.tab : 'overview';
+      const clean = { tab: tab };
+      if (tab === 'settings' && opts.scope && OPS_SETTINGS_SCOPES.indexOf(opts.scope) !== -1) clean.scope = opts.scope;
+      else if (tab === 'security' && opts.secTab && OPS_SEC_TABS.indexOf(opts.secTab) !== -1) clean.secTab = opts.secTab;
+      else if (tab === 'users' && opts.usersTab && OPS_USERS_TABS.indexOf(opts.usersTab) !== -1) clean.usersTab = opts.usersTab;
+      return { view: 'ops', opts: clean };
+    }
+    if (view === 'files') {
+      const share = opts.share === undefined || opts.share === null ? '' : String(opts.share);
+      if (!share) return { view: 'files', opts: {} };
+      const clean = { share: share, dir: '' };
+      if (opts.dir !== undefined && opts.dir !== null) {
+        const dir = String(opts.dir).replace(/^\/+|\/+$/g, '');
+        if (dir) clean.dir = dir;
+      }
+      return { view: 'files', opts: clean };
+    }
+    if (view === 'notes') {
+      const p = opts.path === undefined || opts.path === null ? '' : String(opts.path).replace(/^\/+|\/+$/g, '');
+      return { view: 'notes', opts: p ? { path: p } : {} };
+    }
+    return { view: 'home', opts: {} };
+  }
+
+  function applyRouteLocation(view, opts, replace) {
+    const norm = normalizeRouteInput(view, opts);
+    const h = '#' + hashFor(norm.view, norm.opts);
+    if (location.hash !== h) {
+      try {
+        if (replace) history.replaceState(null, '', h);
+        else history.pushState(null, '', h);
+      } catch (e) {
+        try { location.hash = h; } catch (e2) {}
+      }
+    }
+    lastAppliedHash = location.hash || h;
+    if (norm.view === state.currentView) {
+      state.view = norm.view;
+      state.currentView = norm.view;
+      state.viewOpts = norm.opts;
+      state.opts = norm.opts;
+      if (norm.view === 'ops') state.opsTab = norm.opts.tab || 'overview';
+    }
+    return h;
+  }
+
+  function pushRoute(view, opts) {
+    return applyRouteLocation(view, opts, false);
+  }
+
+  function replaceRoute(view, opts) {
+    return applyRouteLocation(view, opts, true);
   }
 
   function isAdminPath(pathname) {
@@ -2425,8 +2548,36 @@
     }
     const route = routeFromLocation();
     if (route.view === state.currentView) {
-      if (route.view !== 'ops') return;
-      if (route.opts.tab === detectOpsTab()) return;
+      if (route.view === 'ops') {
+        const cur = state.viewOpts || {};
+        const next = route.opts || {};
+        const curTab = detectOpsTab();
+        const nextTab = next.tab && OPS_TABS.indexOf(next.tab) !== -1 ? next.tab : 'overview';
+        let changed = curTab !== nextTab;
+        if (!changed) {
+          if (nextTab === 'settings') changed = (cur.scope || 'framework') !== (next.scope || 'framework');
+          else if (nextTab === 'security') changed = (cur.secTab || 'clients') !== (next.secTab || 'clients');
+          else if (nextTab === 'users') changed = (cur.usersTab || 'users') !== (next.usersTab || 'users');
+        }
+        if (!changed) return;
+      } else {
+        const entry = activeViewEntry || views[route.view];
+        if (entry && typeof entry.applyRoute === 'function') {
+          closeMenu(false);
+          state.view = route.view;
+          state.currentView = route.view;
+          state.viewOpts = route.opts || {};
+          state.opts = state.viewOpts;
+          try {
+            const res = entry.applyRoute(state.viewOpts);
+            if (res && typeof res.then === 'function') {
+              res.then(function () {}, function () {});
+            }
+          } catch (e) {}
+          return;
+        }
+        return;
+      }
     }
     closeMenu(false);
     closeModal();
@@ -3090,6 +3241,8 @@
     if (typeof provider === 'function') paletteProviders.push(provider);
   };
   BH.go = goView;
+  BH.pushRoute = pushRoute;
+  BH.replaceRoute = replaceRoute;
   BH.rerender = rerenderView;
   BH.showLogin = function () { showLogin(); };
   BH.boot = boot;

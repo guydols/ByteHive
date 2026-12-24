@@ -422,6 +422,7 @@ impl NotesApp {
         }
 
         let path_str = rel.to_string_lossy();
+        let share_path = full.to_string_lossy();
         if exists {
             let current_bytes = match ctx.safe.read(&full) {
                 Ok(b) => b,
@@ -447,6 +448,7 @@ impl NotesApp {
             let payload = json!({
                 "share_id": ctx.share.id,
                 "path": path_str,
+                "share_path": share_path,
                 "hash": hash,
                 "size": size,
                 "action_ms": action_ms,
@@ -472,6 +474,7 @@ impl NotesApp {
                     let payload = json!({
                         "share_id": ctx.share.id,
                         "path": path_str,
+                        "share_path": share_path,
                         "hash": hash,
                         "size": size,
                         "action_ms": action_ms,
@@ -553,6 +556,7 @@ impl NotesApp {
             json!({
                 "share_id": ctx.share.id,
                 "path": path_str,
+                "share_path": full.to_string_lossy(),
                 "user": ctx.auth.username,
             }),
         );
@@ -606,6 +610,8 @@ impl NotesApp {
         let action_ms = body.action_ms.unwrap_or_else(now_ms);
         let old_path_str = old_rel.to_string_lossy();
         let new_path_str = new_rel.to_string_lossy();
+        let old_share_path = old_full.to_string_lossy();
+        let new_share_path = new_full.to_string_lossy();
         let new_name = new_rel.file_name().to_string_lossy().into_owned();
         let new_title = new_name
             .strip_suffix(".md")
@@ -671,6 +677,8 @@ impl NotesApp {
                 "share_id": ctx.share.id,
                 "path": new_path_str,
                 "old_path": old_path_str,
+                "share_path": new_share_path,
+                "old_share_path": old_share_path,
                 "action_ms": action_ms,
                 "user": ctx.auth.username,
             }),

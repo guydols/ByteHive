@@ -747,6 +747,186 @@ fn audit_events_and_share_link_topics_have_no_secrets() {
 }
 
 #[test]
+fn write_copy_batch_copy_delete_and_restore_publish_events() {
+    let config_dir = TempDir::new().unwrap();
+    let share_dir = TempDir::new().unwrap();
+    let cfg = FrameworkConfig {
+        shares: vec![share_def("s1", "Docs", share_dir.path(), "owner")],
+        ..Default::default()
+    };
+    let bus = MessageBus::new();
+    let rx = bus.sub("*");
+    let running = start_in(
+        config_dir.path(),
+        &cfg,
+        Arc::clone(&bus),
+        UserStore::empty(),
+    );
+
+    // Write publishes filebrowser.write.
+    let resp = running
+        .app
+        .handle_http(&req(
+            "POST",
+            "/api/filebrowser/write",
+            "",
+            Some(json!({"path": "src.txt", "content": "hello"})),
+            Some(owner()),
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 200, "body: {}", body_text(&resp));
+    assert_eq!(std::fs::read(share_dir.path().join("src.txt")).unwrap(), b"hello");
+    let msgs = drain(&rx);
+    let write = msgs
+        .iter()
+        .find(|(t, _)| t == "filebrowser.write")
+        .unwrap_or_else(|| panic!("missing filebrowser.write; got {:?}", topics(&msgs)))
+        .1
+        .clone();
+    assert_eq!(write["actor"], "owner");
+    assert_eq!(write["share_id"], "s1");
+    assert_eq!(write["path"], "src.txt");
+
+    // Copy publishes filebrowser.copy with from/to/path.
+    let resp = running
+        .app
+        .handle_http(&req(
+            "POST",
+            "/api/filebrowser/copy",
+            "",
+            Some(json!({"from": "src.txt", "to": "copy.txt"})),
+            Some(owner()),
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 200, "body: {}", body_text(&resp));
+    assert_eq!(std::fs::read(share_dir.path().join("copy.txt")).unwrap(), b"hello");
+    let msgs = drain(&rx);
+    let copy = msgs
+        .iter()
+        .find(|(t, _)| t == "filebrowser.copy")
+        .unwrap_or_else(|| panic!("missing filebrowser.copy; got {:?}", topics(&msgs)))
+        .1
+        .clone();
+    assert_eq!(copy["actor"], "owner");
+    assert_eq!(copy["share_id"], "s1");
+    assert_eq!(copy["from"], "src.txt");
+    assert_eq!(copy["to"], "copy.txt");
+    assert_eq!(copy["path"], "copy.txt");
+
+    // Batch copy publishes one filebrowser.copy listing only successful
+    // destinations plus count.
+    let resp = running
+        .app
+        .handle_http(&req(
+            "POST",
+            "/api/filebrowser/batch-copy",
+            "",
+            Some(json!({
+                "copies": [
+                    {"from": "src.txt", "to": "b1.txt"},
+                    {"from": "missing.txt", "to": "b3.txt"},
+                    {"from": "src.txt", "to": "b2.txt"}
+                ]
+            })),
+            Some(owner()),
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 200, "body: {}", body_text(&resp));
+    let batch_copy_resp = body_json(&resp);
+    assert_eq!(batch_copy_resp["copied"].as_array().unwrap().len(), 2);
+    assert_eq!(batch_copy_resp["failed"].as_array().unwrap().len(), 1);
+    let msgs = drain(&rx);
+    let batch_copies: Vec<&Value> = msgs
+        .iter()
+        .filter(|(t, _)| t == "filebrowser.copy")
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(batch_copies.len(), 1, "got {:?}", topics(&msgs));
+    let batch_copy = batch_copies[0];
+    assert_eq!(batch_copy["actor"], "owner");
+    assert_eq!(batch_copy["share_id"], "s1");
+    assert_eq!(batch_copy["paths"], json!(["b1.txt", "b2.txt"]));
+    assert_eq!(batch_copy["count"], 2);
+
+    // Batch delete keeps path/count and adds paths for actually deleted
+    // entries only.
+    let resp = running
+        .app
+        .handle_http(&req(
+            "POST",
+            "/api/filebrowser/batch-delete",
+            "",
+            Some(json!({"paths": ["copy.txt", "missing.txt", "b1.txt"]})),
+            Some(owner()),
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 200, "body: {}", body_text(&resp));
+    let del_resp = body_json(&resp);
+    assert_eq!(del_resp["deleted"], 2);
+    assert_eq!(del_resp["requested"], 3);
+    let msgs = drain(&rx);
+    let delete = msgs
+        .iter()
+        .find(|(t, _)| t == "filebrowser.delete")
+        .unwrap_or_else(|| panic!("missing filebrowser.delete; got {:?}", topics(&msgs)))
+        .1
+        .clone();
+    assert_eq!(delete["actor"], "owner");
+    assert_eq!(delete["share_id"], "s1");
+    assert_eq!(delete["path"], "copy.txt,missing.txt,b1.txt");
+    assert_eq!(delete["paths"], json!(["copy.txt", "b1.txt"]));
+    assert_eq!(delete["count"], 2);
+    assert!(!share_dir.path().join("copy.txt").exists());
+    assert!(!share_dir.path().join("b1.txt").exists());
+
+    // Restore publishes filebrowser.restore with the restored path.
+    let list = running
+        .app
+        .handle_http(&req(
+            "GET",
+            "/api/filebrowser/trash",
+            "",
+            None,
+            Some(owner()),
+        ))
+        .unwrap();
+    assert_eq!(list.status, 200, "body: {}", body_text(&list));
+    let entries = body_json(&list)["entries"].as_array().unwrap().clone();
+    let entry = entries
+        .iter()
+        .find(|e| e["original_path"] == "copy.txt")
+        .expect("trash entry for copy.txt");
+    let id = entry["id"].as_str().unwrap().to_string();
+    let resp = running
+        .app
+        .handle_http(&req(
+            "POST",
+            &format!("/api/filebrowser/trash/{id}/restore"),
+            "",
+            Some(json!({})),
+            Some(owner()),
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 200, "body: {}", body_text(&resp));
+    assert_eq!(body_json(&resp)["path"], "copy.txt");
+    assert!(share_dir.path().join("copy.txt").is_file());
+    let msgs = drain(&rx);
+    let restore = msgs
+        .iter()
+        .find(|(t, _)| t == "filebrowser.restore")
+        .unwrap_or_else(|| panic!("missing filebrowser.restore; got {:?}", topics(&msgs)))
+        .1
+        .clone();
+    assert_eq!(restore["actor"], "owner");
+    assert_eq!(restore["share_id"], "s1");
+    assert_eq!(restore["path"], "copy.txt");
+}
+
+fn topics(msgs: &[(String, Value)]) -> Vec<String> {
+    msgs.iter().map(|(t, _)| t.clone()).collect()
+}
+
+#[test]
 fn trash_is_isolated_per_share() {
     let config_dir = TempDir::new().unwrap();
     let share1 = TempDir::new().unwrap();

@@ -43,7 +43,7 @@ pub const HEARTBEAT_POLL_SECS: u64 = 2;
 /// stall too (queue full, `last_send` goes stale) the timeout trips
 /// normally, so a truly dead peer is still detected. We deliberately do NOT
 /// bump `last_recv` on send — that would hide a dead peer.
-pub const SEND_PROGRESS_GRACE_SECS: u64 = 5;
+pub const SEND_PROGRESS_GRACE_SECS: u64 = 30;
 
 enum TlsStream {
     Server(StreamOwned<ServerConnection, TcpStream>),
@@ -81,6 +81,39 @@ impl Write for TlsStream {
             Self::Client(s) => s.flush(),
         }
     }
+}
+
+/// Write a frame, updating the actual write-progress timestamp on every
+/// successful socket write/flush. Under backpressure a producer can be
+/// blocked waiting for queue space while the io_loop is still draining bytes
+/// to the peer; those writes prove the link is alive and suppress false
+/// heartbeat timeouts.
+fn write_frame_tracked(
+    tls: &mut TlsStream,
+    frame: &[u8],
+    last_send_wall: &Mutex<SystemTime>,
+) -> io::Result<()> {
+    use std::io::Write;
+    let mut remaining = frame;
+    while !remaining.is_empty() {
+        match tls.write(remaining) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write frame to TLS stream",
+                ))
+            }
+            Ok(n) => {
+                remaining = &remaining[n..];
+                *last_send_wall.lock() = SystemTime::now();
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    tls.flush()?;
+    *last_send_wall.lock() = SystemTime::now();
+    Ok(())
 }
 
 /// Best-effort TLS close_notify + flush so the peer sees a clean shutdown
@@ -184,6 +217,7 @@ fn io_loop(
     recv_tx: Sender<io::Result<Message>>,
     send_rx: Receiver<Option<Frame>>,
     last_recv_wall: Arc<Mutex<SystemTime>>,
+    last_send_wall: Arc<Mutex<SystemTime>>,
 ) {
     debug!(
         "tls-io: thread started (send_depth={SEND_QUEUE_DEPTH} recv_depth={RECV_CHANNEL_DEPTH})"
@@ -194,7 +228,7 @@ fn io_loop(
         loop {
             match send_rx.try_recv() {
                 Ok(Some(frame)) => {
-                    if let Err(e) = tls.write_all(&frame).and_then(|_| tls.flush()) {
+                    if let Err(e) = write_frame_tracked(&mut tls, &frame, &last_send_wall) {
                         debug!("tls-io: write error (kind={:?}): {e}", e.kind());
                         let _ = recv_tx.send(Err(e));
                         return;
@@ -228,7 +262,7 @@ fn io_loop(
                         match protocol::serialise_message(&Message::Pong) {
                             Ok(frame) => {
                                 if let Err(e) =
-                                    tls.write_all(&frame).and_then(|_| tls.flush())
+                                    write_frame_tracked(&mut tls, &frame, &last_send_wall)
                                 {
                                     debug!("tls-io: pong write error (kind={:?}): {e}", e.kind());
                                     let _ = recv_tx.send(Err(e));
@@ -262,7 +296,7 @@ fn io_loop(
 pub struct Connection {
     recv_rx: Mutex<Receiver<io::Result<Message>>>,
     send_tx: Sender<Option<Frame>>,
-    last_send_wall: Mutex<SystemTime>,
+    last_send_wall: Arc<Mutex<SystemTime>>,
     last_recv_wall: Arc<Mutex<SystemTime>>,
     pub peer_cert: Option<Vec<u8>>,
 }
@@ -317,9 +351,19 @@ impl Connection {
         let now = SystemTime::now();
         let last_recv_wall = Arc::new(Mutex::new(now));
         let last_recv_wall_io = last_recv_wall.clone();
+        let last_send_wall = Arc::new(Mutex::new(now));
+        let last_send_wall_io = last_send_wall.clone();
         thread::Builder::new()
             .name("tls-io".into())
-            .spawn(move || io_loop(tls, recv_tx, send_rx, last_recv_wall_io))
+            .spawn(move || {
+                io_loop(
+                    tls,
+                    recv_tx,
+                    send_rx,
+                    last_recv_wall_io,
+                    last_send_wall_io,
+                )
+            })
             .expect("spawn tls-io thread");
         debug!(
             "tls: io-loop thread spawned (recv_channel={RECV_CHANNEL_DEPTH} send_channel={SEND_QUEUE_DEPTH})"
@@ -328,7 +372,7 @@ impl Connection {
         Ok(Self {
             recv_rx: Mutex::new(recv_rx),
             send_tx,
-            last_send_wall: Mutex::new(now),
+            last_send_wall,
             last_recv_wall,
             peer_cert,
         })
@@ -346,7 +390,7 @@ impl Connection {
     pub fn send_frame(&self, frame: Frame) -> io::Result<()> {
         let queue_used = self.send_tx.len();
         if queue_used >= SEND_QUEUE_DEPTH - 1 {
-            warn!(
+            debug!(
                 "tls-io: send queue nearly full ({}/{}) — TCP backpressure likely; frame={} B",
                 queue_used,
                 SEND_QUEUE_DEPTH,

@@ -509,6 +509,9 @@ impl App for FileBrowserApp {
                 "filebrowser.mkdir",
                 "filebrowser.delete",
                 "filebrowser.rename",
+                "filebrowser.write",
+                "filebrowser.copy",
+                "filebrowser.restore",
             ],
         }
     }
