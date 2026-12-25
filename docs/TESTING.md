@@ -63,7 +63,7 @@ workflows, GUI state/manager wiring, CLI boot). They live directly in
 - Use lower `snake_case` and name the file for the behaviour or module being
   tested.
 - Do not include process metadata in file names: no `phase4b`, protocol versions
-  (`v10`, `v11`), `coverage`, `extended`, `e2e`, or similar tags. Describe
+  (`v12`), `coverage`, `extended`, `e2e`, or similar tags. Describe
   what is tested instead (for example `integration_test_protocol_live_actions.rs`
   or `integration_test_share_adopt.rs`).
 

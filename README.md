@@ -50,9 +50,11 @@ TLS 1.3 mutual authentication, modern password hashing, and zero trust-on-first-
 - TLS 1.3 with AES-256-GCM and ChaCha20-Poly1305 for all file sync traffic
 - Mutual TLS using ECDSA P-384 certificates with stable identities persisted to disk; fingerprints are BLAKE3 hashes of the certificate DER
 - TOFU server fingerprint pinning; known-clients approval (pending / allowed / rejected) with optional user binding and logged-in device approval requests
-- Argon2id password hashing, cookie sessions (8 h TTL), named API keys created by admins (UUID v4, optional expiry; each key acts as its `as_user` label with that user's current group membership)
-- Share-scoped access control: viewer (read) / editor (read + write) grants per user or group and path prefix; admin and share owner are implicit editors; anything not granted is denied
-- Public share links with optional password and expiry, persisted server-side as Argon2id hashes (never returned by the API)
+- Argon2id password hashing, cookie sessions (8 h sliding idle, 7-day absolute TTL; password changes revoke sessions), named API keys created by admins (UUID v4, optional expiry; each key acts as its `as_user` label with that user's current group membership; keys are revoked when their user is deleted)
+- Share-scoped access control: viewer (read) / editor (read + write) grants per user or group and path prefix; admin and share owner are implicit editors; anything not granted is denied. Grant prefixes follow renames and are removed under deletes.
+- Public share links with optional password and expiry, persisted server-side as Argon2id hashes (never returned by the API); links are revalidated against the creator's current access (including stable creator identity and legacy path/prefix checks), move with renames, and are revoked on deletes/user removal
+- Login brute-force throttling (5 failed attempts / 15 min per client IP + username, plus a 50-attempt / 15 min per-IP aggregate; bounded limiter state; max 2 concurrent Argon2 hashes process-wide), same-origin Web UI (no CORS), and `Secure` session cookies when behind an HTTPS proxy
+- Reverse-proxy forwarding headers are trusted only from loopback or `BYTEHIVE_TRUSTED_PROXIES` peers (the TCP peer address is authoritative); session cookies carry the remaining absolute lifetime while server-side idle expiry still applies
 - Audit bus events plus a redacted server log and bus JSONL log on disk
 </details>
 
@@ -63,13 +65,13 @@ One binary, one config file, one command to start. First-run wizard gets you goi
 <details>
 <summary>Details</summary>
 
-- Single TOML config with `[framework]`, `[logging]`, `[spaces]`/`[[shares]]`/`[[grants]]`, and `[apps.<name>]` sections - auto-persisted atomically with format-preserving splicing and a last-good `.bak`
+- Single TOML config with `[framework]`, `[logging]`, `[spaces]`/`[[shares]]`/`[[grants]]`, and `[apps.<name>]` sections - auto-persisted atomically with format-preserving splicing, serialized writes, owner-only `0600` files/backups, and a last-good `.bak`. Atomic file writes stage as `0600` and restore the destination mode (or `0644` for new general files)
 - Web assets embedded directly into the binary - nothing to deploy separately: a single-page web app (Files, Notes, Operations), standalone `/setup` page, and password/error pages
 - First-run setup: set the admin password at `/setup`, then the onboarding wizard chooses apps and configures them (including FileSync shares and access across FileBrowser/Notes)
 - Per-app setup and reconfigure wizards from the Ops page for apps that are not configured, stopped, or failed
 - Built-in web file manager with Monaco editor, file previews, upload/download, multi-share browsing, local access grants, and public share links
 - Server-backed Markdown notes (share-backed or local JSON fallback)
-- Bidirectional file sync that just works - conflict copies are created automatically, deletions go to a per-share trash, and large delete bursts can be held for admin review
+- Bidirectional file sync (protocol v12) that just works - conflict copies are created automatically, deletions go to a per-share trash, large delete bursts are held for admin review, and stale devices require admin resync approval
 - Rotated server and bus logs with an Events ledger and server log viewer in Operations
 </details>
 
@@ -116,8 +118,6 @@ On first run with no users, navigate to `http://<host>:9000/`; you will be redir
 ```toml
 [framework]
 http_addr  = "0.0.0.0:9000"
-http_token = ""
-web_root   = ""
 log_level  = "info"
 
 # Allowed roots for shares (normally created by the setup wizard)
