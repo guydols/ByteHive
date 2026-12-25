@@ -47,9 +47,7 @@
 
   var SETTINGS_HELP = {
     'framework.http_addr': 'HTTP listen address for the core server. Restart required.',
-    'framework.web_root': 'Optional custom static root for <code>/web/*</code>.',
     'framework.log_level': 'Minimum log level written by the framework.',
-    'framework.http_token': 'Static admin bearer token. Prefer named API keys in Security.',
     'filesync.mode': 'Server listens for TLS clients; client syncs shares to a remote server.',
     'filesync.bind_addr': 'Address the sync server listens on. Restart required.',
     'filesync.exclude_patterns': 'Glob excludes, one entry per line. Blank lines are ignored.',
@@ -638,6 +636,31 @@
     return v === 'pending' || v === 'allowed' || v === 'rejected' ? v : v || 'unknown';
   }
 
+  function clientResyncState(c) {
+    if (!c) return null;
+    var approvedRaw = c.resync_approved_ms;
+    var approvedMs = 0;
+    if (approvedRaw != null && approvedRaw !== '') {
+      var parsed = toMs(approvedRaw);
+      if (isFinite(parsed) && parsed > 0) approvedMs = parsed;
+    }
+    if (approvedMs) {
+      return {
+        key: 'approved',
+        html: '<span class="pill ok" title="' + esc('Resync approved ' + fmtAbs(approvedMs)) + '">Resync approved</span>'
+      };
+    }
+    if (c.resync_required === true) {
+      return { key: 'required', html: '<span class="pill hold">Resync required</span>' };
+    }
+    return null;
+  }
+
+  function clientResyncActionHtml(state, fp, anyBusy) {
+    if (!state || state.key !== 'required') return '';
+    return '<button class="btn btn-secondary sm" type="button" data-ops-action="client-op" data-op="approve-resync" data-fp="' + esc(fp) + '"' + (anyBusy ? ' disabled' : '') + '>' + ic('refresh') + 'Approve resync</button>';
+  }
+
   function renderOps(host, opts) {
     opts = opts || {};
     detachDoc();
@@ -806,6 +829,16 @@
     return 'Held deletion';
   }
 
+  function holdOriginLabel(origin) {
+    var v = str(origin);
+    if (!v) return '';
+    if (v === 'live-delete') return 'Live deletion burst';
+    if (v === 'server-rescan') return 'Server rescan tripwire';
+    if (v === 'client-rescan') return 'Client rescan tripwire';
+    if (v === 'inbound-ledger') return 'Inbound ledger replay';
+    return v;
+  }
+
   function holdSpaceLabel(h) {
     if (!h) return 'share';
     return h.spaceName || h.spaceId || h.share_id || 'share';
@@ -884,23 +917,36 @@
     var fp = str(c.fingerprint);
     var label = c.label || c.node_id || 'Client';
     var addr = str(c.addr);
+    var requested = str(c.requested_user);
     var bound = str(c.bound_user);
+    var bindUser = requested || bound;
+    var resync = clientResyncState(c);
+    var lastSync = toMs(c.last_sync_ms);
     var busyKey = function (op) { return 'client:' + fp + ':' + op; };
-    var anyBusy = ['approve', 'reject', 'delete', 'label'].some(function (op) { return isBusy(busyKey(op)); });
+    var anyBusy = ['approve', 'reject', 'delete', 'label', 'approve-resync'].some(function (op) { return isBusy(busyKey(op)); });
+    var meta = [];
+    if (addr) meta.push('<span class="mono">' + esc(addr) + '</span>');
+    meta.push('<span class="mono" title="' + esc(fp) + '">fp ' + esc(shortFp(fp) || '—') + '</span>');
+    if (requested) meta.push('<span class="warn">requested by ' + esc(requested) + '</span>');
+    if (bound) meta.push('<span>bound to ' + esc(bound) + '</span>');
+    if (bindUser) meta.push('<span class="warn">approval will bind ' + esc(bindUser) + '</span>');
+    if (isFinite(lastSync) && lastSync > 0) meta.push('<span>last sync ' + esc(fmtAgo(lastSync)) + '</span>');
+    if (c.first_seen_ms) meta.push('<span>first seen ' + esc(fmtAgo(c.first_seen_ms)) + '</span>');
+    var approveTitle = bindUser ? ' title="Approve and bind to ' + esc(bindUser) + '"' : '';
     return '<div class="attn">' +
       '<span class="attn-ic">' + ic('shield') + '</span>' +
       '<div class="attn-body">' +
-        '<div class="attn-t"><b>' + esc(label) + '</b><span>wants to connect</span></div>' +
-        '<div class="attn-m">' +
-          (addr ? '<span class="mono">' + esc(addr) + '</span><span>·</span>' : '') +
-          '<span class="mono" title="' + esc(fp) + '">fp ' + esc(shortFp(fp) || '—') + '</span>' +
-          (bound ? '<span>·</span><span>bound to ' + esc(bound) + '</span>' : '') +
-          (c.first_seen_ms ? '<span>·</span><span>first seen ' + esc(fmtAgo(c.first_seen_ms)) + '</span>' : '') +
+        '<div class="attn-t"><b>' + esc(label) + '</b><span>wants to connect</span>' +
+          (requested ? '<span class="pill hold">requested user ' + esc(requested) + '</span>'
+            : (bound ? '<span class="pill">bound user ' + esc(bound) + '</span>' : '')) +
+          (resync ? resync.html : '') +
         '</div>' +
+        '<div class="attn-m">' + meta.join('<span>·</span>') + '</div>' +
       '</div>' +
       '<div class="attn-acts">' +
         '<button class="btn btn-ghost sm" type="button" data-ops-action="client-op" data-op="reject" data-fp="' + esc(fp) + '"' + (anyBusy || isBusy(busyKey('reject')) ? ' disabled' : '') + '>Reject</button>' +
-        '<button class="btn btn-primary sm" type="button" data-ops-action="client-op" data-op="approve" data-fp="' + esc(fp) + '"' + (anyBusy || isBusy(busyKey('approve')) ? ' disabled' : '') + '>' + ic('check') + 'Approve</button>' +
+        '<button class="btn btn-primary sm" type="button" data-ops-action="client-op" data-op="approve" data-fp="' + esc(fp) + '"' + approveTitle + (anyBusy || isBusy(busyKey('approve')) ? ' disabled' : '') + '>' + ic('check') + 'Approve</button>' +
+        clientResyncActionHtml(resync, fp, anyBusy || isBusy(busyKey('approve-resync'))) +
       '</div>' +
     '</div>';
   }
@@ -911,6 +957,7 @@
     var count = holdCount(h);
     var device = holdDevice(h);
     var user = str(h.bound_user || h.user);
+    var originLabel = holdOriginLabel(h.origin);
     var sample = holdSample(h);
     var busyKey = function (d) { return 'hold:' + spaceId + ':' + holdId + ':' + d; };
     var anyBusy = isBusy(busyKey('confirm')) || isBusy(busyKey('discard'));
@@ -923,7 +970,7 @@
           '<span>delete hold</span>' +
           '<span>·</span><span>device ' + esc(device) + '</span>' +
           (user ? '<span>·</span><span>user ' + esc(user) + '</span>' : '') +
-          (h.origin ? '<span>·</span><span>' + esc(str(h.origin)) + '</span>' : '') +
+          (originLabel ? '<span>·</span><span>' + esc(originLabel) + '</span>' : '') +
           (h.created_ms ? '<span>·</span><span>held ' + esc(fmtAgo(h.created_ms)) + '</span>' : '') +
           (sample && sample !== holdLabel(h) ? '<span>·</span><span class="mono">' + esc(sample) + '</span>' : '') +
         '</div>' +
@@ -933,6 +980,14 @@
         '<button class="btn btn-danger sm" type="button" data-ops-action="hold-op" data-decision="confirm" data-space="' + esc(spaceId) + '" data-hold="' + esc(holdId) + '"' + (anyBusy || isBusy(busyKey('confirm')) ? ' disabled' : '') + '>' + ic('trash') + 'Confirm delete</button>' +
       '</div>' +
     '</div>';
+  }
+
+  function canManageShareLink(s) {
+    if (!s) return false;
+    if (typeof s.can_manage === 'boolean') return s.can_manage;
+    if (typeof BH.isAdmin === 'function' && BH.isAdmin()) return true;
+    var me = BH.user && BH.user.username ? str(BH.user.username) : '';
+    return !!(me && str(s.created_by) === me);
   }
 
   function sharesLedgerHtml() {
@@ -946,6 +1001,7 @@
     }
     var rows = shares.map(function (s) {
       var token = str(s.token);
+      var manage = canManageShareLink(s);
       var locked = !!s.password_protected;
       var name = str(s.name) || str(s.path) || ('/s/' + shortFp(token));
       var subParts = [];
@@ -963,8 +1019,10 @@
         '<td class="num mono">' + esc(String(Number(s.download_count) || 0)) + '</td>' +
         '<td title="' + esc(expTitle) + '">' + esc(expiry) + '</td>' +
         '<td class="row-acts">' +
-          (token ? '<button class="tt" type="button" data-ops-action="share-copy" data-token="' + esc(token) + '">Copy link</button>' : '') +
-          (token ? '<button class="tt danger" type="button" data-ops-action="share-revoke" data-token="' + esc(token) + '"' + (revBusy ? ' disabled' : '') + '>Revoke</button>' : '<span class="dex">—</span>') +
+          (token && manage
+            ? '<button class="tt" type="button" data-ops-action="share-copy" data-token="' + esc(token) + '">Copy link</button>' +
+              '<button class="tt danger" type="button" data-ops-action="share-revoke" data-token="' + esc(token) + '"' + (revBusy ? ' disabled' : '') + '>Revoke</button>'
+            : '<span class="dex">—</span>') +
         '</td>' +
       '</tr>';
     }).join('');
@@ -1257,6 +1315,7 @@
     var res = await pendingCall(key, btn, function () {
       if (op === 'approve') return apiCall('POST', path + '/approve', {});
       if (op === 'reject') return apiCall('POST', path + '/reject', {});
+      if (op === 'approve-resync') return apiCall('POST', path + '/approve-resync', {});
       if (op === 'delete') return apiCall('DELETE', path);
       return Promise.resolve({ ok: false, skipped: true });
     });
@@ -1264,6 +1323,7 @@
     var label = (client && (client.label || client.node_id)) || shortFp(fp);
     if (res.ok) {
       if (op === 'approve') toast(label + ' approved');
+      else if (op === 'approve-resync') toast('Resync approved · ' + label);
       else if (op === 'reject') toast(label + ' rejected', 'warn');
       else toast(label + ' removed');
       notifyAttentionChanged();
@@ -1365,6 +1425,10 @@
   async function shareRevokeOp(token, btn) {
     if (!token) return;
     var share = (st.overview.shares || []).find(function (s) { return str(s.token) === str(token); });
+    if (share && !canManageShareLink(share)) {
+      toast('You do not have permission to revoke this share link.', 'err');
+      return;
+    }
     var name = share ? (share.name || share.path || token) : token;
     var ok = await askConfirm({
       title: 'Revoke share link?',
@@ -2438,34 +2502,51 @@
       var fp = str(c.fingerprint);
       var status = normClientStatus(c.status);
       var label = str(c.label) || str(c.node_id) || 'Unnamed client';
+      var requested = str(c.requested_user);
+      var bound = str(c.bound_user);
+      var bindUser = requested || bound;
+      var resync = clientResyncState(c);
+      var lastSync = toMs(c.last_sync_ms);
       var nameSub = [];
       nameSub.push('fp ' + (fp ? str(fp) : '—'));
       if (c.label && c.node_id) nameSub.push('node ' + str(c.node_id));
       var busy = function (op) { return isBusy('client:' + fp + ':' + op); };
-      var anyBusy = busy('approve') || busy('reject') || busy('delete') || busy('label');
+      var anyBusy = busy('approve') || busy('reject') || busy('delete') || busy('label') || busy('approve-resync');
+      var approveTitle = bindUser ? ' title="Approve and bind to ' + esc(bindUser) + '"' : '';
       var acts = '';
       if (status === 'pending') {
         acts += '<button class="btn btn-ghost sm" type="button" data-ops-action="client-op" data-op="reject" data-fp="' + esc(fp) + '"' + (busy('reject') || anyBusy ? ' disabled' : '') + '>Reject</button>' +
-          '<button class="btn btn-primary sm" type="button" data-ops-action="client-op" data-op="approve" data-fp="' + esc(fp) + '"' + (busy('approve') || anyBusy ? ' disabled' : '') + '>' + ic('check') + 'Approve</button>';
+          '<button class="btn btn-primary sm" type="button" data-ops-action="client-op" data-op="approve" data-fp="' + esc(fp) + '"' + approveTitle + (busy('approve') || anyBusy ? ' disabled' : '') + '>' + ic('check') + 'Approve</button>';
       } else if (status === 'rejected') {
-        acts += '<button class="btn btn-primary sm" type="button" data-ops-action="client-op" data-op="approve" data-fp="' + esc(fp) + '"' + (busy('approve') || anyBusy ? ' disabled' : '') + '>' + ic('check') + 'Approve</button>';
+        acts += '<button class="btn btn-primary sm" type="button" data-ops-action="client-op" data-op="approve" data-fp="' + esc(fp) + '"' + approveTitle + (busy('approve') || anyBusy ? ' disabled' : '') + '>' + ic('check') + 'Approve</button>';
       } else if (status === 'allowed') {
         acts += '<button class="btn btn-ghost sm" type="button" data-ops-action="client-op" data-op="reject" data-fp="' + esc(fp) + '"' + (busy('reject') || anyBusy ? ' disabled' : '') + '>Reject</button>';
       }
+      acts += clientResyncActionHtml(resync, fp, anyBusy);
       acts += '<button class="tt" type="button" data-ops-action="client-label" data-fp="' + esc(fp) + '"' + (anyBusy ? ' disabled' : '') + '>Label</button>' +
         '<button class="tt danger" type="button" data-ops-action="client-delete" data-fp="' + esc(fp) + '"' + (anyBusy ? ' disabled' : '') + '>Delete</button>';
+      var bindingHtml = '';
+      if (requested) {
+        bindingHtml += '<div class="mono" style="color:' + (status === 'pending' ? 'var(--amber)' : 'var(--t2)') + '">requested ' + esc(requested) + '</div>';
+      }
+      if (bound) {
+        bindingHtml += '<div class="mono" style="color:var(--t2)">bound ' + esc(bound) + '</div>';
+      }
+      if (!bindingHtml) bindingHtml = '<span class="dex">unbound</span>';
       return '<tr class="r">' +
         '<td><span class="cellname"><b class="mono">' + esc(label) + '</b><span class="csub">' + esc(nameSub.join(' · ')) + '</span></span></td>' +
         '<td class="mono hide-sm">' + (c.addr ? esc(c.addr) : '<span class="dex">—</span>') + '</td>' +
-        '<td>' + clientStatusBadge(c) + '</td>' +
+        '<td>' + clientStatusBadge(c) + (resync ? ' ' + resync.html : '') + '</td>' +
         '<td class="hide-sm"><div class="mono" style="font-size:11px">' + esc(c.last_seen_ms ? fmtAgo(c.last_seen_ms) : '—') + '</div>' +
-          '<div class="mono" style="font-size:10.5px;color:var(--t3)">first ' + esc(c.first_seen_ms ? fmtAbs(c.first_seen_ms) : '—') + '</div></td>' +
-        '<td class="mono hide-sm">' + (c.bound_user ? esc(c.bound_user) : '<span class="dex">unbound</span>') + '</td>' +
+          '<div class="mono" style="font-size:10.5px;color:var(--t3)">first ' + esc(c.first_seen_ms ? fmtAbs(c.first_seen_ms) : '—') + '</div>' +
+          (isFinite(lastSync) && lastSync > 0 ? '<div class="mono" style="font-size:10.5px;color:var(--t3)" title="' + esc('Last sync ' + fmtAbs(lastSync)) + '">last sync ' + esc(fmtAgo(lastSync)) + '</div>' : '') +
+        '</td>' +
+        '<td class="mono hide-sm">' + bindingHtml + '</td>' +
         '<td class="row-acts">' + acts + '</td>' +
       '</tr>';
     }).join('');
     var table = '<div class="tbl-wrap"><table class="lg"><thead><tr>' +
-      '<th>Client</th><th class="hide-sm">Address</th><th>Status</th><th class="hide-sm">Seen</th><th class="hide-sm">Bound user</th><th class="row-acts"><span class="sr">Actions</span></th>' +
+      '<th>Client</th><th class="hide-sm">Address</th><th>Status</th><th class="hide-sm">Seen</th><th class="hide-sm">User binding</th><th class="row-acts"><span class="sr">Actions</span></th>' +
       '</tr></thead><tbody>' + rows + '</tbody></table></div>';
     var err = s.errors.clients ? errNoteHtml(s.errors.clients, 'Retry', 'security-refresh') : '';
     return head + err + table + modeHtml + note;
@@ -2616,12 +2697,14 @@
       var busy = function (d) { return isBusy('hold:' + spaceId + ':' + holdId + ':' + d); };
       var anyBusy = busy('confirm') || busy('discard');
       var user = str(h.bound_user || h.user);
+      var originLabel = holdOriginLabel(h.origin);
       return '<tr class="r">' +
         '<td><span class="cellname"><b class="mono">' + esc(holdLabel(h)) + '</b>' +
           '<span class="csub">' + esc(holdSpaceLabel(h)) + (totalSamples > 1 ? ' · +' + (totalSamples - 1) + ' more' : '') + '</span></span></td>' +
         '<td class="num mono hide-sm">' + esc(String(count)) + '</td>' +
         '<td class="hide-sm"><span class="mono" style="font-size:11px">' + esc(holdDevice(h)) + '</span>' +
           (user ? '<div class="mono" style="font-size:10.5px;color:var(--t3)">user ' + esc(user) + '</div>' : '') +
+          (originLabel ? '<div class="mono" style="font-size:10.5px;color:var(--t3)">' + esc(originLabel) + '</div>' : '') +
         '</td>' +
         '<td class="mono hide-sm">' + esc(h.created_ms ? fmtAgo(h.created_ms) : '—') + '</td>' +
         '<td class="row-acts">' +
@@ -3231,11 +3314,7 @@
     cfg = isPlainObject(cfg) ? cfg : {};
     return {
       http_addr: cfg.http_addr != null ? String(cfg.http_addr) : '',
-      web_root: cfg.web_root != null ? String(cfg.web_root) : '',
-      log_level: cfg.log_level != null ? String(cfg.log_level) : 'info',
-      http_token: '',
-      token_clear: false,
-      token_set: !!cfg.http_token_set
+      log_level: cfg.log_level != null ? String(cfg.log_level) : 'info'
     };
   }
 
@@ -3510,11 +3589,7 @@
     if (scope === 'framework') {
       return {
         http_addr: trim(d.http_addr),
-        web_root: trim(d.web_root),
-        log_level: trim(d.log_level),
-        http_token: d.http_token == null ? '' : String(d.http_token),
-        token_clear: !!d.token_clear,
-        token_set: !!d.token_set
+        log_level: trim(d.log_level)
       };
     }
     if (scope === 'filesync') {
@@ -3581,11 +3656,7 @@
       var addr = trim(d.http_addr);
       if (!addr) e.http_addr = 'HTTP listen address is required.';
       else if (!isValidHostPort(addr)) e.http_addr = 'Enter a valid host:port, e.g. 0.0.0.0:9000.';
-      var webRoot = trim(d.web_root);
-      if (CONTROL_RE.test(str(d.web_root)) || CONTROL_RE.test(webRoot)) e.web_root = 'Web root must not contain control characters or newlines.';
       if (['trace', 'debug', 'info', 'warn', 'error'].indexOf(trim(d.log_level)) === -1) e.log_level = 'Choose trace, debug, info, warn, or error.';
-      var token = d.http_token == null ? '' : String(d.http_token);
-      if (token && (CONTROL_RE.test(token) || /[\r\n]/.test(token))) e.http_token = 'Token must not contain control characters or newlines.';
     } else if (scope === 'filesync') {
       var fsMode = trim(d.mode);
       if (['server', 'client'].indexOf(fsMode) === -1) e.mode = 'Choose server or client.';
@@ -3637,10 +3708,7 @@
     var a = normalizeDraft(scope, s.draft);
     var b = normalizeDraft(scope, s.saved);
     if (scope === 'framework') {
-      if (a.http_addr !== b.http_addr || a.web_root !== b.web_root || a.log_level !== b.log_level) return true;
-      if (a.http_token !== '') return true;
-      if (a.token_clear && b.token_set) return true;
-      return false;
+      return a.http_addr !== b.http_addr || a.log_level !== b.log_level;
     }
     if (scope === 'filesync') {
       var aApp = cloneJson(a);
@@ -4663,7 +4731,6 @@
   function settingsFieldsHtml(scope, ctx) {
     var s = st.settings.scopes[scope] || {};
     var d = (ctx && ctx.draft) ? ctx.draft : (s.draft || {});
-    var saved = ctx && ctx.saved !== undefined ? ctx.saved : s.saved;
     var shareList = ctx && ctx.shares !== undefined ? ctx.shares : st.settings.shares;
     var actionAttr = (ctx && ctx.actionAttr) || 'data-ops-action';
     var storageAction = (ctx && ctx.storageAction) || 'settings-storage';
@@ -4671,16 +4738,8 @@
     var idsFor = function (field) { return fieldIds(scope, field, ctx); };
     var help = function (field) { return settingsHelp(scope, field, d, shareList); };
     if (scope === 'framework') {
-      var tokenPh = (saved && saved.token_set) ? 'Set — leave blank to keep' : 'Not set — disabled';
-      var tokenCtl = sInput('framework', 'http_token', d.http_token, { type: 'password', placeholder: tokenPh, autocomplete: 'new-password' }, ctx);
-      if (saved && saved.token_set) {
-        var clearIds = idsFor('token_clear');
-        tokenCtl += '<label class="bh-ops-check" for="' + esc(clearIds.ctrl) + '"><input class="cb" type="checkbox" id="' + esc(clearIds.ctrl) + '" ' + ((ctx && ctx.fieldAttr) || 'data-ops-setting') + '="token_clear"' + (d.token_clear ? ' checked' : '') + '><span>Clear stored token on save</span></label>';
-      }
       return sRow('framework', 'http_addr', 'http_addr', help('http_addr'), sInput('framework', 'http_addr', d.http_addr, { placeholder: '0.0.0.0:9000' }, ctx), { tag: 'restart', ctrlCls: 'is-mid' }, ctx) +
-        sRow('framework', 'web_root', 'web_root', help('web_root'), sInput('framework', 'web_root', d.web_root, { placeholder: 'Built-in portal (embedded)' }, ctx), { ctrlCls: 'is-mid' }, ctx) +
-        sRow('framework', 'log_level', 'log_level', help('log_level'), sSelect('framework', 'log_level', d.log_level, [['trace', 'trace'], ['debug', 'debug'], ['info', 'info'], ['warn', 'warn'], ['error', 'error']], {}, ctx), { ctrlCls: 'is-narrow' }, ctx) +
-        sRow('framework', 'http_token', 'http_token', help('http_token'), tokenCtl, {}, ctx);
+        sRow('framework', 'log_level', 'log_level', help('log_level'), sSelect('framework', 'log_level', d.log_level, [['trace', 'trace'], ['debug', 'debug'], ['info', 'info'], ['warn', 'warn'], ['error', 'error']], {}, ctx), { ctrlCls: 'is-narrow' }, ctx);
     }
     if (scope === 'filesync') {
       var client = trim(d.mode) === 'client';
@@ -4930,15 +4989,6 @@
         var txt = sw.querySelector('.set-switch-text');
         if (txt) txt.textContent = d.allow_delete ? 'On' : 'Off';
       }
-    } else if (scope === 'framework') {
-      var clear = document.getElementById('set-framework-token_clear');
-      var tok = document.getElementById('set-framework-http_token');
-      var tokenSet = !!(s.saved && s.saved.token_set);
-      if (clear) clear.checked = !!d.token_clear;
-      if (tok) {
-        tok.disabled = !!d.token_clear;
-        tok.placeholder = d.token_clear && tokenSet ? 'Will clear on save' : (tokenSet ? 'Set — leave blank to keep' : 'Not set — disabled');
-      }
     }
 
     var rows = form.querySelectorAll('.set-row');
@@ -5019,23 +5069,7 @@
     if (!s || !s.draft) return;
     opts = opts || {};
     s.saveError = '';
-    if (scope === 'framework' && field === 'token_clear') {
-      s.draft.token_clear = !!value;
-      if (s.draft.token_clear) {
-        s.draft.http_token = '';
-        var tok = document.getElementById('set-framework-http_token');
-        if (tok) tok.value = '';
-      }
-    } else if (scope === 'framework' && field === 'http_token') {
-      s.draft.http_token = value == null ? '' : String(value);
-      if (s.draft.http_token !== '' && s.draft.token_clear) {
-        s.draft.token_clear = false;
-        var clear = document.getElementById('set-framework-token_clear');
-        if (clear) clear.checked = false;
-      }
-    } else {
-      s.draft[field] = value;
-    }
+    s.draft[field] = value;
     refreshSettingsUI();
   }
 
@@ -5047,14 +5081,8 @@
     var scope = st.settings.scope;
     var s = st.settings.scopes[scope];
     if (!s || !s.draft) return;
-    var value;
-    if (field === 'token_clear') {
-      value = !!el.checked;
-      if (s.draft.token_clear === value && fromChange) return;
-    } else {
-      value = el.value;
-      if (!fromChange && (s.draft[field] === value)) return;
-    }
+    var value = el.value;
+    if (!fromChange && (s.draft[field] === value)) return;
     updateSettingDraft(field, value, { change: !!fromChange });
   }
 
@@ -5088,15 +5116,11 @@
     refreshSettingsUI();
   }
 
-  function frameworkPayloadFromDraft(d, saved) {
+  function frameworkPayloadFromDraft(d) {
     var norm = normalizeDraft('framework', d);
-    var typed = norm.http_token !== '';
-    var clear = !typed && norm.token_clear && !!(saved && saved.token_set);
     return {
       http_addr: norm.http_addr,
-      web_root: norm.web_root,
-      log_level: norm.log_level,
-      http_token: typed ? norm.http_token : (clear ? '' : null)
+      log_level: norm.log_level
     };
   }
 
@@ -5124,7 +5148,7 @@
     var savedOk = false;
     try {
       if (scope === 'framework') {
-        var payload = frameworkPayloadFromDraft(s.draft, s.saved);
+        var payload = frameworkPayloadFromDraft(s.draft);
         var res = await apiCall('PUT', '/api/core/framework/config', payload);
         if (!res.ok) {
           s.saveError = res.error;
@@ -5143,9 +5167,6 @@
           s.error = '';
         } else {
           var fallback = normalizeDraft('framework', s.draft);
-          fallback.http_token = '';
-          fallback.token_clear = false;
-          if (payload.http_token !== null) fallback.token_set = payload.http_token !== '';
           s.saved = cloneJson(fallback);
           s.draft = cloneJson(fallback);
         }

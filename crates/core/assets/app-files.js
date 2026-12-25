@@ -5,7 +5,10 @@
   var BH = window.BH;
   if (!BH) return;
 
-  var IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif', 'svg']);
+  // Raster images render inline via /preview; SVG previews are served as
+  // attachments, so SVG files stay download-only in the UI.
+  var IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif']);
+  var DOWNLOAD_ONLY_EXTS = new Set(['svg']);
   var NARROW_MAX = 900;
   var STYLE_ID = 'bh-files-css';
   var STYLE = [
@@ -23,6 +26,11 @@
     '.bhf-editor:focus{box-shadow:inset 0 0 0 1px var(--accent-line)}',
     '.bhf-sheet-msg{padding:6px 14px;border-bottom:1px solid var(--line-soft);color:var(--red);font-size:11.5px;line-height:1.4}',
     '.bhf-sheet-msg:empty{display:none}',
+    '.bhf-conflict{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 14px;border-bottom:1px solid var(--amber-line);background:rgba(255,172,28,.07);color:var(--t2);font-size:11.5px;line-height:1.5}',
+    '.bhf-conflict .ic{width:14px;height:14px;flex:none;color:var(--amber)}',
+    '.bhf-conflict .bhf-conflict-copy{flex:1 1 220px;min-width:0}',
+    '.bhf-conflict b{color:var(--t1);font-weight:600}',
+    '.bhf-conflict .bhf-conflict-acts{display:flex;gap:6px;flex-wrap:wrap;margin-left:auto}',
     '.bhf-img-wrap{flex:1;min-height:0;overflow:auto;display:grid;place-items:center;padding:14px;background:repeating-conic-gradient(#171c20 0% 25%,#14191d 0% 50%) 50% / 16px 16px}',
     '.bhf-img{display:block;max-width:100%;max-height:100%;object-fit:contain;border:1px solid var(--line);border-radius:2px;background:var(--panel)}',
     '.bhf-foot-status{color:var(--accent)}',
@@ -190,6 +198,7 @@
   }
   function canManageLink(s) {
     if (!s) return false;
+    if (typeof s.can_manage === 'boolean') return s.can_manage;
     if (isAdmin()) return true;
     var u = username();
     return !!(u && s.created_by === u);
@@ -1478,6 +1487,124 @@
   }
 
   /* ---------- Preview / read / write ---------- */
+  function viewerConflictData(r) {
+    function check(o) {
+      if (!o || typeof o !== 'object' || Array.isArray(o)) return null;
+      if (o.error === 'conflict' || 'current_hash' in o || 'code' in o) return o;
+      return null;
+    }
+    if (!r) return null;
+    var direct = check(r.data);
+    if (direct) return direct;
+    if (typeof r.data === 'string') {
+      try { var p = check(JSON.parse(r.data)); if (p) return p; } catch (_) {}
+    }
+    if (typeof r.error === 'string') {
+      try { var q = check(JSON.parse(r.error)); if (q) return q; } catch (_) {}
+    }
+    return null;
+  }
+  function viewerConflictCopy(c) {
+    var code = c && c.code ? String(c.code) : '';
+    if (code === 'binary_read_only') {
+      return {
+        title: 'The server file is not editable text.',
+        detail: 'It is not valid UTF-8 text and cannot be overwritten. Reload to view it read-only.'
+      };
+    }
+    if (code === 'file_deleted') {
+      return {
+        title: 'This file was deleted on the server.',
+        detail: c && c.currentHash
+          ? 'Your edits are still here. Reload the server state or overwrite to recreate the file.'
+          : 'Your edits are still here. Reload to refresh the preview.'
+      };
+    }
+    if (code === 'missing_base_hash') {
+      return {
+        title: 'This file already exists on the server.',
+        detail: c.isBinary
+          ? 'The server copy is not valid UTF-8 text and cannot be overwritten. Reload to view it read-only.'
+          : 'Reload the server copy or overwrite it with your content.'
+      };
+    }
+    if (code === 'hash_mismatch') {
+      return {
+        title: 'This file changed on the server.',
+        detail: c.isBinary
+          ? 'The server copy is not valid UTF-8 text and cannot be overwritten. Reload to view it read-only.'
+          : 'Your edits are still here. Reload the server copy or overwrite it with your content.'
+      };
+    }
+    return {
+      title: 'This file changed on the server.',
+      detail: c && c.isBinary
+        ? 'The server copy is not valid UTF-8 text and cannot be overwritten. Reload to view it read-only.'
+        : 'Your edits are still here. Reload the server copy or overwrite it with your content.'
+    };
+  }
+  function viewerConflictHtml(v) {
+    var c = v && v.conflict;
+    if (!c) return '';
+    var copy = viewerConflictCopy(c);
+    var canOverwrite = !c.isBinary && !!c.currentHash && v.kind === 'text' && canWritePath(v.path);
+    var busy = !!S.savingViewer;
+    var acts = '';
+    if (canOverwrite) {
+      acts += '<button class="btn sm btn-primary" type="button" data-bhf="conflict-overwrite"' + (busy ? ' disabled' : '') + '>' + icon('check') + 'Overwrite</button>';
+    }
+    acts += '<button class="btn sm ' + (canOverwrite ? 'btn-secondary' : 'btn-primary') + '" type="button" data-bhf="conflict-reload"' + (busy ? ' disabled' : '') + '>' + icon('refresh') + 'Reload</button>';
+    return '<div class="bhf-conflict" role="alert">' +
+      icon('alert') +
+      '<span class="bhf-conflict-copy"><b>' + esc(copy.title) + '</b> ' + esc(copy.detail) + '</span>' +
+      '<span class="bhf-conflict-acts">' + acts + '</span>' +
+      '</div>';
+  }
+  function viewerFromRead(entry, r) {
+    var d = (r && r.ok && r.data && typeof r.data === 'object') ? r.data : null;
+    var hash = d && typeof d.hash === 'string' ? d.hash : '';
+    if (d && d.is_binary === true) {
+      return {
+        path: entry.path,
+        name: entry.name,
+        kind: 'binary',
+        binary: true,
+        is_binary: true,
+        hash: hash,
+        size: d.size,
+        error: 'This file is not valid UTF-8 text and cannot be edited. Download it to view it locally.',
+        conflict: null
+      };
+    }
+    if (d && typeof d.content === 'string') {
+      return {
+        path: entry.path,
+        name: entry.name,
+        kind: 'text',
+        content: d.content,
+        original: d.content,
+        hash: hash,
+        is_binary: false,
+        language: d.language || 'text',
+        size: d.size,
+        dirty: false,
+        editing: false,
+        saveError: null,
+        conflict: null,
+        error: null
+      };
+    }
+    return {
+      path: entry.path,
+      name: entry.name,
+      kind: 'binary',
+      binary: !!(r && r.status === 400),
+      is_binary: !!(r && r.status === 400),
+      hash: hash,
+      error: r ? errText(r) : 'Could not read file.',
+      conflict: null
+    };
+  }
   function openPreviewFor(entry, forceReload) {
     if (!entry || entry.is_dir) return;
     if (!forceReload && S.viewer && S.viewer.path === entry.path) {
@@ -1490,6 +1617,20 @@
     var token = ++S.viewerToken;
     var ext = extOf(entry);
     S.sheetOpen = true;
+    if (DOWNLOAD_ONLY_EXTS.has(ext)) {
+      S.viewer = {
+        path: entry.path,
+        name: entry.name,
+        kind: 'binary',
+        binary: false,
+        is_binary: false,
+        hash: '',
+        error: 'SVG files are not previewed inline. Download the file to view it.',
+        conflict: null
+      };
+      renderPreview();
+      return;
+    }
     if (IMAGE_EXTS.has(ext)) {
       S.viewer = { path: entry.path, name: entry.name, kind: 'image', loading: false, error: null };
       renderPreview();
@@ -1500,29 +1641,7 @@
     api('GET', apiUrl('/api/filebrowser/read?path=' + encodeURIComponent(entry.path))).then(function (r) {
       if (token !== S.viewerToken || !isMounted()) return;
       if (!S.viewer || S.viewer.path !== entry.path) return;
-      if (r.ok && r.data && typeof r.data.content === 'string') {
-        S.viewer = {
-          path: entry.path,
-          name: entry.name,
-          kind: 'text',
-          content: r.data.content,
-          original: r.data.content,
-          language: r.data.language || 'text',
-          size: r.data.size,
-          dirty: false,
-          editing: false,
-          saveError: null,
-          error: null
-        };
-      } else {
-        S.viewer = {
-          path: entry.path,
-          name: entry.name,
-          kind: 'binary',
-          binary: r.status === 400,
-          error: errText(r)
-        };
-      }
+      S.viewer = viewerFromRead(entry, r);
       renderPreview();
     });
   }
@@ -1537,7 +1656,10 @@
       return; // keep the live editor and its caret intact
     }
     var v = S.viewer;
-    var sig = [v.path, v.kind, v.loading ? '1' : '0', v.editing ? '1' : '0', v.dirty ? '1' : '0', v.saveError || '', v.error || ''].join('|');
+    var conflictSig = v.conflict
+      ? ['c', v.conflict.code || '', v.conflict.currentHash || '', v.conflict.isBinary ? 'b' : '', v.conflict.currentContent != null ? 't' : ''].join(':')
+      : '';
+    var sig = [v.path, v.kind, v.loading ? '1' : '0', v.editing ? '1' : '0', v.dirty ? '1' : '0', v.saveError || '', v.error || '', v.hash || '', v.is_binary ? 'b' : '', conflictSig].join('|');
     var existing = root.firstElementChild;
     if (!force && existing && existing.getAttribute && existing.getAttribute('data-bhf-sig') === sig) return;
     var name = basename(v.path) || v.name || 'file';
@@ -1545,14 +1667,14 @@
     var pill = '';
     if (v.kind === 'text') pill = '<span class="pill">' + esc(v.language || 'text') + '</span>';
     else if (v.kind === 'image') pill = '<span class="pill">image</span>';
-    else if (v.kind === 'binary') pill = '<span class="pill">' + (v.binary ? 'binary' : 'unavailable') + '</span>';
-    var editable = v.kind === 'text' && canWritePath(v.path);
+    else if (v.kind === 'binary') pill = '<span class="pill">' + (v.is_binary ? 'read-only' : (v.binary ? 'binary' : 'unavailable')) + '</span>';
+    var editable = v.kind === 'text' && !v.is_binary && canWritePath(v.path);
     var editing = !!(v.kind === 'text' && v.editing && editable);
     var headActs = '';
     if (v.kind === 'text') {
       if (editing) {
         headActs += '<button class="btn btn-secondary sm" type="button" data-bhf="preview-cancel">Cancel</button>';
-        headActs += '<button class="btn btn-primary sm" type="button" id="bhf-save-btn" data-bhf="preview-save"' + (v.dirty ? '' : ' disabled') + '>Save</button>';
+        headActs += '<button class="btn btn-primary sm" type="button" id="bhf-save-btn" data-bhf="preview-save"' + ((v.dirty && !v.conflict) ? '' : ' disabled') + '>Save</button>';
       } else if (editable) {
         headActs += '<button class="btn btn-secondary sm" type="button" data-bhf="preview-edit">' + icon('edit') + 'Edit</button>';
       }
@@ -1572,12 +1694,14 @@
         body = '<pre class="preview-pre">' + esc(v.content || '') + '</pre>';
       }
     } else if (v.kind === 'binary') {
+      var binTitle = v.is_binary ? 'Read-only — this file cannot be edited.' : (v.binary ? 'No inline preview for this file.' : 'Preview unavailable.');
       body = '<div class="empty" style="padding:26px 14px">' + icon('file') +
-        '<b>' + (v.binary ? 'No inline preview for this file.' : 'Preview unavailable.') + '</b>' +
+        '<b>' + binTitle + '</b>' +
         '<span>' + esc(v.error || 'This file is not text and has no image preview.') + '</span>' +
         '<div class="row"><button class="btn btn-primary sm" type="button" data-bhf="preview-download">' + icon('download') + 'Download</button></div>' +
         '</div>';
     }
+    var conflictHtml = viewerConflictHtml(v);
     var msg = v.saveError ? esc(v.saveError) : '';
     var dirtyPill = editing && v.dirty ? '<span class="pill" id="bhf-dirty-pill">unsaved</span>' : '<span class="pill" id="bhf-dirty-pill" hidden>unsaved</span>';
     root.innerHTML = '<section class="sheet" role="dialog" data-bhf-sig="' + esc(sig) + '" aria-label="Preview of ' + esc(name) + '">' +
@@ -1588,6 +1712,7 @@
         '<button class="icon-btn" type="button" data-bhf="preview-close" aria-label="Close preview" title="Close preview (Esc)">' + icon('x') + '</button>' +
       '</div>' +
       '<div class="bhf-sheet-msg" id="bhf-sheet-msg" role="alert">' + msg + '</div>' +
+      conflictHtml +
       body +
       '</section>';
   }
@@ -1607,7 +1732,7 @@
     switch (action) {
       case 'preview-close': closeSheet(); break;
       case 'preview-edit': {
-        if (!S.viewer || S.viewer.kind !== 'text') return;
+        if (!S.viewer || S.viewer.kind !== 'text' || S.viewer.is_binary) return;
         if (!canWritePath(S.viewer.path)) { toast('Read-only access here.', 'err'); return; }
         S.viewer.editing = true;
         S.viewer.saveError = null;
@@ -1625,10 +1750,13 @@
         S.viewer.dirty = false;
         S.viewer.editing = false;
         S.viewer.saveError = null;
+        S.viewer.conflict = null;
         renderPreview(true);
         break;
       }
       case 'preview-save': saveViewer(); break;
+      case 'conflict-reload': reloadViewerConflict(); break;
+      case 'conflict-overwrite': saveViewer({ overwrite: true }); break;
       case 'preview-copy': {
         if (!S.viewer || S.viewer.kind !== 'text') return;
         var ta2 = document.getElementById('bhf-editor');
@@ -1650,55 +1778,127 @@
     var dirty = t.value !== S.viewer.original;
     S.viewer.dirty = dirty;
     var btn = document.getElementById('bhf-save-btn');
-    if (btn) btn.disabled = !dirty;
+    if (btn) btn.disabled = !dirty || !!S.viewer.conflict;
     var dp = document.getElementById('bhf-dirty-pill');
     if (dp) dp.hidden = !dirty;
   }
-  async function saveViewer() {
+  async function saveViewer(opts) {
+    opts = opts || {};
     if (!S.viewer || S.viewer.kind !== 'text' || !S.viewer.editing || S.savingViewer) return;
+    if (S.viewer.is_binary) { toast('This file is read-only and cannot be edited.', 'err'); return; }
     if (!canWritePath(S.viewer.path)) { toast('Read-only access here.', 'err'); return; }
+    var overwrite = opts.overwrite === true;
+    var conflict = S.viewer.conflict;
+    if (overwrite) {
+      if (!conflict || conflict.isBinary || !conflict.currentHash) return;
+    } else if (conflict) {
+      return; // resolve the conflict with Reload or Overwrite
+    }
     var ta = document.getElementById('bhf-editor');
     if (ta) S.viewer.content = ta.value;
     var content = S.viewer.content || '';
     var path = S.viewer.path;
     var shareAt = S.shareId;
     var dirAt = S.path;
-    if (!S.viewer.dirty) return;
+    if (!overwrite && !S.viewer.dirty) return;
+    var baseHash = overwrite ? conflict.currentHash : (S.viewer.hash || '');
     S.savingViewer = true;
     S.viewer.saveError = null;
     if (ta) ta.readOnly = true;
     var btn = document.getElementById('bhf-save-btn');
     if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+    var cBtns = document.querySelectorAll('#previewRoot [data-bhf="conflict-overwrite"], #previewRoot [data-bhf="conflict-reload"]');
+    for (var ci = 0; ci < cBtns.length; ci++) cBtns[ci].disabled = true;
     var msgEl = document.getElementById('bhf-sheet-msg');
     if (msgEl) msgEl.textContent = '';
-    var r = await api('POST', apiUrl('/api/filebrowser/write', shareAt), { body: { path: path, content: content } });
+    var r = await api('POST', apiUrl('/api/filebrowser/write', shareAt), {
+      body: { path: path, content: content, base_hash: baseHash }
+    });
     S.savingViewer = false;
     if (!isMounted()) return;
-    if (!r.ok) {
-      var msg = 'Save failed: ' + errText(r);
-      if (S.viewer && S.viewer.path === path) S.viewer.saveError = msg;
-      var m2 = document.getElementById('bhf-sheet-msg');
-      if (m2) m2.textContent = msg;
-      var taErr = document.getElementById('bhf-editor');
-      if (taErr) taErr.readOnly = false;
-      if (btn) { btn.disabled = false; btn.textContent = 'Save'; }
-      toast(msg, 'err');
+    if (r.ok) {
+      var newHash = r.data && typeof r.data.hash === 'string' ? r.data.hash : '';
+      if (S.viewer && S.viewer.path === path) {
+        S.viewer.original = content;
+        S.viewer.content = content;
+        S.viewer.hash = newHash || baseHash;
+        S.viewer.is_binary = false;
+        S.viewer.dirty = false;
+        S.viewer.editing = false;
+        S.viewer.saveError = null;
+        S.viewer.conflict = null;
+      }
+      toast('Saved · ' + path);
+      if (shareAt === S.shareId && dirAt === S.path) {
+        await loadListing({ silent: true });
+      }
+      if (S.viewer && S.viewer.path === path) {
+        S.sheetOpen = true;
+        renderPreview(true);
+      }
       return;
     }
-    if (S.viewer && S.viewer.path === path) {
-      S.viewer.original = content;
+    var cd = r.status === 409 ? viewerConflictData(r) : null;
+    if (cd && S.viewer && S.viewer.path === path) {
       S.viewer.content = content;
-      S.viewer.dirty = false;
-      S.viewer.editing = false;
+      S.viewer.dirty = content !== S.viewer.original;
       S.viewer.saveError = null;
-    }
-    toast('Saved · ' + path);
-    if (shareAt === S.shareId && dirAt === S.path) {
-      await loadListing({ silent: true });
-    }
-    if (S.viewer && S.viewer.path === path) {
-      S.sheetOpen = true;
+      S.viewer.conflict = {
+        code: typeof cd.code === 'string' ? cd.code : '',
+        currentHash: typeof cd.current_hash === 'string' ? cd.current_hash : '',
+        currentContent: typeof cd.current_content === 'string' ? cd.current_content : null,
+        currentSize: typeof cd.current_size === 'number' ? cd.current_size : null,
+        isBinary: cd.is_binary === true
+      };
       renderPreview(true);
+      var ctitle = viewerConflictCopy(S.viewer.conflict).title.replace(/\.$/, '');
+      toast('Save conflict — ' + ctitle.charAt(0).toLowerCase() + ctitle.slice(1), 'warn');
+      return;
+    }
+    var msg = 'Save failed: ' + errText(r);
+    if (S.viewer && S.viewer.path === path) S.viewer.saveError = msg;
+    var m2 = document.getElementById('bhf-sheet-msg');
+    if (m2) m2.textContent = msg;
+    var taErr = document.getElementById('bhf-editor');
+    if (taErr) taErr.readOnly = false;
+    if (btn) { btn.disabled = false; btn.textContent = 'Save'; }
+    for (var ci2 = 0; ci2 < cBtns.length; ci2++) cBtns[ci2].disabled = false;
+    toast(msg, 'err');
+  }
+  async function reloadViewerConflict() {
+    if (!S.viewer || !S.viewer.conflict || S.savingViewer) return;
+    var v = S.viewer;
+    var c = v.conflict;
+    var path = v.path;
+    var shareAt = S.shareId;
+    if (!c.isBinary && typeof c.currentContent === 'string') {
+      v.content = c.currentContent;
+      v.original = c.currentContent;
+      v.hash = c.currentHash || '';
+      v.is_binary = false;
+      v.dirty = false;
+      v.saveError = null;
+      v.conflict = null;
+      if (v.kind !== 'text') v.kind = 'text';
+      renderPreview(true);
+      toast('Reloaded server version', 'ok');
+      return;
+    }
+    var token = ++S.viewerToken;
+    var entry = { path: path, name: v.name || basename(path) };
+    var r = await api('GET', apiUrl('/api/filebrowser/read?path=' + encodeURIComponent(path), shareAt));
+    if (token !== S.viewerToken || !isMounted()) return;
+    if (!S.viewer || S.viewer.path !== path) return;
+    var next = viewerFromRead(entry, r);
+    S.viewer = next;
+    S.sheetOpen = true;
+    renderPreview(true);
+    if (!r.ok) {
+      toast('Could not reload file: ' + errText(r), 'err');
+    } else if (next.is_binary) {
+      toast('Reloaded server version — read-only', 'warn');
+    } else {
+      toast('Reloaded server version', 'ok');
     }
   }
 
@@ -1740,7 +1940,7 @@
         bytes += Number(file.size) || 0;
       } else {
         failCount++;
-        lastErr = errText(r);
+        lastErr = uploadErrorText(r);
       }
       S.upload.done = i + 1;
       updateFootStatus();
@@ -1755,7 +1955,7 @@
     if (failCount) {
       toast(failCount + ' upload' + (failCount === 1 ? '' : 's') + ' failed' + (lastErr ? ': ' + lastErr : ''), 'err');
     }
-    if (okCount) {
+    if (okCount || failCount) {
       invalidateTreeShare(share);
       if (share === S.shareId && dir === S.path) {
         S.search = '';
@@ -1766,6 +1966,13 @@
         refreshTree();
       }
     }
+  }
+  function uploadErrorText(r) {
+    var msg = errText(r);
+    if (r && r.status === 409 && /overwrit/i.test(msg)) {
+      return msg.replace(/[.\s]+$/, '') + '. Turn on allow_delete in File Browser settings to allow overwriting existing files.';
+    }
+    return msg;
   }
   function invalidateTreeShare(share) {
     var prefix = (share || '') + '::';
@@ -1825,7 +2032,13 @@
     var to = joinPath(dirname(from), newName);
     var share = S.shareId;
     var r = await api('POST', apiUrl('/api/filebrowser/rename', share), { body: { from: from, to: to } });
-    if (!r.ok) { toast('Rename failed: ' + errText(r), 'err'); return; }
+    if (!r.ok) {
+      toast('Rename failed: ' + errText(r), 'err');
+      if (r.status === 409 && share === S.shareId) {
+        await loadListing({ silent: true });
+      }
+      return;
+    }
     if (S.inspector === from) S.inspector = to;
     if (S.selected.delete(from)) S.selected.add(to);
     if (S.viewer && S.viewer.path === from) {
@@ -2032,10 +2245,12 @@
         ' · created by ' + esc(s.created_by || '—') +
         (s.created_ms ? ' · ' + esc(fmtDate(s.created_ms)) : '');
       var manage = canManageLink(s);
-      var acts = '<div class="sm-acts">' +
-        '<button class="btn btn-secondary sm" type="button" data-bhf="share-copy" data-token="' + esc(token) + '">' + icon('copy') + 'Copy link</button>' +
-        (manage ? '<button class="btn btn-danger sm" type="button" data-bhf="share-revoke" data-token="' + esc(token) + '">' + icon('trash') + 'Revoke</button>' : '') +
-        '</div>';
+      var acts = manage
+        ? '<div class="sm-acts">' +
+            '<button class="btn btn-secondary sm" type="button" data-bhf="share-copy" data-token="' + esc(token) + '">' + icon('copy') + 'Copy link</button>' +
+            '<button class="btn btn-danger sm" type="button" data-bhf="share-revoke" data-token="' + esc(token) + '">' + icon('trash') + 'Revoke</button>' +
+          '</div>'
+        : '';
       return '<div class="sm-row">' +
         '<span class="sm-ic">' + icon(locked ? 'lock' : 'globe') + '</span>' +
         '<div class="sm-main">' +
