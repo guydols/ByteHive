@@ -756,12 +756,13 @@ fn resolved_inbound_hold_replay_does_not_feed_live_window() {
         }
         other => panic!("expected TripwireResolved discard, got {other:?}"),
     }
-    assert!(srv
-        .server
-        .holds_handle()
-        .lock()
-        .resolved_undelivered("s1", &fp)
-        .is_empty());
+    wait_until("resolved hold delivered and expired", Duration::from_secs(4), || {
+        srv.server
+            .holds_handle()
+            .lock()
+            .resolved_undelivered("s1", &fp)
+            .is_empty()
+    });
     finish_to_live(&conn, "alice");
     wait_until("peer live", Duration::from_secs(4), || {
         srv.server.connected_peers("s1") >= 1
@@ -773,17 +774,22 @@ fn resolved_inbound_hold_replay_does_not_feed_live_window() {
         .map(|i| PathBuf::from(format!("f{i:04}.txt")))
         .collect();
     deliver_live_delete(&conn, live_paths.clone(), now_ms(), "node-a");
-    wait_until("below-threshold live deletes applied", Duration::from_secs(4), || {
-        live_paths.iter().all(|p| !root.join(p).exists())
-    });
-    assert!(srv.server.list_holds("s1").is_empty());
-    assert_eq!(
-        srv.server
-            .delete_windows_handle()
-            .lock()
-            .distinct_count("s1", &fp),
-        15
+    // The server applies deletes and records them in the live window on its
+    // connection thread; wait for both states to settle before asserting.
+    wait_until(
+        "below-threshold live deletes applied and recorded",
+        Duration::from_secs(4),
+        || {
+            live_paths.iter().all(|p| !root.join(p).exists())
+                && srv
+                    .server
+                    .delete_windows_handle()
+                    .lock()
+                    .distinct_count("s1", &fp)
+                    == 15
+        },
     );
+    assert!(srv.server.list_holds("s1").is_empty());
     conn.shutdown();
 }
 
