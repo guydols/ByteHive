@@ -149,6 +149,41 @@ pub struct TrashEntry {
     pub deleted_by: String,
 }
 
+/// Result of a completed single-path payload move, before the index entry is
+/// persisted. Carries the rollback data needed if the index save (or a later
+/// item in a batch) fails.
+struct MovedTrash {
+    entry: TrashEntry,
+    dest_rel: RelPath,
+    rel_rp: RelPath,
+    kind: EntryKind,
+    entry_dir_rel: RelPath,
+}
+
+/// Best-effort reverse-order rollback of payloads moved in a failed batch.
+fn rollback_moved_batch(safe: &SafeRoot, moved: &[MovedTrash]) {
+    for m in moved.iter().rev() {
+        match move_payload_back(safe, &m.dest_rel, &m.rel_rp, m.kind) {
+            Ok(()) => {
+                if let Err(e) = safe.remove_dir_all(&m.entry_dir_rel) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        log::warn!(
+                            "trash: batch rollback failed to remove entry dir for {:?}: {e}",
+                            m.entry.original_path
+                        );
+                    }
+                }
+            }
+            Err(re) => {
+                log::error!(
+                    "trash: batch rollback failed for {:?}: {re}",
+                    m.entry.original_path
+                );
+            }
+        }
+    }
+}
+
 pub struct TrashManager {
     root: PathBuf,
     lock: Arc<Mutex<()>>,
@@ -233,6 +268,93 @@ impl TrashManager {
     /// error, so a file is never left silently orphaned in the trash (or
     /// silently missing from its original path) without an index record.
     pub fn move_to_trash_rel(&self, rel: &Path, deleted_by: &str) -> Result<(), String> {
+        // Preserve the historical validation-before-open error ordering.
+        if let Err(e) = validate_rel(rel) {
+            log::warn!("trash: refusing unsafe path {rel:?}: {e}");
+            return Err(format!("unsafe path {rel:?}: {e}"));
+        }
+        let safe = self.safe_root().map_err(|e| {
+            log::error!("trash: cannot open root for {rel:?}: {e}");
+            format!("open root for {rel:?}: {e}")
+        })?;
+        let moved = self.move_to_trash_rel_inner(&safe, rel, deleted_by)?;
+        let Some(moved) = moved else {
+            return Ok(());
+        };
+
+        let _guard = self.lock.lock();
+        let mut index = self.load_index();
+        index.push(moved.entry);
+        if let Err(e) = self.save_index(&index) {
+            // Roll the payload back to its original location so the trash
+            // index and the on-disk state agree, and surface the failure.
+            match move_payload_back(&safe, &moved.dest_rel, &moved.rel_rp, moved.kind) {
+                Ok(()) => {
+                    let _ = safe.remove_dir_all(&moved.entry_dir_rel);
+                    return Err(format!("save trash index: {e}"));
+                }
+                Err(re) => {
+                    return Err(format!(
+                        "save trash index: {e}; rollback of {rel:?} failed: {re}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Move several `rel` paths into the trash atomically with one index
+    /// load/save. Missing paths are skipped (like the single-path form).
+    /// On any error every payload moved earlier in this batch is rolled back
+    /// (reverse order) and the index is left unchanged.
+    pub fn move_to_trash_rel_batch(
+        &self,
+        rels: &[PathBuf],
+        deleted_by: &str,
+    ) -> Result<(), String> {
+        if rels.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.lock.lock();
+        let safe = self.safe_root().map_err(|e| {
+            log::error!("trash: cannot open root for batch: {e}");
+            format!("open root: {e}")
+        })?;
+        let mut index = self.load_index();
+        let mut moved: Vec<MovedTrash> = Vec::with_capacity(rels.len());
+
+        for rel in rels {
+            match self.move_to_trash_rel_inner(&safe, rel, deleted_by) {
+                Ok(Some(m)) => moved.push(m),
+                Ok(None) => {}
+                Err(e) => {
+                    rollback_moved_batch(&safe, &moved);
+                    return Err(e);
+                }
+            }
+        }
+        if moved.is_empty() {
+            return Ok(());
+        }
+        for m in &moved {
+            index.push(m.entry.clone());
+        }
+        if let Err(e) = self.save_index(&index) {
+            rollback_moved_batch(&safe, &moved);
+            return Err(format!("save trash index: {e}"));
+        }
+        Ok(())
+    }
+
+    /// Shared single-path move implementation: validation/stat/move only, no
+    /// index load/save. Symlinks are removed in place and missing paths are
+    /// skipped (`Ok(None)`).
+    fn move_to_trash_rel_inner(
+        &self,
+        safe: &SafeRoot,
+        rel: &Path,
+        deleted_by: &str,
+    ) -> Result<Option<MovedTrash>, String> {
         if let Err(e) = validate_rel(rel) {
             log::warn!("trash: refusing unsafe path {rel:?}: {e}");
             return Err(format!("unsafe path {rel:?}: {e}"));
@@ -241,13 +363,9 @@ impl TrashManager {
             log::warn!("trash: refusing unsafe path {rel:?}: {e}");
             format!("unsafe path {rel:?}: {e}")
         })?;
-        let safe = self.safe_root().map_err(|e| {
-            log::error!("trash: cannot open root for {rel:?}: {e}");
-            format!("open root for {rel:?}: {e}")
-        })?;
         let meta = match safe.metadata(&rel_rp) {
             Ok(Some(m)) => m,
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(None),
             Err(e) => {
                 log::error!("trash: stat failed for {rel:?}: {e}");
                 return Err(format!("stat {rel:?}: {e}"));
@@ -255,10 +373,13 @@ impl TrashManager {
         };
         if meta.is_symlink() {
             // Never follow or store symlinks; just remove the link itself.
-            return safe.remove_file(&rel_rp).map_err(|e| {
-                log::error!("trash: failed to remove symlink {rel:?}: {e}");
-                format!("remove symlink {rel:?}: {e}")
-            });
+            return safe
+                .remove_file(&rel_rp)
+                .map(|()| None)
+                .map_err(|e| {
+                    log::error!("trash: failed to remove symlink {rel:?}: {e}");
+                    format!("remove symlink {rel:?}: {e}")
+                });
         }
         let id = trash_id();
         let dest_rel = trash_rel_for(&id, &rel_rp.to_string_lossy()).map_err(|e| {
@@ -285,13 +406,13 @@ impl TrashManager {
         if safe.rename(&rel_rp, &dest_rel).is_err() {
             // Cross-device fallback: copy, verify the copy, and only then
             // remove the source. Never hard-delete the source on failure.
-            if let Err(e) = copy_verified(&safe, &rel_rp, &dest_rel, meta.kind) {
+            if let Err(e) = copy_verified(safe, &rel_rp, &dest_rel, meta.kind) {
                 log::error!("trash: copy fallback failed for {rel:?}: {e}");
                 // Source is untouched; remove any partial destination.
                 let _ = safe.remove_dir_all(&entry_dir_rel);
                 return Err(format!("copy to trash failed for {rel:?}: {e}"));
             }
-            if let Err(e) = remove_source(&safe, &rel_rp, meta.kind) {
+            if let Err(e) = remove_source(safe, &rel_rp, meta.kind) {
                 log::error!(
                     "trash: copied {rel:?} to trash but failed to remove source: {e}"
                 );
@@ -316,26 +437,13 @@ impl TrashManager {
             is_dir,
             deleted_by: deleted_by.to_string(),
         };
-
-        let _guard = self.lock.lock();
-        let mut index = self.load_index();
-        index.push(entry);
-        if let Err(e) = self.save_index(&index) {
-            // Roll the payload back to its original location so the trash
-            // index and the on-disk state agree, and surface the failure.
-            match move_payload_back(&safe, &dest_rel, &rel_rp, meta.kind) {
-                Ok(()) => {
-                    let _ = safe.remove_dir_all(&entry_dir_rel);
-                    return Err(format!("save trash index: {e}"));
-                }
-                Err(re) => {
-                    return Err(format!(
-                        "save trash index: {e}; rollback of {rel:?} failed: {re}"
-                    ));
-                }
-            }
-        }
-        Ok(())
+        Ok(Some(MovedTrash {
+            entry,
+            dest_rel,
+            rel_rp,
+            kind: meta.kind,
+            entry_dir_rel,
+        }))
     }
 
     pub fn list_trash(&self) -> Vec<TrashEntry> {
