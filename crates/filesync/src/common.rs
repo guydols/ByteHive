@@ -764,7 +764,7 @@ pub fn handle_recv_delete_with_meta(
         return Ok(0);
     }
     let n = engine.apply_deletes(&paths, deleted_at_ms, deleter)?;
-    info!("{log_prefix}: -{n} path(s) from {peer}");
+    info!("{log_prefix}: deleted {n} path(s) from {peer}");
     if let Some(ref bus) = bus {
         let mut payload = serde_json::json!({
             "paths": paths,
