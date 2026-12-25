@@ -913,6 +913,11 @@ impl SyncEngine {
     /// Remove ledger tombstones covered by `prefix` (exact + component-wise
     /// children) and persist. Shared by restore and all purge paths.
     fn clear_ledger_prefix(&self, prefix: &Path) {
+        // Drop stale manifest-cache entries under the prefix too: once the
+        // covering tombstone is lifted, a leftover cache entry would seed the
+        // restart rescan baseline and report the missing path as a fresh
+        // deletion.
+        self.invalidate_manifest_cache_prefixes(&[prefix.to_path_buf()]);
         let to_clear: Vec<PathBuf> = self
             .ledger
             .read()
@@ -921,6 +926,25 @@ impl SyncEngine {
             .map(|(k, _)| k.clone())
             .collect();
         self.clear_tombstones(&to_clear);
+    }
+
+    /// Remove manifest-cache entries at/under each prefix and persist once if
+    /// anything changed. Load failures yield an empty cache (ignored); save
+    /// failures are logged so callers are not disrupted.
+    fn invalidate_manifest_cache_prefixes(&self, prefixes: &[PathBuf]) {
+        if prefixes.is_empty() {
+            return;
+        }
+        let mut cache = ManifestCache::load(&self.root);
+        let mut removed = 0usize;
+        for prefix in prefixes {
+            removed += cache.remove_under(prefix);
+        }
+        if removed > 0 {
+            if let Err(e) = cache.save_atomic(&self.root) {
+                warn!("filesync: manifest cache invalidation save failed: {e}");
+            }
+        }
     }
 
     pub fn purge_trash_entry(&self, id: &str) -> Result<(), String> {
@@ -1088,7 +1112,22 @@ impl SyncEngine {
         // happened while down are still re-detected.
         let mut baseline = old_manifest.clone();
         if baseline.files.is_empty() && !prior_cache_for_tripwire.entries.is_empty() {
+            let ledger = self.ledger.read();
             for (p, e) in prior_cache_for_tripwire.entries.iter() {
+                if exclusions.is_excluded(p) {
+                    continue;
+                }
+                let mtime_ms = (e.mtime_s.max(0) as u64) * 1000
+                    + (e.mtime_ns / 1_000_000) as u64;
+                // A cache entry already covered by a ledger tombstone is a
+                // previously applied delete (apply_deletes does not rewrite
+                // the cache). Skip it so it is not re-reported as a fresh
+                // rescan deletion after restart.
+                if let Some(t) = ledger.covering_tombstone_including_held(p) {
+                    if t.deleted_at_ms >= mtime_ms {
+                        continue;
+                    }
+                }
                 let mut hash = [0u8; 32];
                 if e.hash.len() == 64 {
                     for i in 0..32 {
@@ -1103,8 +1142,7 @@ impl SyncEngine {
                         rel_path: p.clone(),
                         size: e.size,
                         hash,
-                        modified_ms: (e.mtime_s.max(0) as u64) * 1000
-                            + (e.mtime_ns / 1_000_000) as u64,
+                        modified_ms: mtime_ms,
                         change_sequence: 0,
                         is_dir: false,
                     },
@@ -1368,6 +1406,17 @@ impl SyncEngine {
             }
             FsEvent::Deleted(p) => {
                 if self.is_delete_suppressed(&p) || self.is_excluded(&p) {
+                    return;
+                }
+                // Defense in depth against delayed watcher echoes of a
+                // remotely-applied delete: if the ledger already covers this
+                // path, do not journal it as a fresh user delete.
+                if self
+                    .ledger
+                    .read()
+                    .covering_tombstone_including_held(&p)
+                    .is_some()
+                {
                     return;
                 }
                 self.tag_live_delete(&p);
@@ -2756,6 +2805,7 @@ impl SyncEngine {
                     }
                     self.schedule_unsuppress(suppressed);
                 }
+                self.invalidate_manifest_cache_prefixes(&[from.clone(), to.clone()]);
             } else {
                 log::debug!("apply_rename: source absent, skipping: {from:?}");
             }
@@ -2831,6 +2881,9 @@ impl SyncEngine {
             log::info!("apply_rename: {from:?} → {to:?}");
             self.schedule_unsuppress(suppressed);
         }
+        // The old paths no longer exist; drop their cache entries so a
+        // restart rescan does not report them as fresh deletions.
+        self.invalidate_manifest_cache_prefixes(&[from.clone(), to.clone()]);
         Ok(())
     }
 
@@ -2851,14 +2904,36 @@ impl SyncEngine {
         let mut tombstones: Vec<(PathBuf, Option<String>, Option<u64>)> =
             Vec::with_capacity(paths.len());
 
-        let outcome = self.apply_deletes_inner(
-            &safe,
-            paths,
-            deleted_at_ms,
-            &mut removed,
-            &mut count,
-            &mut tombstones,
-        );
+        let outcome = if paths.len() > 1 {
+            match self.try_apply_deletes_batch(
+                &safe,
+                paths,
+                deleted_at_ms,
+                &mut removed,
+                &mut count,
+                &mut tombstones,
+            ) {
+                Ok(true) => Ok(()),
+                Ok(false) => self.apply_deletes_inner(
+                    &safe,
+                    paths,
+                    deleted_at_ms,
+                    &mut removed,
+                    &mut count,
+                    &mut tombstones,
+                ),
+                Err(e) => Err(e),
+            }
+        } else {
+            self.apply_deletes_inner(
+                &safe,
+                paths,
+                deleted_at_ms,
+                &mut removed,
+                &mut count,
+                &mut tombstones,
+            )
+        };
 
         // Persist tombstones for whatever was processed (even on a partial
         // failure) and release delete-suppression so later events aren't lost.
@@ -2885,6 +2960,146 @@ impl SyncEngine {
         outcome.map(|()| count)
     }
 
+    /// Fast path for multi-path deletes consisting only of regular files /
+    /// missing paths. Returns `Ok(false)` when the generic per-path
+    /// implementation is required (a directory, manifested directory, or a
+    /// manifest child under a non-directory input path). Preflight performs
+    /// no mutations; on `Ok(true)` every effect is applied once.
+    #[allow(clippy::too_many_arguments)]
+    fn try_apply_deletes_batch(
+        &self,
+        safe: &SafeRoot,
+        paths: &[PathBuf],
+        deleted_at_ms: u64,
+        removed: &mut Vec<PathBuf>,
+        count: &mut usize,
+        tombstones: &mut Vec<(PathBuf, Option<String>, Option<u64>)>,
+    ) -> std::io::Result<bool> {
+        struct Candidate {
+            rel: PathBuf,
+            prev_hash: Option<String>,
+            prev_mtime_ms: Option<u64>,
+            protected: bool,
+        }
+
+        // Preflight pass (no mutations).
+        let mut symlinks: Vec<RelPath> = Vec::new();
+        let mut candidates: Vec<Candidate> = Vec::with_capacity(paths.len());
+        for rel in paths {
+            let Some(rel_rp) = engine_rel(rel) else {
+                continue;
+            };
+            if self.is_excluded(rel) {
+                log::debug!("apply_deletes: skipping excluded path {rel:?}");
+                continue;
+            }
+            match safe.kind(&rel_rp)? {
+                Some(EntryKind::Symlink) => symlinks.push(rel_rp),
+                Some(EntryKind::Dir) => return Ok(false),
+                _ => candidates.push(Candidate {
+                    rel: rel.clone(),
+                    prev_hash: None,
+                    prev_mtime_ms: None,
+                    protected: false,
+                }),
+            }
+        }
+
+        // Any manifested directory or manifest key under a candidate requires
+        // the generic subtree-aware implementation.
+        {
+            let m = self.manifest.read();
+            let candidate_set: HashSet<PathBuf> =
+                candidates.iter().map(|c| c.rel.clone()).collect();
+            for c in &mut candidates {
+                match m.files.get(&c.rel) {
+                    Some(meta) if meta.is_dir => return Ok(false),
+                    Some(meta) => {
+                        c.prev_hash = Some(crate::hex(&meta.hash));
+                        c.prev_mtime_ms = Some(meta.modified_ms);
+                    }
+                    None => {}
+                }
+            }
+            if !candidate_set.is_empty() {
+                for k in m.files.keys() {
+                    let mut ancestor = k.parent();
+                    while let Some(a) = ancestor {
+                        if !a.as_os_str().is_empty() && candidate_set.contains(a) {
+                            return Ok(false);
+                        }
+                        ancestor = a.parent();
+                    }
+                }
+            }
+        }
+        {
+            let ledger = self.ledger.read();
+            for c in &mut candidates {
+                let alive = ledger.alive_since(&c.rel);
+                c.protected = alive > 0 && alive >= deleted_at_ms;
+            }
+        }
+
+        // Unprotected paths move to trash in one index load/save. Protected
+        // paths are kept (no trash move / manifest removal / suppression) but
+        // still counted and tombstoned, matching the generic path.
+        let protected_count = candidates.iter().filter(|c| c.protected).count();
+        if protected_count > 0 {
+            log::info!(
+                "apply_deletes: keeping {} live-recreated path(s) (action newer than delete @{})",
+                protected_count,
+                deleted_at_ms
+            );
+        }
+        let to_trash: Vec<PathBuf> = candidates
+            .iter()
+            .filter(|c| !c.protected)
+            .map(|c| c.rel.clone())
+            .collect();
+        if !to_trash.is_empty() {
+            self.trash_manager
+                .move_to_trash_rel_batch(&to_trash, &self.node_id)
+                .map_err(io::Error::other)?;
+        }
+        for rel_rp in &symlinks {
+            let _ = safe.remove_file(rel_rp);
+        }
+
+        // All fallible filesystem work succeeded; apply metadata effects.
+        let mut unprotected: Vec<PathBuf> = Vec::new();
+        {
+            let mut sup = self.suppressed_deletes.write();
+            for c in &candidates {
+                if !c.protected {
+                    sup.insert(c.rel.clone());
+                    unprotected.push(c.rel.clone());
+                    removed.push(c.rel.clone());
+                }
+            }
+        }
+        if !unprotected.is_empty() {
+            let mut m = self.manifest.write();
+            for rel in &unprotected {
+                m.files.remove(rel);
+            }
+        }
+        let mut removed_manifest: HashSet<PathBuf> = HashSet::new();
+        for c in &candidates {
+            let (prev_hash, prev_mtime_ms) = if c.protected {
+                (c.prev_hash.clone(), c.prev_mtime_ms)
+            } else if removed_manifest.insert(c.rel.clone()) {
+                (c.prev_hash.clone(), c.prev_mtime_ms)
+            } else {
+                // Duplicate input path: manifest entry was already removed.
+                (None, None)
+            };
+            tombstones.push((c.rel.clone(), prev_hash, prev_mtime_ms));
+            *count += 1;
+        }
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn apply_deletes_inner(
         &self,
@@ -2903,10 +3118,8 @@ impl SyncEngine {
                 log::debug!("apply_deletes: skipping excluded path {rel:?}");
                 continue;
             }
-            if matches!(
-                safe.kind(&rel_rp)?,
-                Some(EntryKind::Symlink)
-            ) {
+            let kind = safe.kind(&rel_rp)?;
+            if matches!(kind, Some(EntryKind::Symlink)) {
                 // Engine never follows/trashes symlinks; remove the link itself
                 // without tombstoning its target.
                 let _ = safe.remove_file(&rel_rp);
@@ -2916,17 +3129,28 @@ impl SyncEngine {
             // Collect the top path plus every manifest child under it
             // (component-wise: `a/b` must not match `a/bc`) BEFORE removal,
             // so delete-suppression covers the whole subtree recursively.
+            // Only paths that are (or may be) directories need the full
+            // manifest key scan; a known regular file's subtree is just
+            // itself.
             let subtree: Vec<PathBuf> = {
                 let m = self.manifest.read();
+                let entry = m.files.get(rel);
+                let manifest_entry_is_dir = entry.is_some_and(|e| e.is_dir);
+                let manifest_lookup_is_none = entry.is_none();
+                let is_dir = kind == Some(EntryKind::Dir)
+                    || manifest_entry_is_dir
+                    || (kind.is_none() && manifest_lookup_is_none);
                 // Single-file deletes are the common case; 8 avoids the
                 // first reallocs without over-reserving huge manifests.
                 let mut v = Vec::with_capacity(8);
                 v.push(rel.clone());
-                for k in m.files.keys() {
-                    if k != rel {
-                        if let Ok(stripped) = k.strip_prefix(rel) {
-                            let _ = stripped;
-                            v.push(k.clone());
+                if is_dir {
+                    for k in m.files.keys() {
+                        if k != rel {
+                            if let Ok(stripped) = k.strip_prefix(rel) {
+                                let _ = stripped;
+                                v.push(k.clone());
+                            }
                         }
                     }
                 }
@@ -2957,7 +3181,6 @@ impl SyncEngine {
                 .map(|m| (Some(crate::hex(&m.hash)), Some(m.modified_ms)))
                 .unwrap_or((None, None));
 
-            let kind = safe.kind(&rel_rp)?;
             if kind == Some(EntryKind::Dir) && self.dir_has_excluded_descendant(safe, &rel_rp) {
                 warn!(
                     "apply_deletes: skipping directory {rel:?} — contains excluded descendant(s)"
