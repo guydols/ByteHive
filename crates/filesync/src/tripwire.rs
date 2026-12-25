@@ -413,6 +413,12 @@ pub struct HoldRecord {
     /// once delivered they are removed from the registry.
     #[serde(default)]
     pub delivered_ms: Option<u64>,
+    /// Whether the owning device has been told about this hold (a
+    /// `TripwireHold` was queued or a `TripwireReportAck` was sent). Runtime
+    /// only: always `false` on load/restore so a reconnected device is
+    /// notified again before any direct resolution delivery.
+    #[serde(skip)]
+    pub announced: bool,
 }
 
 impl HoldRecord {
@@ -676,6 +682,7 @@ impl HoldRegistry {
             client_ref: None,
             resolved_ms: None,
             delivered_ms: None,
+            announced: false,
         };
         self.holds.insert(id, rec.clone());
         rec
@@ -759,6 +766,7 @@ impl HoldRegistry {
             client_ref: None,
             resolved_ms: None,
             delivered_ms: None,
+            announced: false,
         };
         self.holds.insert(id, rec.clone());
         rec
@@ -971,6 +979,7 @@ impl HoldRegistry {
             client_ref: Some(client_ref.to_string()),
             resolved_ms: None,
             delivered_ms: None,
+            announced: false,
         };
         self.holds.insert(id, rec.clone());
         Ok(rec)
@@ -1046,6 +1055,7 @@ impl HoldRegistry {
             client_ref: None,
             resolved_ms: None,
             delivered_ms: None,
+            announced: false,
         };
         self.holds.insert(id, rec.clone());
         rec

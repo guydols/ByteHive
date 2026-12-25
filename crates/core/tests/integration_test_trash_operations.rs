@@ -302,6 +302,69 @@ fn purge_entry_valid_and_repeat() {
 }
 
 #[test]
+fn batch_move_to_trash_rolls_back_on_error_and_skips_missing() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let tm = TrashManager::new(root.clone(), Some(7));
+
+    std::fs::write(root.join("b1.txt"), b"one").unwrap();
+    std::fs::write(root.join("b2.txt"), b"two").unwrap();
+
+    // A bad path after earlier moves fails the whole batch and rolls back the
+    // already-moved payloads; the index is not written.
+    let err = tm
+        .move_to_trash_rel_batch(
+            &[
+                PathBuf::from("b1.txt"),
+                PathBuf::from("missing.txt"),
+                PathBuf::from("b2.txt"),
+                PathBuf::from("../escape"),
+            ],
+            "batch-user",
+        )
+        .unwrap_err();
+    assert!(err.contains("unsafe path"), "got: {err}");
+    assert_eq!(std::fs::read(root.join("b1.txt")).unwrap(), b"one");
+    assert_eq!(std::fs::read(root.join("b2.txt")).unwrap(), b"two");
+    assert!(tm.list_trash().is_empty());
+    let leftover_dirs: Vec<PathBuf> = std::fs::read_dir(root.join(".bh_filesync/trash"))
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.file_name().map(|n| n != "index.json").unwrap_or(true))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(leftover_dirs.is_empty(), "orphaned trash dirs: {leftover_dirs:?}");
+
+    // Successful batch moves present files, skips missing entries, and
+    // persists every entry in one index write.
+    std::fs::write(root.join("b3.txt"), b"three").unwrap();
+    tm.move_to_trash_rel_batch(
+        &[
+            PathBuf::from("b1.txt"),
+            PathBuf::from("missing.txt"),
+            PathBuf::from("b2.txt"),
+            PathBuf::from("b3.txt"),
+        ],
+        "batch-user",
+    )
+    .unwrap();
+    for name in ["b1.txt", "b2.txt", "b3.txt"] {
+        assert!(!root.join(name).exists(), "{name} should be moved");
+    }
+    let list = tm.list_trash();
+    assert_eq!(list.len(), 3);
+    assert!(list.iter().all(|e| e.deleted_by == "batch-user"));
+    let on_disk: Vec<serde_json::Value> = serde_json::from_slice(
+        &std::fs::read(root.join(".bh_filesync/trash/index.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(on_disk.len(), 3);
+}
+
+#[test]
 fn clear_ledger_covering_shapes_and_errors() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("root");

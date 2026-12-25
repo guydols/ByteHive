@@ -315,6 +315,11 @@ fn chunked_resolved_discard_500_paths_ordered_done() {
             sample_of(&paths),
             bytehive_filesync::ledger::now_ms(),
         );
+        // Simulate the TripwireHold notification having been queued so the
+        // live resolution is delivered directly.
+        if let Some(r) = reg.get_mut(&rec.hold_id) {
+            r.announced = true;
+        }
         (rec.hold_id.clone(), rec.count)
     };
     assert_eq!(count, 1200);

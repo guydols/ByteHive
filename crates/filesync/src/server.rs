@@ -342,7 +342,12 @@ fn send_tripwire_hold_once(
         hold_id: hold_id.to_string(),
         count,
     }) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if let Some(r) = shared.holds.lock().get_mut(hold_id) {
+                r.announced = true;
+            }
+            Ok(())
+        }
         Err(e) => {
             shared.live_hold_notified.lock().remove(&key);
             Err(e)
@@ -486,6 +491,42 @@ fn send_report_ack(
     })
 }
 
+/// Deliver a resolution that raced a `TripwireReportAck`: once the ack has
+/// been sent the owning device knows the server hold id, so a resolved-but-
+/// undelivered hold for it can be delivered immediately. Clones the record
+/// and decision under the holds lock and never holds the lock across I/O.
+/// Returns `true` when a pending resolution was delivered and expired.
+fn deliver_pending_resolution(
+    shared: &Shared,
+    share_id: &str,
+    hold_id: &str,
+    conn: &Connection,
+) -> io::Result<bool> {
+    let pending: Option<(HoldRecord, HoldDecision)> = {
+        let reg = shared.holds.lock();
+        reg.get(hold_id).and_then(|rec| {
+            if rec.is_resolved_undelivered() {
+                rec.resolution.map(|d| (rec.clone(), d))
+            } else {
+                None
+            }
+        })
+    };
+    let Some((rec, decision)) = pending else {
+        return Ok(false);
+    };
+    send_resolved_direct(conn, &rec, decision)?;
+    {
+        let mut reg = shared.holds.lock();
+        reg.mark_delivered_and_remove(hold_id, now_ms());
+    }
+    persist_holds(shared, share_id);
+    debug!(
+        "filesync: delivered post-ack resolution for hold {hold_id} on share {share_id} — expiring"
+    );
+    Ok(true)
+}
+
 /// Handle a client `TripwireReport` on `conn`: validate the untrusted report,
 /// require editor access, register/dedup a server-generated hold, or deliver a
 /// matching resolved-but-undelivered hold once.
@@ -573,10 +614,19 @@ fn handle_tripwire_report(
         Ok(rec) => {
             persist_holds(shared, share_id);
             send_report_ack(conn, &client_ref, Some(rec.hold_id.clone()), count, None)?;
+            if let Some(r) = shared.holds.lock().get_mut(&rec.hold_id) {
+                r.announced = true;
+            }
             debug!(
                 "filesync: registered client-rescan hold {} on share {share_id} for {fingerprint} (count={}, paths={})",
                 rec.hold_id, rec.count, rec.paths.len()
             );
+            if deliver_pending_resolution(shared, share_id, &rec.hold_id, conn)? {
+                info!(
+                    "filesync: resolved hold {} raced TripwireReportAck on share {share_id} for {fingerprint} — delivered",
+                    rec.hold_id
+                );
+            }
             Ok(())
         }
         Err(reason) => reject(reason),
@@ -1114,34 +1164,57 @@ impl Server {
         // Deliver `TripwireResolved` to the target device once when connected.
         // Server-rescan/device-less holds have no target and expire immediately.
         // A disconnected target keeps the resolved hold persisted for one
-        // replay on its next connection.
+        // replay on its next connection. A target that has not yet been told
+        // about the hold (no TripwireHold queued / no TripwireReportAck sent)
+        // must not receive a bare resolution for an id it has never learned:
+        // keep it resolved-but-undelivered so it is replayed after the client
+        // learns the hold or reconnects.
+        let announced = rec.announced;
         let now = now_ms();
         let delivered = match rec.fingerprint.as_deref() {
             None => true,
             Some(fp) => {
-                let conns: Vec<Arc<Connection>> = {
-                    let peers = self.shared.peers.read();
-                    peers
-                        .get(share_id)
-                        .map(|bucket| {
-                            bucket
-                                .values()
-                                .filter(|p| p.fingerprint == fp)
-                                .map(|p| Arc::clone(&p.conn))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                if conns.is_empty() {
+                if !announced {
+                    debug!(
+                        "filesync: hold {hold_id} resolved before announcement to {fp} — keeping undelivered"
+                    );
                     false
                 } else {
-                    let mut any_ok = false;
-                    for conn in conns {
-                        if send_resolved_direct(&conn, &rec, decision).is_ok() {
-                            any_ok = true;
+                    // A racing post-ack delivery may already have expired it.
+                    let still_pending = {
+                        let reg = self.shared.holds.lock();
+                        reg.get(hold_id)
+                            .map(|h| h.is_resolved_undelivered())
+                            .unwrap_or(false)
+                    };
+                    if !still_pending {
+                        true
+                    } else {
+                        let conns: Vec<Arc<Connection>> = {
+                            let peers = self.shared.peers.read();
+                            peers
+                                .get(share_id)
+                                .map(|bucket| {
+                                    bucket
+                                        .values()
+                                        .filter(|p| p.fingerprint == fp)
+                                        .map(|p| Arc::clone(&p.conn))
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
+                        if conns.is_empty() {
+                            false
+                        } else {
+                            let mut any_ok = false;
+                            for conn in conns {
+                                if send_resolved_direct(&conn, &rec, decision).is_ok() {
+                                    any_ok = true;
+                                }
+                            }
+                            any_ok
                         }
                     }
-                    any_ok
                 }
             }
         };
@@ -2288,6 +2361,9 @@ fn handle_client_session(
                     hold_id: updated.hold_id.clone(),
                     count: updated.count,
                 })?;
+                if let Some(r) = shared.holds.lock().get_mut(&updated.hold_id) {
+                    r.announced = true;
+                }
                 debug!(
                     "filesync: re-detected inbound ledger hold {} on share {share_id} for {client_id} (count={})",
                     updated.hold_id, updated.count
@@ -2323,6 +2399,9 @@ fn handle_client_session(
                     hold_id: hold_id_v.clone(),
                     count: count_v,
                 })?;
+                if let Some(r) = shared.holds.lock().get_mut(&hold_id_v) {
+                    r.announced = true;
+                }
                 warn!(
                     "filesync: inbound ledger tripwire held {count_v} delete(s) from {client_id} on share {share_id} (hold {hold_id_v})"
                 );
@@ -2472,12 +2551,27 @@ fn handle_client_session(
     // Refresh: veto step changed disk + manifest.
     let local = engine.get_manifest();
     // Tell the peer about deletes it missed while offline, translated per peer.
+    // Group by (stamp, deleter) so a mass deletion becomes one frame per group
+    // instead of one tiny Delete frame per tombstone.
     {
         let view = access.read();
+        let mut groups: HashMap<(u64, String), Vec<PathBuf>> = HashMap::new();
         for (path, deleted_at_ms, deleter) in compute_deletes_to_push(&local, &remote, &snap) {
-            debug!("filesync: pushing missed delete {path:?} to {client_id}");
+            groups.entry((deleted_at_ms, deleter)).or_default().push(path);
+        }
+        let mut keys: Vec<(u64, String)> = groups.keys().cloned().collect();
+        keys.sort();
+        for key in keys {
+            let Some(paths) = groups.remove(&key) else {
+                continue;
+            };
+            let (deleted_at_ms, deleter) = key;
+            debug!(
+                "filesync: pushing {} missed delete(s) to {client_id} (stamp={deleted_at_ms})",
+                paths.len()
+            );
             let msg = Message::Delete {
-                paths: vec![path],
+                paths,
                 deleted_at_ms,
                 deleter,
             };

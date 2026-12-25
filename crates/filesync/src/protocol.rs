@@ -37,7 +37,11 @@ pub const PRE_BIND_TIMEOUT_SECS: u64 = 15;
 pub const DEBOUNCE_MS: u64 = 200;
 pub const FILE_STABILITY_MS: u64 = 500;
 pub const FILE_CHANGE_COALESCE_MS: u64 = 100;
-pub const SUPPRESSION_SECS: u64 = 2;
+/// Window during which watcher echoes of locally-applied remote actions are
+/// ignored. Must stay comfortably above the watcher's orphan `MOVED_FROM`
+/// timeout (2000ms) so moved-to-trash paths do not leak a delayed
+/// `FsEvent::Deleted` after suppression lifts.
+pub const SUPPRESSION_SECS: u64 = 5;
 pub const SEND_QUEUE_DEPTH: usize = 512;
 pub const CLIENT_BROADCAST_DEPTH: usize = 512;
 pub const HASH_THREADS: usize = 4;

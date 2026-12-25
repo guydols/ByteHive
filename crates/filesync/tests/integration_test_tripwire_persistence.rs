@@ -15,6 +15,7 @@ use bytehive_filesync::transport::Connection;
 use bytehive_filesync::tripwire::{
     load_share, HoldDecision, HoldOrigin, MAX_OPEN_HOLDS_PER_DEVICE,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -702,6 +703,197 @@ fn resolution_delivered_only_to_matching_fingerprint() {
     );
     conn_a.shutdown();
     conn_b.shutdown();
+}
+
+#[test]
+fn resolution_before_ack_is_held_until_report_then_delivered() {
+    let dir = tmp_dir("resolve_before_ack");
+    let root = make_share_root(&dir, "root", "s1", MarkerState::Bound);
+    let (id_dir, fp) = make_identity(&dir, "id");
+    let srv = start_server(
+        &dir,
+        vec![share_def("s1", "Docs", &root)],
+        vec![grant("s1", "alice", "editor", "")],
+        |kc| allow_client(kc, &fp, Some("alice")),
+        None,
+    );
+    let conn = live_conn(&srv, &id_dir, "alice");
+    wait_until("peer live", Duration::from_secs(4), || {
+        srv.server.connected_peers("s1") >= 1
+    });
+
+    let sample = vec![PathBuf::from("f0000.txt")];
+    let hold_id = {
+        let handle = srv.server.holds_handle();
+        let mut reg = handle.lock();
+        let rec = reg
+            .register_client_report(
+                "s1",
+                &fp,
+                Some("alice-node".into()),
+                Some("alice".into()),
+                "race-ref",
+                sample.clone(),
+                1,
+                now_ms(),
+            )
+            .unwrap();
+        assert!(!rec.announced, "freshly registered hold is unannounced");
+        rec.hold_id
+    };
+    let resolved = srv
+        .server
+        .resolve_hold("s1", &hold_id, HoldDecision::Confirm)
+        .unwrap();
+    assert!(
+        resolved.is_resolved_undelivered(),
+        "unannounced hold must stay resolved-but-undelivered"
+    );
+    {
+        let handle = srv.server.holds_handle();
+        let reg = handle.lock();
+        let rec = reg.get(&hold_id).expect("hold still registered");
+        assert!(rec.is_resolved_undelivered());
+        assert!(!rec.announced);
+    }
+    assert!(
+        recv_matching(&conn, Duration::from_millis(300), |m| {
+            matches!(m, Message::TripwireResolved { .. })
+        })
+        .is_none(),
+        "unannounced hold must not receive TripwireResolved before TripwireReportAck"
+    );
+
+    conn.send(&Message::TripwireReport {
+        client_ref: "race-ref".into(),
+        count: 1,
+        sample: sample.clone(),
+    })
+    .unwrap();
+    match recv_ack(&conn) {
+        Message::TripwireReportAck {
+            client_ref,
+            hold_id: Some(id),
+            count: 1,
+            reason: None,
+        } => {
+            assert_eq!(client_ref, "race-ref");
+            assert_eq!(id, hold_id);
+        }
+        other => panic!("unexpected ack {other:?}"),
+    }
+    match recv_matching(&conn, Duration::from_secs(4), |m| {
+        matches!(m, Message::TripwireResolved { .. })
+    })
+    .expect("resolution delivered after ack")
+    {
+        Message::TripwireResolved {
+            hold_id: hid,
+            discard,
+            done,
+            ..
+        } => {
+            assert_eq!(hid, hold_id);
+            assert!(!discard);
+            assert!(done);
+        }
+        other => panic!("unexpected resolution {other:?}"),
+    }
+    assert!(srv
+        .server
+        .holds_handle()
+        .lock()
+        .resolved_undelivered("s1", &fp)
+        .is_empty());
+    assert!(srv
+        .server
+        .holds_handle()
+        .lock()
+        .get(&hold_id)
+        .is_none());
+    assert!(load_share(&root, "s1").unwrap().is_empty());
+    conn.shutdown();
+}
+
+#[test]
+fn initial_sync_missed_deletes_are_grouped_by_stamp_and_deleter() {
+    let dir = tmp_dir("grouped_missed_deletes");
+    let root = make_share_root(&dir, "root", "s1", MarkerState::Bound);
+    let (id_dir, fp) = make_identity(&dir, "id");
+    let srv = start_server(
+        &dir,
+        vec![share_def("s1", "Docs", &root)],
+        vec![grant("s1", "alice", "editor", "")],
+        |kc| allow_client(kc, &fp, Some("alice")),
+        None,
+    );
+    let engine = srv.engines["s1"].clone();
+    let stamp_a = now_ms() + 10_000;
+    let stamp_b = stamp_a + 10_000;
+    let batch_a: Vec<(PathBuf, Option<String>, Option<u64>)> = (0..6)
+        .map(|i| (PathBuf::from(format!("a{i}.txt")), None, None))
+        .collect();
+    let batch_b: Vec<(PathBuf, Option<String>, Option<u64>)> = (0..5)
+        .map(|i| (PathBuf::from(format!("b{i}.txt")), None, None))
+        .collect();
+    engine.record_deletes_batch(&batch_a, stamp_a, "srv-a", TombstoneOrigin::Other);
+    engine.record_deletes_batch(&batch_b, stamp_b, "srv-b", TombstoneOrigin::Other);
+
+    let conn = connect(&srv.addr, &id_dir);
+    hello_ok(&conn, "alice");
+    bind(&conn, "Docs", None).unwrap();
+    exchange_ledger(&conn, vec![]);
+    let mut client_manifest = Manifest {
+        files: HashMap::new(),
+        node_id: "alice".into(),
+    };
+    for (p, _, _) in batch_a.iter().chain(batch_b.iter()) {
+        client_manifest
+            .files
+            .insert(p.clone(), file_meta(&p.to_string_lossy(), b"old", 100));
+    }
+    conn.send(&Message::ManifestExchange(client_manifest))
+        .unwrap();
+    let mut frames: Vec<(u64, String, Vec<PathBuf>)> = Vec::new();
+    loop {
+        match recv(&conn) {
+            Message::Delete {
+                paths,
+                deleted_at_ms,
+                deleter,
+            } => {
+                frames.push((deleted_at_ms, deleter, paths));
+            }
+            Message::SyncComplete => break,
+            Message::ManifestExchange(_)
+            | Message::Bundle(_)
+            | Message::LargeFileStart { .. }
+            | Message::LargeFileChunk { .. }
+            | Message::LargeFileEnd { .. }
+            | Message::Rename { .. }
+            | Message::PermissionDenied { .. }
+            | Message::AccessChanged { .. }
+            | Message::TripwireHold { .. }
+            | Message::TripwireResolved { .. } => {}
+            other => panic!("unexpected initial-sync frame: {other:?}"),
+        }
+    }
+    assert_eq!(frames.len(), 2, "deletes must be grouped, got {frames:?}");
+    assert_eq!(frames[0].0, stamp_a);
+    assert_eq!(frames[0].1, "srv-a");
+    assert_eq!(frames[0].2.len(), 6);
+    assert_eq!(frames[1].0, stamp_b);
+    assert_eq!(frames[1].1, "srv-b");
+    assert_eq!(frames[1].2.len(), 5);
+    let all: Vec<PathBuf> = frames
+        .iter()
+        .flat_map(|(_, _, paths)| paths.iter().cloned())
+        .collect();
+    for (p, _, _) in batch_a.iter().chain(batch_b.iter()) {
+        assert!(all.contains(p), "missing pushed delete {p:?}");
+    }
+    conn.send(&Message::SyncComplete).unwrap();
+    conn.shutdown();
 }
 
 #[test]

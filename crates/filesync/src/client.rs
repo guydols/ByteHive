@@ -905,29 +905,7 @@ impl Client {
     }
 
     fn send_tripwire_reports(&self, conn: &Connection) -> io::Result<()> {
-        let reports: Vec<(String, u64, Vec<PathBuf>)> = {
-            let state = self.tripwire.lock();
-            state
-                .holds
-                .iter()
-                .map(|h| {
-                    (
-                        h.client_ref.clone(),
-                        h.count,
-                        tripwire::sample_of(&h.paths),
-                    )
-                })
-                .collect()
-        };
-        for (client_ref, count, sample) in reports {
-            debug!("filesync: sending TripwireReport client_ref={client_ref} count={count}");
-            conn.send(&Message::TripwireReport {
-                client_ref,
-                count,
-                sample,
-            })?;
-        }
-        Ok(())
+        send_hold_reports(&self.tripwire, conn).map(|_| ())
     }
 
     fn merge_held_entries(&self, local: &mut Manifest) {
@@ -2589,6 +2567,38 @@ fn handle_tripwire_report_ack(
     }
 }
 
+/// Snapshot current client-rescan holds and send one `TripwireReport` per hold.
+/// Shared by the handshake report pass, the live periodic retry, and tests.
+fn send_hold_reports(
+    tripwire: &Arc<Mutex<ClientTripwireState>>,
+    conn: &Connection,
+) -> io::Result<usize> {
+    let reports: Vec<(String, u64, Vec<PathBuf>)> = {
+        let state = tripwire.lock();
+        state
+            .holds
+            .iter()
+            .map(|h| {
+                (
+                    h.client_ref.clone(),
+                    h.count,
+                    tripwire::sample_of(&h.paths),
+                )
+            })
+            .collect()
+    };
+    let sent = reports.len();
+    for (client_ref, count, sample) in reports {
+        debug!("filesync: sending TripwireReport client_ref={client_ref} count={count}");
+        conn.send(&Message::TripwireReport {
+            client_ref,
+            count,
+            sample,
+        })?;
+    }
+    Ok(sent)
+}
+
 /// Shared handling for `TripwireResolved` (handshake and live receive paths).
 /// Matches by the server-generated `server_hold_id` if known, falling back to
 /// the client correlation ref/legacy id; unknown ids are ignored gracefully.
@@ -2645,7 +2655,7 @@ fn apply_server_resolved(
             // discards. Even without a local hold record, forget the supplied
             // paths from journal/ledger/held state so a restarted client is
             // not stuck on a resolution it can no longer correlate.
-            {
+            let (no_inbound, no_local_holds) = {
                 let mut state = tripwire.lock();
                 if state
                     .waiting_inbound_hold
@@ -2660,7 +2670,11 @@ fn apply_server_resolved(
                         .retain(|p| !forget.iter().any(|f| p == f || p.starts_with(f)));
                 }
                 state.holds.retain(|h| !h.paths.is_empty());
-            }
+                (
+                    state.waiting_inbound_hold.is_none(),
+                    state.holds.is_empty(),
+                )
+            };
             forget.sort();
             forget.dedup();
             if !forget.is_empty() {
@@ -2675,9 +2689,10 @@ fn apply_server_resolved(
                     &s.status,
                     ClientShareStatus::WaitingAdmin { hold_id: h, .. } if h == hold_id
                 );
-                let stuck_empty_waiting = s.held_paths.is_empty()
-                    && matches!(&s.status, ClientShareStatus::WaitingAdmin { .. });
-                if matches || stuck_empty_waiting {
+                let waiting = matches!(&s.status, ClientShareStatus::WaitingAdmin { .. });
+                let stuck_empty_waiting = s.held_paths.is_empty() && waiting;
+                let stale_waiting = waiting && no_inbound && no_local_holds;
+                if matches || stuck_empty_waiting || stale_waiting {
                     s.status = ClientShareStatus::Online;
                 }
             }
@@ -2688,8 +2703,10 @@ fn apply_server_resolved(
             return;
         }
         // Unknown Confirm: clear any matching stale held state; no path list
-        // is carried on confirm and unrelated holds are untouched.
-        {
+        // is carried on confirm and unrelated holds are untouched. Also clear
+        // obviously stale WaitingAdmin state not backed by any local hold or
+        // inbound hold (a resolution whose notification never arrived).
+        let (no_inbound, no_local_holds) = {
             let mut state = tripwire.lock();
             state.pending_discard.remove(hold_id);
             if state
@@ -2700,14 +2717,20 @@ fn apply_server_resolved(
             {
                 state.waiting_inbound_hold = None;
             }
-        }
+            (
+                state.waiting_inbound_hold.is_none(),
+                state.holds.is_empty(),
+            )
+        };
         {
             let mut s = status.write();
             let matches = matches!(
                 &s.status,
                 ClientShareStatus::WaitingAdmin { hold_id: h, .. } if h == hold_id
             );
-            if matches {
+            let stale_waiting = matches!(&s.status, ClientShareStatus::WaitingAdmin { .. })
+                && (s.held_paths.is_empty() || (no_inbound && no_local_holds));
+            if matches || stale_waiting {
                 s.held_paths.clear();
                 s.status = ClientShareStatus::Online;
             }
@@ -3161,6 +3184,10 @@ fn recv_loop(
     }
 }
 
+/// How often the live send loop retries outstanding client-rescan hold reports
+/// so a missed live resolution is recovered without a restart.
+const HOLD_REPORT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Live send loop (connected phase): captures periodic-rescan differences
 /// into the journal and drains it, one acknowledged chunk at a time.
 /// Watcher capture runs independently in the engine's capture thread.
@@ -3179,6 +3206,7 @@ fn send_loop(
     debug!("filesync send: loop started");
     let mut rescan = PendingChanges::new();
     let mut drain_count = 0u64;
+    let mut last_hold_report = Instant::now();
 
     loop {
         match shutdown.recv_timeout(Duration::from_millis(DEBOUNCE_MS)) {
@@ -3190,6 +3218,21 @@ fn send_loop(
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {}
+        }
+
+        // Periodically re-announce outstanding client-rescan holds. The server
+        // dedups active holds and replays resolved-undelivered ones, so this is
+        // an automatic recovery path when a live resolution was missed.
+        if last_hold_report.elapsed() >= HOLD_REPORT_RETRY_INTERVAL {
+            last_hold_report = Instant::now();
+            match send_hold_reports(&tripwire, &conn) {
+                Ok(0) => {}
+                Ok(n) => debug!("filesync send: re-sent {n} TripwireReport(s)"),
+                Err(e) => {
+                    warn!("filesync send: periodic TripwireReport failed: {e}");
+                    break;
+                }
+            }
         }
 
         // Heartbeat tick: sends Ping when idle, breaks the loop on timeout so
