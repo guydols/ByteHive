@@ -611,7 +611,8 @@ impl FileBrowserApp {
         if !store.has_users() {
             return;
         }
-        let snapshot = self.shares.read().clone();
+        let mut guard = self.shares.write();
+        let snapshot = guard.clone();
         let mut tokens: Vec<String> = snapshot.keys().cloned().collect();
         tokens.sort();
         let mut next: HashMap<String, PublicLink> = HashMap::with_capacity(snapshot.len());
@@ -681,15 +682,15 @@ impl FileBrowserApp {
         if !changed {
             return;
         }
-        *self.shares.write() = next;
-        let snapshot = self.shares.read().clone();
-        if let Err(e) = self.persist_links(&snapshot) {
+        if let Err(e) = self.persist_links(&next) {
             log::error!(
                 "filebrowser: failed to persist reconciled public links: {}",
                 e
             );
             // Keep the reconciled in-memory state even when persistence fails.
         }
+        *guard = next;
+        drop(guard);
     }
 
     fn handle_core_user_deleted(&self, msg: &Arc<BusMessage>) {
@@ -708,7 +709,8 @@ impl FileBrowserApp {
         if user_id.is_none() && username.is_none() {
             return;
         }
-        let current = self.shares.read().clone();
+        let mut guard = self.shares.write();
+        let current = guard.clone();
         let mut next = HashMap::with_capacity(current.len());
         let mut removed: Vec<(String, PublicLink)> = Vec::new();
         for (token, link) in current {
@@ -743,7 +745,14 @@ impl FileBrowserApp {
         if removed.is_empty() {
             return;
         }
-        *self.shares.write() = next;
+        if let Err(e) = self.persist_links(&next) {
+            log::error!(
+                "filebrowser: failed to persist public links after user deletion: {}",
+                e
+            );
+        }
+        *guard = next;
+        drop(guard);
         for (token, link) in &removed {
             let tp = crate::share::token_prefix(token);
             self.audit(
@@ -762,13 +771,6 @@ impl FileBrowserApp {
                 ),
             );
         }
-        let snapshot = self.shares.read().clone();
-        if let Err(e) = self.persist_links(&snapshot) {
-            log::error!(
-                "filebrowser: failed to persist public links after user deletion: {}",
-                e
-            );
-        }
     }
 
     fn handle_core_user_created(&self, msg: &Arc<BusMessage>) {
@@ -782,7 +784,8 @@ impl FileBrowserApp {
             return;
         };
         let label_id = format!("{LABEL_CREATOR_PREFIX}{username}");
-        let current = self.shares.read().clone();
+        let mut guard = self.shares.write();
+        let current = guard.clone();
         let mut next = HashMap::with_capacity(current.len());
         let mut removed: Vec<(String, PublicLink)> = Vec::new();
         for (token, link) in current {
@@ -795,7 +798,14 @@ impl FileBrowserApp {
         if removed.is_empty() {
             return;
         }
-        *self.shares.write() = next;
+        if let Err(e) = self.persist_links(&next) {
+            log::error!(
+                "filebrowser: failed to persist public links after user creation: {}",
+                e
+            );
+        }
+        *guard = next;
+        drop(guard);
         for (token, link) in &removed {
             let tp = crate::share::token_prefix(token);
             self.audit(
@@ -812,13 +822,6 @@ impl FileBrowserApp {
                     "security.share.revoked actor=system reason=label_creator_shadowed token_prefix={} share_id={} prefix={} path={}",
                     tp, link.share_id, link.prefix, link.path
                 ),
-            );
-        }
-        let snapshot = self.shares.read().clone();
-        if let Err(e) = self.persist_links(&snapshot) {
-            log::error!(
-                "filebrowser: failed to persist public links after user creation: {}",
-                e
             );
         }
     }
@@ -884,29 +887,23 @@ impl FileBrowserApp {
         if paths.is_empty() {
             return;
         }
-        let (removed, snapshot) = {
+        let (removed, persist_err) = {
             let mut guard = self.shares.write();
             let removed = revoke_links_under(&mut guard, &share_id, &paths);
-            let snapshot = if removed.is_empty() {
-                None
-            } else {
-                Some(guard.clone())
-            };
-            (removed, snapshot)
-        };
-        if removed.is_empty() {
-            return;
-        }
-        if let Some(snapshot) = snapshot {
-            if let Err(e) = self.persist_links(&snapshot) {
-                log::error!(
-                    "filebrowser: failed to persist public links after {} share_id={} paths={:?}: {}",
-                    msg.topic,
-                    share_id,
-                    paths,
-                    e
-                );
+            if removed.is_empty() {
+                return;
             }
+            let persist_err = self.persist_links(&guard).err();
+            (removed, persist_err)
+        };
+        if let Some(e) = persist_err {
+            log::error!(
+                "filebrowser: failed to persist public links after {} share_id={} paths={:?}: {}",
+                msg.topic,
+                share_id,
+                paths,
+                e
+            );
         }
         let prefixes: Vec<String> = removed
             .iter()
@@ -949,30 +946,24 @@ impl FileBrowserApp {
         ) else {
             return;
         };
-        let (changed, snapshot) = {
+        let (changed, persist_err) = {
             let mut guard = self.shares.write();
             let changed = transform_links_for_rename(&mut guard, &share_id, &from, &to);
-            let snapshot = if changed.is_empty() {
-                None
-            } else {
-                Some(guard.clone())
-            };
-            (changed, snapshot)
-        };
-        if changed.is_empty() {
-            return;
-        }
-        if let Some(snapshot) = snapshot {
-            if let Err(e) = self.persist_links(&snapshot) {
-                log::error!(
-                    "filebrowser: failed to persist public links after {} share_id={} from={} to={}: {}",
-                    msg.topic,
-                    share_id,
-                    from,
-                    to,
-                    e
-                );
+            if changed.is_empty() {
+                return;
             }
+            let persist_err = self.persist_links(&guard).err();
+            (changed, persist_err)
+        };
+        if let Some(e) = persist_err {
+            log::error!(
+                "filebrowser: failed to persist public links after {} share_id={} from={} to={}: {}",
+                msg.topic,
+                share_id,
+                from,
+                to,
+                e
+            );
         }
         let prefixes: Vec<String> = changed
             .iter()
