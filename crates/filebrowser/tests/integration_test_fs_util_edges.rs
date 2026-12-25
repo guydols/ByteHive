@@ -21,6 +21,15 @@ fn zip_names(body: &[u8]) -> Vec<String> {
         .collect()
 }
 
+fn body_bytes(resp: bytehive_core::HttpResponse) -> Vec<u8> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(resp.collect_body(256 * 1024 * 1024))
+        .unwrap()
+}
+
 fn chmod(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
@@ -415,7 +424,18 @@ fn zip_directory_nested_entries_skip_internal_and_symlinks() {
     let resp = zip_directory(&dir, "zdir");
     assert_eq!(resp.status, 200);
     assert_eq!(resp.content_type, "application/zip");
-    let names = zip_names(&resp.body);
+    let declared_len: u64 = resp
+        .headers
+        .get("content-length")
+        .expect("zip content-length header")
+        .parse()
+        .unwrap();
+    assert!(declared_len > 0);
+    assert_eq!(resp.headers.get("x-content-type-options").map(String::as_str), Some("nosniff"));
+    assert_eq!(resp.headers.get("content-security-policy").map(String::as_str), Some("sandbox"));
+    let body = body_bytes(resp);
+    assert_eq!(body.len() as u64, declared_len);
+    let names = zip_names(&body);
     for expected in ["sub/", "sub/inner.txt", "image.png", "IMG.PNG", "README"] {
         assert!(names.iter().any(|n| n == expected), "missing {expected}: {names:?}");
     }
@@ -431,7 +451,8 @@ fn zip_directory_filtered_with_unrelated_filter_root() {
     fs::create_dir_all(&other).unwrap();
     let resp = zip_directory_filtered(&dir, "zdir", &other, &|_| true);
     assert_eq!(resp.status, 200);
-    let names = zip_names(&resp.body);
+    let body = body_bytes(resp);
+    let names = zip_names(&body);
     assert!(names.iter().any(|n| n == "a.txt"));
 }
 
@@ -553,7 +574,8 @@ fn zip_paths_nested_dirs_files_skip_internal_and_symlink() {
         .get("content-disposition")
         .unwrap()
         .contains("multi-download.zip"));
-    let names = zip_names(&resp.body);
+    let body = body_bytes(resp);
+    let names = zip_names(&body);
     for expected in [
         "a.txt",
         "dir/",
@@ -574,7 +596,8 @@ fn zip_paths_filtered_skips_disallowed_top_level() {
     write_file(&tmp.path().join("a.txt"), b"a");
     let resp = zip_paths_filtered(tmp.path(), &["a.txt".into()], &|_| false).unwrap();
     assert_eq!(resp.status, 200);
-    assert!(zip_names(&resp.body).is_empty());
+    let body = body_bytes(resp);
+    assert!(zip_names(&body).is_empty());
 }
 
 #[test]
@@ -618,4 +641,110 @@ fn cache_key_ignores_non_normal_components() {
     );
     assert_eq!(extension("x.TXT"), "TXT");
     assert_eq!(extension("noext"), "");
+}
+
+#[test]
+fn search_dir_filtered_filters_before_limit_and_reports_truncation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    write_file(&root.join("a_hidden.txt"), b"hidden");
+    write_file(&root.join("b_allowed.txt"), b"a");
+    write_file(&root.join("c_allowed.txt"), b"b");
+    let allow = |p: &Path| p != Path::new("a_hidden.txt");
+
+    let mut results = Vec::new();
+    let truncated = search_dir_filtered(&root, &root, "txt", 1, &mut results, &allow);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["name"], "b_allowed.txt");
+    assert!(truncated, "second allowed match is beyond the limit");
+
+    let mut results = Vec::new();
+    let truncated = search_dir_filtered(&root, &root, "txt", 2, &mut results, &allow);
+    assert_eq!(results.len(), 2);
+    assert!(!truncated, "hidden extra match must not mark truncated");
+
+    let mut results = Vec::new();
+    let truncated = search_dir_filtered(&root, &root, "txt", 0, &mut results, &allow);
+    assert!(results.is_empty());
+    assert!(truncated);
+
+    let mut results = Vec::new();
+    let truncated = search_dir_filtered(&root, &root, "txt", 1, &mut results, &|_| false);
+    assert!(results.is_empty());
+    assert!(!truncated);
+}
+
+#[test]
+fn copy_rel_large_file_and_tree_preserves_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let data: Vec<u8> = (0..(256 * 1024 + 19)).map(|i| (i % 241) as u8).collect();
+    write_file(&root.join("big.bin"), &data);
+    let safe = SafeRoot::open(&root).unwrap();
+
+    copy_rel(
+        &safe,
+        &RelPath::parse("big.bin").unwrap(),
+        &RelPath::parse("deep/copied.bin").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(root.join("deep/copied.bin")).unwrap(), data);
+
+    write_file(&root.join("tree/sub/child.bin"), &data);
+    copy_rel(
+        &safe,
+        &RelPath::parse("tree").unwrap(),
+        &RelPath::parse("tree_copy").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fs::read(root.join("tree_copy/sub/child.bin")).unwrap(), data);
+}
+
+#[test]
+fn zip_filtered_pre_scan_ignores_hidden_huge_and_many_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("zdir");
+    write_file(&dir.join("visible.txt"), b"visible");
+    write_file(&dir.join("hidden/secret.txt"), b"secret");
+    let huge = File::create(dir.join("hidden/huge.bin")).unwrap();
+    huge.set_len(MAX_ZIP_UNCOMPRESSED_BYTES + 1).unwrap();
+    fs::create_dir_all(dir.join("hidden/many")).unwrap();
+    for i in 0..(MAX_ZIP_FILE_COUNT + 1) {
+        File::create(dir.join(format!("hidden/many/f{i}"))).unwrap();
+    }
+    let allow = |p: &Path| {
+        !p.to_string_lossy()
+            .split('/')
+            .any(|c| c == "hidden")
+    };
+
+    let resp = zip_directory_filtered(&dir, "zdir", tmp.path(), &allow);
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let names = zip_names(&body_bytes(resp));
+    assert!(names.iter().any(|n| n == "visible.txt"), "names: {names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("hidden") || n.contains("secret") || n.contains("huge")),
+        "leaked hidden entries: {names:?}"
+    );
+
+    let resp = zip_paths_filtered(
+        tmp.path(),
+        &["zdir".to_string()],
+        &allow,
+    )
+    .unwrap();
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let names = zip_names(&body_bytes(resp));
+    assert!(
+        names.iter().any(|n| n == "zdir/visible.txt"),
+        "names: {names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("hidden") || n.contains("secret") || n.contains("huge")),
+        "leaked hidden entries: {names:?}"
+    );
 }

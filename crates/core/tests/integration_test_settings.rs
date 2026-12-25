@@ -1,7 +1,7 @@
 use bytehive_core::config::FrameworkSection;
 use bytehive_core::settings::{SettingsError, SettingsStore, UserSettings, UserSettingsPatch};
 use bytehive_core::{
-    ApiServer, AppRegistry, Auth, FrameworkConfig, MessageBus, ShareStore, UserEntry, UserStore,
+    ApiServer, AppRegistry, FrameworkConfig, MessageBus, ShareStore, UserEntry, UserStore,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -219,8 +219,6 @@ impl TestServer {
         let config = Arc::new(FrameworkConfig {
             framework: FrameworkSection {
                 http_addr: "127.0.0.1:0".into(),
-                http_token: String::new(),
-                web_root: String::new(),
                 log_level: "debug".into(),
             },
             users: vec![],
@@ -239,6 +237,7 @@ impl TestServer {
                 username: "bob".into(),
                 password_hash: UserStore::hash_password("bobpass123"),
                 display_name: "Bob".into(),
+                id: String::new(),
             })
             .unwrap();
         users.add_member_to_group("user", "bob").unwrap();
@@ -258,10 +257,8 @@ impl TestServer {
             addr.clone(),
             registry,
             bus,
-            Arc::new(Auth::new("")),
             Arc::clone(&users),
             shares,
-            "",
         );
         let handle = server.start_with_listener(listener).unwrap();
         (

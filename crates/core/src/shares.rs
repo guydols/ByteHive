@@ -121,6 +121,15 @@ pub struct CascadeReport {
     pub shares_reowned: usize,
 }
 
+/// Result of prefix rename/revoke grant maintenance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct GrantChangeReport {
+    /// Number of source grants rewritten (including grants later merged).
+    pub moved: usize,
+    /// Number of rewritten grants folded into an existing grant collision.
+    pub merged: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ShareState {
     shares: Vec<ShareDef>,
@@ -202,6 +211,42 @@ pub fn normalize_prefix(prefix: &str) -> Result<String, String> {
 
 fn parse_role(raw: &str) -> Role {
     Role::from_str(raw).unwrap_or(Role::None)
+}
+
+fn prefix_matches_or_descendant(prefix: &str, base: &str) -> bool {
+    if base.is_empty() {
+        return true;
+    }
+    prefix == base
+        || prefix
+            .strip_prefix(base)
+            .map(|rest| rest.starts_with('/'))
+            .unwrap_or(false)
+}
+
+fn rewrite_prefix(prefix: &str, from: &str, to: &str) -> String {
+    if from.is_empty() {
+        if to.is_empty() || prefix.is_empty() {
+            return if to.is_empty() {
+                prefix.to_string()
+            } else {
+                to.to_string()
+            };
+        }
+        return format!("{to}/{prefix}");
+    }
+    if prefix == from {
+        return to.to_string();
+    }
+    let suffix = prefix.strip_prefix(from).unwrap_or(prefix);
+    let suffix = suffix.strip_prefix('/').unwrap_or(suffix);
+    if suffix.is_empty() {
+        to.to_string()
+    } else if to.is_empty() {
+        suffix.to_string()
+    } else {
+        format!("{to}/{suffix}")
+    }
 }
 
 fn normalize_principal_type(raw: &str) -> String {
@@ -1064,6 +1109,130 @@ impl ShareStore {
             )));
         };
         let removed = next.grants.remove(idx);
+        self.persist_state(&next)?;
+        *guard = next;
+        Ok(removed)
+    }
+
+    /// Rewrite every grant on `share_id` whose normalized prefix equals
+    /// `from` or is a descendant of `from` so it sits under `to` instead.
+    /// Collisions with an existing grant for the same principal + new prefix
+    /// are merged keeping the stronger role. Persists once; in-memory state
+    /// is unchanged if persistence fails.
+    pub fn rename_prefixes(
+        &self,
+        share_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<GrantChangeReport, ShareError> {
+        let share_id = share_id.trim();
+        let from_norm = normalize_prefix(from).map_err(ShareError::Invalid)?;
+        let to_norm = normalize_prefix(to).map_err(ShareError::Invalid)?;
+        let mut guard = self.state.write();
+        if !guard.shares.iter().any(|s| s.id == share_id) {
+            return Err(ShareError::NotFound(format!("share '{share_id}'")));
+        }
+        if from_norm == to_norm {
+            return Ok(GrantChangeReport::default());
+        }
+
+        let mut retained: Vec<GrantDef> = Vec::with_capacity(guard.grants.len());
+        let mut moved_plan: Vec<(GrantDef, String)> = Vec::new();
+        for g in &guard.grants {
+            if g.share_id == share_id {
+                if let Ok(prefix) = normalize_prefix(&g.prefix) {
+                    if prefix_matches_or_descendant(&prefix, &from_norm) {
+                        let new_prefix = rewrite_prefix(&prefix, &from_norm, &to_norm);
+                        let mut moved = g.clone();
+                        moved.prefix = new_prefix.clone();
+                        moved_plan.push((moved, new_prefix));
+                        continue;
+                    }
+                }
+            }
+            retained.push(g.clone());
+        }
+        if moved_plan.is_empty() {
+            return Ok(GrantChangeReport::default());
+        }
+
+        let mut report = GrantChangeReport::default();
+        let mut final_grants = retained;
+        for (mut moved, new_prefix) in moved_plan {
+            report.moved += 1;
+            let pt = normalize_principal_type(&moved.principal_type);
+            let principal = moved.principal.trim().to_string();
+            let existing_pos = final_grants.iter().position(|g| {
+                g.share_id == share_id
+                    && normalize_principal_type(&g.principal_type) == pt
+                    && g.principal.trim() == principal
+                    && normalize_prefix(&g.prefix).ok().as_deref()
+                        == Some(new_prefix.as_str())
+            });
+            if let Some(pos) = existing_pos {
+                let existing_role =
+                    Role::from_str(&final_grants[pos].role).unwrap_or(Role::None);
+                let moved_role = Role::from_str(&moved.role).unwrap_or(Role::None);
+                final_grants[pos].role = existing_role.max(moved_role).as_str().to_string();
+                report.merged += 1;
+            } else {
+                moved.prefix = new_prefix;
+                final_grants.push(moved);
+            }
+        }
+
+        let mut next = guard.clone();
+        next.grants = final_grants;
+        self.persist_state(&next)?;
+        *guard = next;
+        Ok(report)
+    }
+
+    /// Remove grants on `share_id` whose normalized prefix equals or is a
+    /// descendant of any normalized entry in `prefixes`. Returns the number
+    /// removed; persists once if anything changed.
+    pub fn revoke_prefixes(
+        &self,
+        share_id: &str,
+        prefixes: &[String],
+    ) -> Result<usize, ShareError> {
+        let share_id = share_id.trim();
+        let mut normalized = Vec::with_capacity(prefixes.len());
+        for prefix in prefixes {
+            normalized.push(normalize_prefix(prefix).map_err(ShareError::Invalid)?);
+        }
+        let mut guard = self.state.write();
+        if !guard.shares.iter().any(|s| s.id == share_id) {
+            return Err(ShareError::NotFound(format!("share '{share_id}'")));
+        }
+        if normalized.is_empty() {
+            return Ok(0);
+        }
+
+        let mut kept = Vec::with_capacity(guard.grants.len());
+        let mut removed = 0usize;
+        for g in &guard.grants {
+            let drop = if g.share_id == share_id {
+                match normalize_prefix(&g.prefix) {
+                    Ok(prefix) => normalized
+                        .iter()
+                        .any(|base| prefix_matches_or_descendant(&prefix, base)),
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            if drop {
+                removed += 1;
+            } else {
+                kept.push(g.clone());
+            }
+        }
+        if removed == 0 {
+            return Ok(0);
+        }
+        let mut next = guard.clone();
+        next.grants = kept;
         self.persist_state(&next)?;
         *guard = next;
         Ok(removed)

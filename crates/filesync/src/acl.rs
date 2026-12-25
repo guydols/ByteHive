@@ -9,7 +9,7 @@ use crate::protocol::*;
 use crate::sync_engine::SyncEngine;
 use bytehive_core::safefs::{EntryKind, RelPath, SafeRoot};
 use bytehive_core::shares::{Role, ShareStore};
-use bytehive_core::users::AuthContext;
+use bytehive_core::users::{AuthContext, UserStore};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,6 +17,9 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct AccessView {
     pub store: Arc<ShareStore>,
+    /// Live user store used by [`AccessView::refresh`] to reload group
+    /// memberships (kept in sync with membership/grant events).
+    pub users: Arc<UserStore>,
     pub auth: AuthContext,
     pub share_id: String,
     /// Effective regions snapshot (`prefix -> role`), longest prefix first.
@@ -24,19 +27,41 @@ pub struct AccessView {
 }
 
 impl AccessView {
+    /// Legacy convenience constructor without a live user store (tests/tools).
     pub fn new(store: Arc<ShareStore>, auth: AuthContext, share_id: impl Into<String>) -> Self {
+        Self::new_with_users(store, UserStore::empty(), auth, share_id)
+    }
+
+    pub fn new_with_users(
+        store: Arc<ShareStore>,
+        users: Arc<UserStore>,
+        auth: AuthContext,
+        share_id: impl Into<String>,
+    ) -> Self {
         let share_id = share_id.into();
         let regions = store.regions_for(&auth, &share_id);
         Self {
             store,
+            users,
             auth,
             share_id,
             regions,
         }
     }
 
-    /// Recompute the region snapshot from the live `ShareStore`.
+    /// Reload the bound user's current groups from the `UserStore`, then
+    /// recompute the region snapshot from the live `ShareStore`.
     pub fn refresh(&mut self) -> Vec<(String, Role)> {
+        let mut groups = self.users.groups_for_user(&self.auth.username);
+        if self.auth.username == "admin" {
+            if !groups.iter().any(|g| g == "admin") {
+                groups.push("admin".into());
+            }
+            if !groups.iter().any(|g| g == "user") {
+                groups.push("user".into());
+            }
+        }
+        self.auth.groups = groups;
         self.regions = self.store.regions_for(&self.auth, &self.share_id);
         self.regions.clone()
     }

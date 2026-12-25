@@ -319,7 +319,23 @@ fn client_request_updates_pending_and_preserves_allowed_rejected() {
     assert_eq!(r.status, 200);
     assert_eq!(body_json(&r)["requested_user"], "alice");
 
-    // Update pending requested_user as bob; existing node_id is preserved.
+    // Original requester repeating the request is allowed (no change).
+    let r = fx
+        .app
+        .handle_http(&req(
+            "POST",
+            "/client-requests",
+            &body(fp_pending, "ignored-node"),
+            alice(),
+        ))
+        .unwrap();
+    assert_eq!(r.status, 200);
+    let v = body_json(&r);
+    assert_eq!(v["status"], "pending");
+    assert_eq!(v["requested_user"], "alice");
+
+    // Another signed-in user who knows the fingerprint is rejected and the
+    // pending record stays untouched.
     let r = fx
         .app
         .handle_http(&req(
@@ -329,15 +345,33 @@ fn client_request_updates_pending_and_preserves_allowed_rejected() {
             bob(),
         ))
         .unwrap();
-    assert_eq!(r.status, 200);
-    let v = body_json(&r);
-    assert_eq!(v["status"], "pending");
-    assert_eq!(v["requested_user"], "bob");
+    assert_eq!(r.status, 403);
     let c = KnownClients::load_from_config(&fx.cfg)
         .get(fp_pending)
         .unwrap()
         .clone();
-    assert_eq!(c.requested_user.as_deref(), Some("bob"));
+    assert_eq!(c.requested_user.as_deref(), Some("alice"));
+    assert_eq!(c.node_id, "node-p");
+
+    // Admin may update the pending request.
+    let r = fx
+        .app
+        .handle_http(&req(
+            "POST",
+            "/client-requests",
+            &body(fp_pending, "ignored-node"),
+            admin(),
+        ))
+        .unwrap();
+    assert_eq!(r.status, 200);
+    let v = body_json(&r);
+    assert_eq!(v["status"], "pending");
+    assert_eq!(v["requested_user"], "admin");
+    let c = KnownClients::load_from_config(&fx.cfg)
+        .get(fp_pending)
+        .unwrap()
+        .clone();
+    assert_eq!(c.requested_user.as_deref(), Some("admin"));
     assert_eq!(c.node_id, "node-p");
 
     // Allowed client: unchanged, returns current status.
@@ -446,19 +480,36 @@ fn known_client_events_use_canonical_topics_and_payloads() {
     assert_eq!(r.status, 200);
     assert!(drain(&rx).is_empty());
 
-    // 3. Changing requested_user emits pending again with the new actor.
+    // 3. Another signed-in user cannot change the pending request: rejected,
+    //    record untouched, no event.
     let r = fx
         .app
         .handle_http(&req("POST", "/client-requests", &body, bob()))
+        .unwrap();
+    assert_eq!(r.status, 403);
+    assert!(drain(&rx).is_empty(), "rejected overwrite must not emit an event");
+    assert_eq!(
+        KnownClients::load_from_config(&fx.cfg)
+            .get(FP)
+            .unwrap()
+            .requested_user
+            .as_deref(),
+        Some("alice")
+    );
+
+    // 4. Admin may change requested_user; emits pending with the admin actor.
+    let r = fx
+        .app
+        .handle_http(&req("POST", "/client-requests", &body, admin()))
         .unwrap();
     assert_eq!(r.status, 200);
     let events = drain(&rx);
     assert_eq!(events.len(), 1, "events: {events:?}");
     assert_eq!(events[0].topic, "security.known_client.pending");
-    assert_eq!(events[0].payload["requested_user"], "bob");
-    assert_eq!(events[0].payload["actor"], "bob");
+    assert_eq!(events[0].payload["requested_user"], "admin");
+    assert_eq!(events[0].payload["actor"], "admin");
 
-    // 4. Approve (omitted bound_user defaults to requested_user) emits approved.
+    // 5. Approve (omitted bound_user defaults to requested_user) emits approved.
     let approve_path = format!("/known-clients/{FP}/approve");
     let r = fx
         .app
@@ -472,8 +523,8 @@ fn known_client_events_use_canonical_topics_and_payloads() {
     assert_eq!(ev.topic, "security.known_client.approved");
     assert_eq!(ev.payload["fingerprint"], FP);
     assert_eq!(ev.payload["node_id"], "node-evt");
-    assert_eq!(ev.payload["bound_user"], "bob");
-    assert_eq!(ev.payload["requested_user"], "bob");
+    assert_eq!(ev.payload["bound_user"], "admin");
+    assert_eq!(ev.payload["requested_user"], "admin");
     assert_eq!(ev.payload["actor"], "admin");
 
     // 5. Label change emits updated.

@@ -1,3 +1,4 @@
+use crate::ledger::DELETION_LEDGER_TTL_MS;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -11,6 +12,14 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+
+/// Maximum number of `Pending` client entries kept. When a new pending entry
+/// would exceed this cap, the oldest pending entry (by `last_seen_ms`, then
+/// `first_seen_ms`) is evicted; allowed/rejected history is not counted.
+pub const MAX_PENDING_CLIENTS: usize = 100;
+/// Pending client entries older than this (since `last_seen_ms`) expire and
+/// are pruned on load, upsert and list.
+pub const PENDING_CLIENT_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +58,27 @@ pub struct KnownClient {
     /// (set through the authenticated client-request endpoint).
     #[serde(default)]
     pub requested_user: Option<String>,
+    /// Wall-clock time (ms) of the last completed initial sync. Zero on legacy
+    /// records or clients that have never completed a sync.
+    #[serde(default)]
+    pub last_sync_ms: u64,
+    /// Sticky flag set when a returning device is older than the deletion
+    /// ledger retention (or was already flagged) and must await admin approval.
+    #[serde(default)]
+    pub resync_required: bool,
+    /// One-shot admin approval timestamp; consumed only when a sync completes.
+    #[serde(default)]
+    pub resync_approved_ms: Option<u64>,
+}
+
+impl KnownClient {
+    /// Effective last successful sync timestamp: `last_sync_ms`.
+    /// Legacy allowed records are migrated once at load time
+    /// (`last_sync_ms = last_seen_ms`) so later handshakes that refresh
+    /// `last_seen_ms` cannot keep an unsynced legacy device forever fresh.
+    pub fn effective_last_sync_ms(&self) -> u64 {
+        self.last_sync_ms
+    }
 }
 
 /// Validate an optional `bound_user` value: trim, reject control/bidi chars,
@@ -221,10 +251,65 @@ impl KnownClients {
             Vec::new()
         };
 
-        Self {
+        let mut this = Self {
             config_path,
             clients,
             auto_approve,
+        };
+        let now = now_ms();
+        let mut dirty = this.prune_expired_pending(now) > 0;
+        // One-time migration for legacy allowed records that predate
+        // `last_sync_ms`: freeze their stable sync baseline at the loaded
+        // `last_seen_ms` so later handshakes (which keep refreshing
+        // `last_seen_ms`) cannot mask a device that never completes a sync.
+        let mut migrated = 0usize;
+        for c in &mut this.clients {
+            if c.status == ClientStatus::Allowed && c.last_sync_ms == 0 && c.last_seen_ms > 0 {
+                c.last_sync_ms = c.last_seen_ms;
+                migrated += 1;
+            }
+        }
+        if migrated > 0 {
+            log::info!(
+                "filesync: migrated last_sync_ms baseline for {migrated} legacy allowed client(s)"
+            );
+            dirty = true;
+        }
+        if dirty {
+            this.save();
+        }
+        this
+    }
+
+    /// Remove pending entries whose `last_seen_ms` is older than
+    /// [`PENDING_CLIENT_TTL_MS`]. Returns the number removed.
+    fn prune_expired_pending(&mut self, now: u64) -> usize {
+        let before = self.clients.len();
+        self.clients.retain(|c| {
+            c.status != ClientStatus::Pending
+                || now.saturating_sub(c.last_seen_ms) <= PENDING_CLIENT_TTL_MS
+        });
+        before - self.clients.len()
+    }
+
+    /// Evict the oldest pending entry when at [`MAX_PENDING_CLIENTS`].
+    fn make_pending_room(&mut self) {
+        if self.pending_count() < MAX_PENDING_CLIENTS {
+            return;
+        }
+        let oldest = self
+            .clients
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.status == ClientStatus::Pending)
+            .min_by_key(|(i, c)| (c.last_seen_ms, c.first_seen_ms, *i))
+            .map(|(i, _)| i);
+        if let Some(idx) = oldest {
+            let evicted = self.clients.remove(idx);
+            log::warn!(
+                "filesync: pending client cap ({MAX_PENDING_CLIENTS}) reached — evicting oldest pending client fp={}…",
+                &evicted.fingerprint[..16.min(evicted.fingerprint.len())]
+            );
         }
     }
 
@@ -235,8 +320,11 @@ impl KnownClients {
             .map(|c| c.status.clone())
     }
 
-    pub fn list(&self) -> &[KnownClient] {
-        &self.clients
+    pub fn list(&mut self) -> Vec<KnownClient> {
+        if self.prune_expired_pending(now_ms()) > 0 {
+            self.save();
+        }
+        self.clients.clone()
     }
 
     pub fn get(&self, fingerprint: &str) -> Option<&KnownClient> {
@@ -250,8 +338,94 @@ impl KnownClients {
             .count()
     }
 
+    /// True for test/benchmark permissive stores (`auto_approve`).
+    pub fn is_permissive(&self) -> bool {
+        self.auto_approve
+    }
+
+    /// Effective last successful sync timestamp for a known client.
+    pub fn effective_last_sync_ms(&self, fingerprint: &str) -> Option<u64> {
+        self.get(fingerprint).map(|c| c.effective_last_sync_ms())
+    }
+
+    /// True when an existing allowed device must await administrator resync
+    /// approval before syncing: flagged (`resync_required`) or stale beyond the
+    /// deletion-ledger retention, with no active one-shot approval. Pending /
+    /// rejected / unknown clients and records with no timestamp are not gated;
+    /// permissive auto-approve stores are never gated.
+    pub fn needs_resync(&self, fingerprint: &str, now_ms: u64) -> bool {
+        if self.auto_approve {
+            return false;
+        }
+        let Some(c) = self.get(fingerprint) else {
+            return false;
+        };
+        if c.status != ClientStatus::Allowed {
+            return false;
+        }
+        if c.resync_approved_ms.is_some() {
+            return false;
+        }
+        let effective = c.last_sync_ms;
+        if effective == 0 {
+            return false;
+        }
+        c.resync_required
+            || now_ms.saturating_sub(effective) > DELETION_LEDGER_TTL_MS
+    }
+
+    /// Persistently flag a known client as requiring resync approval. Returns
+    /// true only when the flag changed from false to true.
+    pub fn mark_resync_required(&mut self, fingerprint: &str) -> bool {
+        let changed = match self.clients.iter_mut().find(|c| c.fingerprint == fingerprint) {
+            Some(c) if !c.resync_required => {
+                c.resync_required = true;
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.save();
+        }
+        changed
+    }
+
+    /// Grant a one-shot resync approval for a known client. Returns false for
+    /// an unknown fingerprint.
+    pub fn approve_resync(&mut self, fingerprint: &str, now_ms: u64) -> bool {
+        let Some(c) = self
+            .clients
+            .iter_mut()
+            .find(|c| c.fingerprint == fingerprint)
+        else {
+            return false;
+        };
+        c.resync_approved_ms = Some(now_ms);
+        c.resync_required = false;
+        self.save();
+        true
+    }
+
+    /// Record a successful initial sync: update `last_sync_ms` and consume any
+    /// one-shot resync approval. Returns false for an unknown fingerprint.
+    pub fn mark_synced(&mut self, fingerprint: &str, now_ms: u64) -> bool {
+        let Some(c) = self
+            .clients
+            .iter_mut()
+            .find(|c| c.fingerprint == fingerprint)
+        else {
+            return false;
+        };
+        c.last_sync_ms = now_ms;
+        c.resync_required = false;
+        c.resync_approved_ms = None;
+        self.save();
+        true
+    }
+
     pub fn upsert_pending(&mut self, node_id: &str, fingerprint: &str, addr: &str) -> bool {
         let now = now_ms();
+        let pruned = self.prune_expired_pending(now);
         if let Some(c) = self
             .clients
             .iter_mut()
@@ -264,12 +438,14 @@ impl KnownClients {
             if !addr.is_empty() {
                 c.addr = addr.to_string();
             }
+            let _ = pruned;
             self.save();
             false
         } else {
             let status = if self.auto_approve {
                 ClientStatus::Allowed
             } else {
+                self.make_pending_room();
                 ClientStatus::Pending
             };
             // Permissive mode is a test/benchmark helper: auto-approved clients
@@ -289,6 +465,9 @@ impl KnownClients {
                 last_seen_ms: now,
                 bound_user,
                 requested_user: None,
+                last_sync_ms: 0,
+                resync_required: false,
+                resync_approved_ms: None,
             });
             self.save();
             true
@@ -323,10 +502,15 @@ impl KnownClients {
         fingerprint: &str,
         requested_user: Option<String>,
     ) -> bool {
+        let now = now_ms();
+        let pruned = self.prune_expired_pending(now);
         if self.clients.iter().any(|c| c.fingerprint == fingerprint) {
+            if pruned > 0 {
+                self.save();
+            }
             return false;
         }
-        let now = now_ms();
+        self.make_pending_room();
         self.clients.push(KnownClient {
             node_id: node_id.to_string(),
             fingerprint: fingerprint.to_string(),
@@ -337,6 +521,9 @@ impl KnownClients {
             last_seen_ms: now,
             bound_user: None,
             requested_user: normalize_optional_user(requested_user),
+            last_sync_ms: 0,
+            resync_required: false,
+            resync_approved_ms: None,
         });
         self.save();
         true

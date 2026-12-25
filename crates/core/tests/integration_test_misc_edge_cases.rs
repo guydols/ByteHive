@@ -494,8 +494,11 @@ fn app_context_helpers_and_registry_misc() {
     let config_path = tmp.path().join("config.toml");
     let bus = MessageBus::new();
     let config = Arc::new(FrameworkConfig::default());
-    let users = UserStore::new(vec![], vec![], vec![], "admin-token", None, String::new());
+    let users = UserStore::new(vec![], vec![], vec![], None, String::new());
     users.complete_setup("adminpass123").unwrap();
+    let api_key = users
+        .create_api_key("ctx", "admin", None)
+        .expect("create api key");
     let shares = ShareStore::from_config(&config, None);
 
     let registry = AppRegistry::new(
@@ -524,7 +527,7 @@ fn app_context_helpers_and_registry_misc() {
     let msg = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(msg.topic, "ctx.topic");
     assert_eq!(msg.payload["n"], 1);
-    let auth = ctx.authenticate("admin-token").expect("admin token auth");
+    let auth = ctx.authenticate(&api_key).expect("api key auth");
     assert_eq!(auth.username, "admin");
     assert!(auth.is_admin());
     assert!(ctx.authenticate("wrong").is_none());

@@ -15,6 +15,10 @@ pub enum FsEvent {
     WriteComplete(PathBuf),
     Deleted(PathBuf),
     Renamed(PathBuf, PathBuf),
+    /// A watch could not be added, the kernel queue overflowed, or the
+    /// inotify reader failed: the consumer must schedule an immediate rescan
+    /// rather than waiting for the periodic full scan.
+    RescanRequired,
 }
 
 fn is_internal(rp: &RelPath) -> bool {
@@ -46,7 +50,8 @@ fn add_watch_recursive(
     safe: &SafeRoot,
     rel: &RelPath,
     mask: WatchMask,
-) {
+) -> bool {
+    let mut rescan_needed = false;
     let mut stack: Vec<RelPath> = vec![rel.clone()];
     while let Some(dir_rel) = stack.pop() {
         if is_internal(&dir_rel) {
@@ -57,11 +62,18 @@ fn add_watch_recursive(
             Ok(new_wd) => {
                 wd_map.insert(new_wd, dir_rel.as_path().to_path_buf());
             }
-            Err(e) => warn!("failed to watch {:?}: {e}", abs),
+            Err(e) => {
+                warn!("failed to watch {:?}: {e} — scheduling immediate rescan", abs);
+                rescan_needed = true;
+            }
         }
         let entries = match safe.read_dir(&dir_rel) {
             Ok(e) => e,
-            Err(_) => continue,
+            Err(e) => {
+                warn!("failed to read dir {:?} while adding watches: {e} — scheduling immediate rescan", abs);
+                rescan_needed = true;
+                continue;
+            }
         };
         for entry in entries {
             if entry.kind != EntryKind::Dir {
@@ -76,6 +88,7 @@ fn add_watch_recursive(
             }
         }
     }
+    rescan_needed
 }
 
 /// Pure prefix-remap used by [`rewrite_wd_map_for_rename`]: returns the new
@@ -146,12 +159,16 @@ pub fn start_watcher_with_stop(
     let mut wd_map: HashMap<WatchDescriptor, PathBuf> = HashMap::with_capacity(64);
     let safe = SafeRoot::open(&root)?;
 
+    let mut initial_rescan = false;
     // Watch the root itself (wd_map value is the root-relative empty path).
     match inotify.watches().add(safe.path(), watch_mask) {
         Ok(wd) => {
             wd_map.insert(wd, PathBuf::new());
         }
-        Err(e) => warn!("failed to watch root {:?}: {e}", safe.path()),
+        Err(e) => {
+            warn!("failed to watch root {:?}: {e} — scheduling immediate rescan", safe.path());
+            initial_rescan = true;
+        }
     }
     let (walk_entries, _unreadable) = safe.walk();
     for (rp, kind) in walk_entries {
@@ -163,8 +180,14 @@ pub fn start_watcher_with_stop(
             Ok(wd) => {
                 wd_map.insert(wd, rp.as_path().to_path_buf());
             }
-            Err(e) => warn!("failed to watch {:?}: {e}", abs),
+            Err(e) => {
+                warn!("failed to watch {:?}: {e} — scheduling immediate rescan", abs);
+                initial_rescan = true;
+            }
         }
+    }
+    if initial_rescan {
+        let _ = tx.send(FsEvent::RescanRequired);
     }
 
     info!("watching {:?} ({} dirs)", root, wd_map.len());
@@ -197,12 +220,20 @@ pub fn start_watcher_with_stop(
                         .collect(),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Vec::new(),
                     Err(e) => {
-                        warn!("inotify read error: {e}");
+                        warn!("inotify read error: {e} — scheduling immediate rescan");
+                        let _ = tx.send(FsEvent::RescanRequired);
                         break;
                     }
                 };
 
                 for (wd, mask, cookie, name) in events {
+                    if mask.contains(EventMask::Q_OVERFLOW) {
+                        warn!(
+                            "inotify queue overflow — scheduling immediate rescan (events may have been dropped)"
+                        );
+                        let _ = tx.send(FsEvent::RescanRequired);
+                        continue;
+                    }
                     // Watch-lifecycle events target the watched dir itself
                     // (no filename) and must be handled before the
                     // name-based logic below, which would otherwise skip
@@ -300,27 +331,29 @@ pub fn start_watcher_with_stop(
                                 // Re-watch the new subtree: covers entries
                                 // dropped by an early MOVE_SELF as well as
                                 // children created mid-move.
-                                add_watch_recursive(
+                                if add_watch_recursive(
                                     &mut inotify,
                                     &mut wd_map,
                                     &safe,
                                     &rel_rp,
                                     watch_mask,
-                                );
+                                ) {
+                                    let _ = tx.send(FsEvent::RescanRequired);
+                                }
                             }
                             let _ = tx.send(FsEvent::Renamed(from_rel, rel));
                         } else {
                             // Move from outside the watched tree (or an
                             // orphaned MOVED_TO): treat as a new path, and
                             // watch the whole subtree if it is a directory.
-                            if is_dir {
-                                add_watch_recursive(
-                                    &mut inotify,
-                                    &mut wd_map,
-                                    &safe,
-                                    &rel_rp,
-                                    watch_mask,
-                                );
+                            if is_dir && add_watch_recursive(
+                                &mut inotify,
+                                &mut wd_map,
+                                &safe,
+                                &rel_rp,
+                                watch_mask,
+                            ) {
+                                let _ = tx.send(FsEvent::RescanRequired);
                             }
                             let _ = tx.send(FsEvent::WriteComplete(rel));
                         }
@@ -332,14 +365,16 @@ pub fn start_watcher_with_stop(
                         // Watch the whole new subtree, not just the top dir:
                         // it may already contain files created before the
                         // watch was added.
-                        if kind == Some(EntryKind::Dir) {
-                            add_watch_recursive(
+                        if kind == Some(EntryKind::Dir)
+                            && add_watch_recursive(
                                 &mut inotify,
                                 &mut wd_map,
                                 &safe,
                                 &rel_rp,
                                 watch_mask,
-                            );
+                            )
+                        {
+                            let _ = tx.send(FsEvent::RescanRequired);
                         }
                         let _ = tx.send(FsEvent::Changed(rel));
                     } else if mask.contains(EventMask::CLOSE_WRITE) {

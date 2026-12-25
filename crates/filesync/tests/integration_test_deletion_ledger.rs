@@ -82,7 +82,7 @@ fn offline_delete_stays_deleted() {
         "without the ledger, B would resurrect f.txt by uploading it"
     );
 
-    let ledger_b = DeletionLedger::load(dir_b.path());
+    let ledger_b = DeletionLedger::load(dir_b.path()).unwrap();
     let (to_send, recreated) =
         manifest::filter_resurrected(send, &local_b, Some(&ledger_b));
     assert!(
@@ -145,7 +145,7 @@ fn recreate_after_delete_wins() {
 
     let local_b = engine_b.get_manifest();
     let send = vec![PathBuf::from("f.txt")];
-    let ledger_b = DeletionLedger::load(dir_b.path());
+    let ledger_b = DeletionLedger::load(dir_b.path()).unwrap();
     let (to_send, recreated) =
         manifest::filter_resurrected(send, &local_b, Some(&ledger_b));
     assert_eq!(to_send, vec![PathBuf::from("f.txt")]);
@@ -153,7 +153,7 @@ fn recreate_after_delete_wins() {
 
     engine_b.clear_tombstones(&recreated);
     assert!(engine_b.ledger_entries().is_empty());
-    assert!(DeletionLedger::load(dir_b.path()).is_empty());
+    assert!(DeletionLedger::load(dir_b.path()).unwrap().is_empty());
     // The recreated file itself is untouched.
     assert_eq!(
         std::fs::read(dir_b.path().join("f.txt")).unwrap(),
@@ -181,7 +181,7 @@ fn ledger_persists_and_prunes() {
     assert!(ledger_file.is_file(), "ledger must persist under .bh_filesync");
 
     // Save→load roundtrip preserves the tombstone.
-    let loaded = DeletionLedger::load(dir.path());
+    let loaded = DeletionLedger::load(dir.path()).unwrap();
     let tomb = loaded.get(&PathBuf::from("gone.txt")).unwrap();
     assert_eq!(tomb.deleted_at_ms, t);
     assert_eq!(tomb.deleter_node, "node-a");
@@ -200,10 +200,13 @@ fn ledger_persists_and_prunes() {
     assert_eq!(before.prune(t + 89 * DAY_MS, DELETION_LEDGER_TTL_MS), 0);
     assert!(!before.is_empty());
 
-    // Corrupt JSON backs up and loads empty instead of panicking.
-    std::fs::write(&ledger_file, "{ this is not json").unwrap();
-    let recovered = DeletionLedger::load(dir.path());
-    assert!(recovered.is_empty());
+    // Corrupt JSON returns Err, leaves the primary file untouched and writes
+    // a best-effort forensic copy instead of silently loading empty.
+    let corrupt = "{ this is not json";
+    std::fs::write(&ledger_file, corrupt).unwrap();
+    let err = DeletionLedger::load(dir.path()).unwrap_err();
+    assert!(matches!(err, bytehive_filesync::ledger::LedgerLoadError::Parse(_)));
+    assert_eq!(std::fs::read_to_string(&ledger_file).unwrap(), corrupt);
     let backups: Vec<_> = std::fs::read_dir(dir.path().join(".bh_filesync"))
         .unwrap()
         .filter_map(|e| e.ok())

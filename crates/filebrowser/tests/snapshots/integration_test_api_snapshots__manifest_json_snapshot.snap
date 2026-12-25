@@ -25,7 +25,14 @@ expression: payload
     "filebrowser.restore"
   ],
   "show_in_nav": true,
-  "subscriptions": [],
+  "subscriptions": [
+    "core.user.created",
+    "core.user.deleted",
+    "filesync.file_deleted",
+    "filesync.file_renamed",
+    "notes.deleted",
+    "notes.renamed"
+  ],
   "ui_prefix": "/apps/filebrowser",
   "version": "0.1.0"
 }

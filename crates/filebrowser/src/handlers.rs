@@ -3,13 +3,19 @@ use crate::crypto::now_ms;
 use crate::file_type::{is_text_file, monaco_language, sniff_is_text_bytes};
 use crate::fs_util::{
     cache_key, cached_dir_size_fast, copy_rel, dir_size_cache_is_stale, invalidate_dir_cache,
-    mime_for_file, open_safe_root, parse_rel, resolve_rel, scan_tree_into_cache, search_dir,
-    zip_directory_filtered, zip_paths_filtered,
+    mime_for_file, open_safe_root, parse_rel, resolve_rel, scan_tree_into_cache,
+    search_dir_filtered, zip_directory_filtered, zip_paths_filtered,
 };
 use crate::http_util::{
-    query_param, share_error_page, share_error_page_status, share_password_page,
+    form_param, header_value, query_param, share_error_page, share_error_page_status,
+    share_password_page,
 };
-use crate::share::{token_prefix, PublicLink};
+use crate::response::{file_response, mime_is_active, response_content_length};
+use crate::share::{
+    revoke_links_under, token_prefix, transform_links_for_rename, PublicLink,
+};
+use bytehive_core::http::{DispositionKind, CLIENT_IP_HEADER};
+use bytehive_core::ratelimit::password_hash_slot;
 use bytehive_core::safefs::{EntryKind, RelPath, SafeRoot};
 use bytehive_core::shares::{Role, ShareError, ShareStore};
 use bytehive_core::users::AuthContext;
@@ -19,6 +25,21 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
+
+const EDITOR_MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
+
+struct ExistingEditorFile {
+    hash: String,
+    size: u64,
+    is_binary: bool,
+    content: Option<String>,
+}
+
+fn conflict_json(body: Value) -> HttpResponse {
+    let mut resp = HttpResponse::conflict("conflict");
+    resp.body = serde_json::to_vec(&body).unwrap_or_default();
+    resp
+}
 
 fn share_err_response(e: ShareError) -> HttpResponse {
     match e {
@@ -65,6 +86,53 @@ impl FileBrowserApp {
             topic, actor, share_id, log_detail
         );
         self.audit(topic, payload, &line);
+    }
+
+    pub(crate) fn path_lock_key(share_id: &str, rp: &RelPath) -> String {
+        format!("{share_id}\0{}", rp.to_string_lossy())
+    }
+
+    /// Acquire the per-(share, path) write locks in deterministic sorted,
+    /// deduplicated key order for the duration of `f`. The lock map mutex is
+    /// never held while waiting on a path lock, and entries are cleaned up
+    /// once no other waiter holds a reference.
+    pub(crate) fn with_path_locks<F>(&self, keys: &[String], f: F) -> HttpResponse
+    where
+        F: FnOnce() -> HttpResponse,
+    {
+        let mut keys: Vec<String> = keys.to_vec();
+        keys.sort();
+        keys.dedup();
+        if keys.is_empty() {
+            return f();
+        }
+        let lock_arcs: Vec<Arc<parking_lot::Mutex<()>>> = {
+            let mut map = self.write_locks.lock();
+            keys.iter()
+                .map(|k| {
+                    Arc::clone(
+                        map.entry(k.clone())
+                            .or_insert_with(|| Arc::new(parking_lot::Mutex::new(()))),
+                    )
+                })
+                .collect()
+        };
+        let guards: Vec<_> = lock_arcs.iter().map(|lock| lock.lock()).collect();
+        let outcome = f();
+        drop(guards);
+        {
+            let mut map = self.write_locks.lock();
+            for (key, lock) in keys.iter().zip(lock_arcs.iter()) {
+                let remove = map
+                    .get(key)
+                    .map(|entry| Arc::ptr_eq(entry, lock) && Arc::strong_count(entry) == 2)
+                    .unwrap_or(false);
+                if remove {
+                    map.remove(key);
+                }
+            }
+        }
+        outcome
     }
 
     /// Resolve the share context for public-link creation. Public links always
@@ -224,12 +292,23 @@ impl FileBrowserApp {
         match store.delete_share(&share.id) {
             Ok(removed) => {
                 self.forget_trash_manager(&removed.id);
+                let (pruned_links, prune_error) = self.prune_links_for_share(&removed.id);
+                if let Some(e) = prune_error {
+                    return HttpResponse::internal_error(format!(
+                        "share deleted but failed to persist public link pruning: {e}"
+                    ));
+                }
                 self.audit(
                     "share.deleted",
-                    json!({ "share_id": removed.id, "id": removed.id, "name": removed.name }),
+                    json!({
+                        "share_id": removed.id,
+                        "id": removed.id,
+                        "name": removed.name,
+                        "pruned_links": pruned_links,
+                    }),
                     &format!(
-                        "share.deleted actor={} share_id={} name={} path={}",
-                        auth.username, removed.id, removed.name, removed.path
+                        "share.deleted actor={} share_id={} name={} path={} pruned_links={}",
+                        auth.username, removed.id, removed.name, removed.path, pruned_links
                     ),
                 );
                 HttpResponse::ok_json(json!({ "ok": true, "share": removed }))
@@ -476,6 +555,7 @@ fn valid_upload_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
+        && name != ".bh_filesync"
         && !name.contains('/')
         && !name.contains('\0')
 }
@@ -507,8 +587,9 @@ fn copy_entry_rel(safe: &SafeRoot, from: &RelPath, to: &RelPath) -> Result<(), S
         if let Some(parent) = to.parent() {
             safe.create_dir_all(&parent).map_err(|e| e.to_string())?;
         }
-        let bytes = safe.read(from).map_err(|e| e.to_string())?;
-        safe.write_atomic(to, &bytes).map_err(|e| e.to_string())
+        safe.copy_file_atomic(from, to)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -767,7 +848,7 @@ impl FileBrowserApp {
             log::info!(
                 "handle_download zip dir done path={rel} status={} bytes_out={} elapsed_ms={}",
                 resp.status,
-                resp.body.len(),
+                response_content_length(&resp).unwrap_or(0),
                 start.elapsed().as_millis()
             );
             if resp.status >= 500 {
@@ -790,43 +871,41 @@ impl FileBrowserApp {
 
         log::info!("handle_download file start path={rel}");
         let start = std::time::Instant::now();
-        match safe.read(&rp) {
-            Err(e) => {
-                log::error!(
-                    "handle_download file failed path={rel} error={e} elapsed_ms={}",
-                    start.elapsed().as_millis()
-                );
-                HttpResponse::internal_error(e.to_string())
-            }
-            Ok(bytes) => {
-                log::info!(
-                    "handle_download file done path={rel} bytes={} elapsed_ms={}",
-                    bytes.len(),
-                    start.elapsed().as_millis()
-                );
-                let ct = mime_for_file(&rel);
-                let name = rp.file_name().to_string_lossy().to_string();
+        let ct = mime_for_file(&rel);
+        let name = rp.file_name().to_string_lossy().to_string();
+        let range_header = header_value(&req.headers, "range").map(|s| s.to_string());
+        let resp = file_response(
+            &safe,
+            &rp,
+            ct,
+            DispositionKind::Attachment,
+            &name,
+            range_header.as_deref(),
+            &HashMap::new(),
+        );
+        if resp.status >= 500 {
+            log::error!(
+                "handle_download file failed path={rel} status={} elapsed_ms={}",
+                resp.status,
+                start.elapsed().as_millis()
+            );
+        } else {
+            log::info!(
+                "handle_download file done path={rel} status={} bytes={} elapsed_ms={}",
+                resp.status,
+                response_content_length(&resp).unwrap_or(0),
+                start.elapsed().as_millis()
+            );
+            if resp.status == 200 || resp.status == 206 {
                 self.emit_file_op(
                     &scope,
                     "filebrowser.download",
                     json!({"path": rel}),
-                    &format!("path={rel} bytes={}", bytes.len()),
+                    &format!("path={rel} bytes={}", meta.size),
                 );
-                HttpResponse {
-                    status: 200,
-                    content_type: ct.to_string(),
-                    headers: {
-                        let mut h = HashMap::with_capacity(1);
-                        h.insert(
-                            "content-disposition".into(),
-                            format!("attachment; filename=\"{}\"", name),
-                        );
-                        h
-                    },
-                    body: bytes,
-                }
             }
         }
+        resp
     }
 
     pub fn handle_upload(&self, req: &HttpRequest) -> HttpResponse {
@@ -834,16 +913,15 @@ impl FileBrowserApp {
             Ok(s) => s,
             Err(r) => return r,
         };
-        let guard = self.inner.read();
-        let inner = match guard.as_ref() {
-            Some(i) => i,
+        let (max_upload_bytes, allow_delete) = match self.inner.read().as_ref() {
+            Some(i) => (i.max_upload_bytes, i.allow_delete),
             None => return HttpResponse::internal_error("not running"),
         };
 
-        if req.body.len() as u64 > inner.max_upload_bytes {
+        if req.body.len() as u64 > max_upload_bytes {
             return HttpResponse::bad_request(format!(
                 "file exceeds limit of {} MB",
-                inner.max_upload_bytes / (1024 * 1024)
+                max_upload_bytes / (1024 * 1024)
             ));
         }
 
@@ -868,55 +946,88 @@ impl FileBrowserApp {
         let Some(dest_rp) = join_child(target_dir.as_ref(), &name) else {
             return HttpResponse::bad_request("invalid filename");
         };
-        if let Err(resp) = self.check_write(&scope, target_dir.as_ref(), false) {
-            return resp;
-        }
-        if let Err(resp) = self.check_write(&scope, Some(&dest_rp), false) {
-            return resp;
-        }
+        let share_id = self.scope_share_id(&scope);
+        let lock_key = Self::path_lock_key(&share_id, &dest_rp);
+        self.with_path_locks(&[lock_key], || {
+            if let Err(resp) = self.check_write(&scope, target_dir.as_ref(), false) {
+                return resp;
+            }
+            if let Err(resp) = self.check_write(&scope, Some(&dest_rp), false) {
+                return resp;
+            }
 
-        if let Some(rp) = &target_dir {
-            match safe.metadata(rp) {
-                Ok(Some(m)) if m.is_dir() => {}
-                Ok(None) => {
-                    if let Err(e) = safe.create_dir_all(rp) {
-                        return HttpResponse::internal_error(e.to_string());
+            if let Some(rp) = &target_dir {
+                match safe.metadata(rp) {
+                    Ok(Some(m)) if m.is_dir() => {}
+                    Ok(None) => {
+                        if let Err(e) = safe.create_dir_all(rp) {
+                            return HttpResponse::internal_error(e.to_string());
+                        }
+                    }
+                    Ok(Some(_)) => {
+                        return HttpResponse::internal_error("target is not a directory")
+                    }
+                    Err(e) => return HttpResponse::internal_error(e.to_string()),
+                }
+            }
+
+            match safe.kind(&dest_rp) {
+                Ok(Some(EntryKind::Symlink)) => {
+                    return HttpResponse::bad_request("not found");
+                }
+                Ok(Some(EntryKind::Dir)) => {
+                    return HttpResponse::conflict("destination is a directory");
+                }
+                Ok(Some(EntryKind::File)) => {
+                    if !allow_delete {
+                        return HttpResponse::conflict(
+                            "file already exists and overwrite is disabled",
+                        );
+                    }
+                    let Some(trash_manager) =
+                        self.trash_manager_for_share(&share_id, &scope.root)
+                    else {
+                        return HttpResponse::internal_error("not running");
+                    };
+                    let rel_path = dest_rp.as_path().to_path_buf();
+                    if let Err(e) = trash_manager.move_to_trash_rel(&rel_path, "filebrowser") {
+                        return HttpResponse::internal_error(e);
                     }
                 }
                 Ok(Some(_)) => {
-                    return HttpResponse::internal_error("target is not a directory")
+                    return HttpResponse::conflict("destination already exists");
                 }
+                Ok(None) => {}
                 Err(e) => return HttpResponse::internal_error(e.to_string()),
             }
-        }
-
-        if matches!(safe.kind(&dest_rp), Ok(Some(EntryKind::Symlink))) {
-            return HttpResponse::bad_request("not found");
-        }
-        let dest = safe.abs_path(&dest_rp);
-        match safe.write_atomic(&dest_rp, &req.body) {
-            Ok(()) => {
-                // New/overwritten file changes this dir and all ancestors.
-                invalidate_dir_cache(&self.dir_size_cache, &dest);
-                let path = if dir.is_empty() {
-                    name
-                } else {
-                    format!("{dir}/{name}")
-                };
-                self.emit_file_op(
-                    &scope,
-                    "filebrowser.upload",
-                    json!({"path": path}),
-                    &format!("path={path} size={}", req.body.len()),
-                );
-                HttpResponse::ok_json(json!({
-                    "ok": true,
-                    "path": path,
-                    "size": req.body.len(),
-                }))
+            let dest = safe.abs_path(&dest_rp);
+            match safe.write_atomic_noreplace(&dest_rp, &req.body) {
+                Ok(()) => {
+                    // New/overwritten file changes this dir and all ancestors.
+                    invalidate_dir_cache(&self.dir_size_cache, &dest);
+                    let path = if dir.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{dir}/{name}")
+                    };
+                    self.emit_file_op(
+                        &scope,
+                        "filebrowser.upload",
+                        json!({"path": path}),
+                        &format!("path={path} size={}", req.body.len()),
+                    );
+                    HttpResponse::ok_json(json!({
+                        "ok": true,
+                        "path": path,
+                        "size": req.body.len(),
+                    }))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    HttpResponse::conflict("destination already exists")
+                }
+                Err(e) => HttpResponse::internal_error(e.to_string()),
             }
-            Err(e) => HttpResponse::internal_error(e.to_string()),
-        }
+        })
     }
 
     pub fn handle_mkdir(&self, req: &HttpRequest) -> HttpResponse {
@@ -977,6 +1088,105 @@ impl FileBrowserApp {
         }
     }
 
+    /// Revoke links and grants after files have already been moved to trash.
+    /// In-memory link revocation is fail-closed even if persistence fails;
+    /// every persistence failure is returned so callers can report 500 rather
+    /// than claiming the delete fully succeeded.
+    fn revoke_links_for_deleted_paths(
+        &self,
+        share_id: &str,
+        deleted_norms: &[String],
+    ) -> (usize, usize, Vec<String>) {
+        if deleted_norms.is_empty() {
+            return (0, 0, Vec::new());
+        }
+        let mut errors: Vec<String> = Vec::new();
+        let (removed_links, snapshot) = {
+            let mut guard = self.shares.write();
+            let removed = revoke_links_under(&mut guard, share_id, deleted_norms);
+            let snapshot = if removed.is_empty() {
+                None
+            } else {
+                Some(guard.clone())
+            };
+            (removed.len(), snapshot)
+        };
+        if let Some(snapshot) = snapshot {
+            if let Err(e) = self.persist_links(&snapshot) {
+                log::error!(
+                    "filebrowser: failed to persist public links after delete share_id={} paths={:?}: {}",
+                    share_id,
+                    deleted_norms,
+                    e
+                );
+                errors.push(format!("failed to persist public link revocation: {e}"));
+            }
+        }
+        let revoked_grants = match self
+            .share_store
+            .read()
+            .clone()
+            .revoke_prefixes(share_id, deleted_norms)
+        {
+            Ok(n) => n,
+            Err(e) => {
+                log::error!(
+                    "filebrowser: failed to revoke ACL grants after delete share_id={} paths={:?}: {}",
+                    share_id,
+                    deleted_norms,
+                    e
+                );
+                errors.push(format!("failed to revoke ACL grants: {e}"));
+                0
+            }
+        };
+        (removed_links, revoked_grants, errors)
+    }
+
+    fn prune_links_for_share(&self, share_id: &str) -> (usize, Option<String>) {
+        let (removed, snapshot) = {
+            let mut guard = self.shares.write();
+            let before = guard.len();
+            guard.retain(|_, link| link.share_id != share_id);
+            let removed = before - guard.len();
+            let snapshot = if removed > 0 {
+                Some(guard.clone())
+            } else {
+                None
+            };
+            (removed, snapshot)
+        };
+        let mut error = None;
+        if let Some(snapshot) = snapshot {
+            if let Err(e) = self.persist_links(&snapshot) {
+                log::error!(
+                    "filebrowser: failed to persist public links after share deletion share_id={}: {}",
+                    share_id,
+                    e
+                );
+                error = Some(e);
+            }
+        }
+        (removed, error)
+    }
+
+    fn rollback_fs_rename(
+        safe: &SafeRoot,
+        rp_from: &RelPath,
+        rp_to: &RelPath,
+        from_norm: &str,
+        to_norm: &str,
+    ) {
+        if let Err(e) = safe.rename_noreplace(rp_to, rp_from) {
+            log::error!(
+                "CRITICAL filebrowser: failed to roll back filesystem rename from={} to={}: {}",
+                from_norm,
+                to_norm,
+                e
+            );
+        }
+    }
+
     pub fn handle_delete(&self, req: &HttpRequest) -> HttpResponse {
         let scope = match self.resolve_scope(req) {
             Ok(s) => s,
@@ -1006,28 +1216,50 @@ impl FileBrowserApp {
             Err(e) => return HttpResponse::bad_request(e),
         };
         let is_dir = matches!(safe.kind(&rp), Ok(Some(EntryKind::Dir)));
-        if let Err(resp) = self.check_write(&scope, Some(&rp), is_dir) {
-            return resp;
-        }
-
         let share_id = self.scope_share_id(&scope);
         let Some(trash_manager) = self.trash_manager_for_share(&share_id, &scope.root) else {
             return HttpResponse::internal_error("not running");
         };
-        let rel_path = rp.as_path().to_path_buf();
-        if let Err(e) = trash_manager.move_to_trash_rel(&rel_path, "filebrowser") {
-            return HttpResponse::internal_error(e);
-        }
-        // Removal changes parent + ancestors (purge covers both directions).
-        let abs = safe.abs_path(&rp);
-        invalidate_dir_cache(&self.dir_size_cache, &abs);
-        self.emit_file_op(
-            &scope,
-            "filebrowser.delete",
-            json!({"path": rel}),
-            &format!("path={rel}"),
-        );
-        HttpResponse::ok_json(json!({"ok": true}))
+        let lock_key = Self::path_lock_key(&share_id, &rp);
+        self.with_path_locks(&[lock_key], || {
+            if let Err(resp) = self.check_write(&scope, Some(&rp), is_dir) {
+                return resp;
+            }
+            let rel_path = rp.as_path().to_path_buf();
+            if let Err(e) = trash_manager.move_to_trash_rel(&rel_path, "filebrowser") {
+                return HttpResponse::internal_error(e);
+            }
+            let deleted_norms = vec![rp.to_string_lossy()];
+            let (revoked_links, revoked_grants, revoke_errors) =
+                self.revoke_links_for_deleted_paths(&share_id, &deleted_norms);
+            // The file is already in trash and links are revoked in memory
+            // (fail-closed). If revocation persistence failed, report 500
+            // instead of claiming full success; the file stays trashed.
+            if !revoke_errors.is_empty() {
+                let msg = format!(
+                    "file moved to trash but failed to persist revocations: {}",
+                    revoke_errors.join("; ")
+                );
+                log::error!("filebrowser: delete path={} {}", rel, msg);
+                return HttpResponse::internal_error(msg);
+            }
+            // Removal changes parent + ancestors (purge covers both directions).
+            let abs = safe.abs_path(&rp);
+            invalidate_dir_cache(&self.dir_size_cache, &abs);
+            self.emit_file_op(
+                &scope,
+                "filebrowser.delete",
+                json!({
+                    "path": rel,
+                    "revoked_links": revoked_links,
+                    "revoked_grants": revoked_grants,
+                }),
+                &format!(
+                    "path={rel} revoked_links={revoked_links} revoked_grants={revoked_grants}"
+                ),
+            );
+            HttpResponse::ok_json(json!({"ok": true}))
+        })
     }
 
     pub fn handle_download_zip(&self, req: &HttpRequest) -> HttpResponse {
@@ -1098,7 +1330,7 @@ impl FileBrowserApp {
             "handle_download_zip done count={} status={} bytes_out={} elapsed_ms={}",
             paths.len(),
             resp.status,
-            resp.body.len(),
+            response_content_length(&resp).unwrap_or(0),
             start.elapsed().as_millis()
         );
         if resp.status >= 500 {
@@ -1161,75 +1393,106 @@ impl FileBrowserApp {
         } else {
             deleted_by
         };
-        let mut deleted = 0usize;
-        let mut deleted_paths: Vec<String> = Vec::new();
-        let mut failed: Vec<Value> = Vec::new();
         let safe = match open_safe_root(&scope.root) {
             Ok(s) => s,
             Err(e) => return HttpResponse::bad_request(e),
         };
-        // Preflight all paths before mutating anything: 403 for a denied
-        // path, 409 when a directory contains a <editor descendant.
-        for rel in &paths {
-            if let Ok(Some(rp)) = resolve_rel(&safe, rel) {
-                let is_dir = matches!(safe.kind(&rp), Ok(Some(EntryKind::Dir)));
-                if let Err(resp) = self.check_write(&scope, Some(&rp), is_dir) {
-                    return resp;
-                }
-            }
-        }
         let share_id = self.scope_share_id(&scope);
         let Some(trash_manager) = self.trash_manager_for_share(&share_id, &scope.root) else {
             return HttpResponse::internal_error("not running");
         };
+        let mut lock_keys: Vec<String> = Vec::new();
         for rel in &paths {
-            match resolve_rel(&safe, rel) {
-                Err(e) => failed.push(json!({"path": rel, "error": e})),
-                Ok(None) => failed.push(json!({"path": rel, "error": "cannot delete root"})),
-                Ok(Some(rp)) => {
-                    let kind = match safe.kind(&rp) {
-                        Ok(k) => k,
-                        Err(e) => {
-                            failed.push(json!({"path": rel, "error": e.to_string()}));
-                            continue;
-                        }
-                    };
-                    if kind.is_none() {
-                        failed.push(json!({"path": rel, "error": "not found"}));
-                        continue;
-                    }
-                    let abs = safe.abs_path(&rp);
-                    let rel_path = rp.as_path().to_path_buf();
-                    if let Err(e) = trash_manager.move_to_trash_rel(&rel_path, who) {
-                        failed.push(json!({"path": rel, "error": e}));
-                        continue;
-                    }
-                    if matches!(safe.kind(&rp), Ok(Some(_))) {
-                        failed.push(json!({"path": rel, "error": "could not move to trash"}));
-                    } else {
-                        deleted += 1;
-                        deleted_paths.push(rel.clone());
-                        invalidate_dir_cache(&self.dir_size_cache, &abs);
+            if let Ok(Some(rp)) = resolve_rel(&safe, rel) {
+                lock_keys.push(Self::path_lock_key(&share_id, &rp));
+            }
+        }
+        self.with_path_locks(&lock_keys, || {
+            let mut deleted = 0usize;
+            let mut deleted_paths: Vec<String> = Vec::new();
+            let mut deleted_norms: Vec<String> = Vec::new();
+            let mut failed: Vec<Value> = Vec::new();
+            // Preflight all paths before mutating anything: 403 for a denied
+            // path, 409 when a directory contains a <editor descendant.
+            for rel in &paths {
+                if let Ok(Some(rp)) = resolve_rel(&safe, rel) {
+                    let is_dir = matches!(safe.kind(&rp), Ok(Some(EntryKind::Dir)));
+                    if let Err(resp) = self.check_write(&scope, Some(&rp), is_dir) {
+                        return resp;
                     }
                 }
             }
-        }
+            for rel in &paths {
+                match resolve_rel(&safe, rel) {
+                    Err(e) => failed.push(json!({"path": rel, "error": e})),
+                    Ok(None) => failed.push(json!({"path": rel, "error": "cannot delete root"})),
+                    Ok(Some(rp)) => {
+                        let kind = match safe.kind(&rp) {
+                            Ok(k) => k,
+                            Err(e) => {
+                                failed.push(json!({"path": rel, "error": e.to_string()}));
+                                continue;
+                            }
+                        };
+                        if kind.is_none() {
+                            failed.push(json!({"path": rel, "error": "not found"}));
+                            continue;
+                        }
+                        let abs = safe.abs_path(&rp);
+                        let rel_path = rp.as_path().to_path_buf();
+                        if let Err(e) = trash_manager.move_to_trash_rel(&rel_path, who) {
+                            failed.push(json!({"path": rel, "error": e}));
+                            continue;
+                        }
+                        if matches!(safe.kind(&rp), Ok(Some(_))) {
+                            failed.push(json!({"path": rel, "error": "could not move to trash"}));
+                        } else {
+                            deleted += 1;
+                            deleted_paths.push(rel.clone());
+                            deleted_norms.push(rp.to_string_lossy());
+                            invalidate_dir_cache(&self.dir_size_cache, &abs);
+                        }
+                    }
+                }
+            }
 
-        if deleted > 0 {
-            let joined = paths.join(",");
-            self.emit_file_op(
-                &scope,
-                "filebrowser.delete",
-                json!({"path": joined, "paths": deleted_paths, "count": deleted}),
-                &format!("paths={} count={}", joined, deleted),
-            );
-        }
-        HttpResponse::ok_json(json!({
-            "ok": true,
-            "deleted": deleted,
-            "requested": paths.len(),
-            "failed": failed,
-        }))
+            if deleted > 0 {
+                let (revoked_links, revoked_grants, revoke_errors) =
+                    self.revoke_links_for_deleted_paths(&share_id, &deleted_norms);
+                // Files are already in trash and links fail-closed revoked;
+                // report 500 if any revocation could not be persisted.
+                if !revoke_errors.is_empty() {
+                    let msg = format!(
+                        "files moved to trash but failed to persist revocations: {}",
+                        revoke_errors.join("; ")
+                    );
+                    log::error!("filebrowser: batch delete count={} {}", deleted, msg);
+                    return HttpResponse::internal_error(msg);
+                }
+                let joined = paths.join(",");
+                self.emit_file_op(
+                    &scope,
+                    "filebrowser.delete",
+                    json!({
+                        "path": joined,
+                        "paths": deleted_paths,
+                        "count": deleted,
+                        "revoked_links": revoked_links,
+                        "revoked_grants": revoked_grants,
+                    }),
+                    &format!(
+                        "paths={} count={} revoked_links={} revoked_grants={}",
+                        joined, deleted, revoked_links, revoked_grants
+                    ),
+                );
+            }
+            HttpResponse::ok_json(json!({
+                "ok": true,
+                "deleted": deleted,
+                "requested": paths.len(),
+                "failed": failed,
+            }))
+        })
     }
 
     pub fn handle_rename(&self, req: &HttpRequest) -> HttpResponse {
@@ -1268,30 +1531,99 @@ impl FileBrowserApp {
             Err(e) => return HttpResponse::bad_request(e),
         };
         let is_dir = matches!(safe.kind(&rp_from), Ok(Some(EntryKind::Dir)));
-        if let Err(resp) = self.check_write(&scope, Some(&rp_from), is_dir) {
-            return resp;
-        }
-        if let Err(resp) = self.check_write(&scope, Some(&rp_to), is_dir) {
-            return resp;
-        }
+        let from_norm = rp_from.to_string_lossy();
+        let to_norm = rp_to.to_string_lossy();
+        let share_id = self.scope_share_id(&scope);
         let abs_from = safe.abs_path(&rp_from);
         let abs_to = safe.abs_path(&rp_to);
-
-        match safe.rename(&rp_from, &rp_to) {
-            Ok(()) => {
-                // Both source and destination parent chains changed.
-                invalidate_dir_cache(&self.dir_size_cache, &abs_from);
-                invalidate_dir_cache(&self.dir_size_cache, &abs_to);
-                self.emit_file_op(
-                    &scope,
-                    "filebrowser.rename",
-                    json!({"from": from, "to": to, "path": to}),
-                    &format!("from={} to={}", from, to),
-                );
-                HttpResponse::ok_json(json!({"ok": true}))
+        let lock_keys = [
+            Self::path_lock_key(&share_id, &rp_from),
+            Self::path_lock_key(&share_id, &rp_to),
+        ];
+        self.with_path_locks(&lock_keys, || {
+            if let Err(resp) = self.check_write(&scope, Some(&rp_from), is_dir) {
+                return resp;
             }
-            Err(e) => HttpResponse::internal_error(e.to_string()),
-        }
+            if let Err(resp) = self.check_write(&scope, Some(&rp_to), is_dir) {
+                return resp;
+            }
+            match safe.rename_noreplace(&rp_from, &rp_to) {
+                Ok(()) => {
+                    let old_links = self.shares.read().clone();
+                    let mut next_links = old_links.clone();
+                    let changed_links = transform_links_for_rename(
+                        &mut next_links,
+                        &share_id,
+                        &from_norm,
+                        &to_norm,
+                    );
+                    if let Err(e) = self.persist_links(&next_links) {
+                        Self::rollback_fs_rename(&safe, &rp_from, &rp_to, &from_norm, &to_norm);
+                        return HttpResponse::internal_error(format!(
+                            "failed to persist public links: {e}"
+                        ));
+                    }
+                    *self.shares.write() = next_links;
+
+                    let store = self.share_store.read().clone();
+                    let grant_report = match store.rename_prefixes(&share_id, &from_norm, &to_norm) {
+                        Ok(report) => report,
+                        Err(e) => {
+                            // rename_prefixes leaves in-memory grants unchanged
+                            // on error; do NOT run an inverse rename (it would
+                            // move pre-existing destination grants onto the
+                            // source). Restore links + filesystem only.
+                            *self.shares.write() = old_links.clone();
+                            if let Err(persist_err) = self.persist_links(&old_links) {
+                                log::error!(
+                                    "CRITICAL filebrowser: failed to persist restored public links after rename rollback from={} to={}: {}",
+                                    from_norm,
+                                    to_norm,
+                                    persist_err
+                                );
+                            }
+                            Self::rollback_fs_rename(&safe, &rp_from, &rp_to, &from_norm, &to_norm);
+                            return HttpResponse::internal_error(format!(
+                                "failed to update share grants: {e}"
+                            ));
+                        }
+                    };
+
+                    // Both source and destination parent chains changed.
+                    invalidate_dir_cache(&self.dir_size_cache, &abs_from);
+                    invalidate_dir_cache(&self.dir_size_cache, &abs_to);
+                    let moved_links = changed_links.len();
+                    self.emit_file_op(
+                        &scope,
+                        "filebrowser.rename",
+                        json!({
+                            "from": from_norm,
+                            "to": to_norm,
+                            "path": to_norm,
+                            "moved_links": moved_links,
+                            "moved_grants": grant_report.moved,
+                            "merged_grants": grant_report.merged,
+                        }),
+                        &format!(
+                            "from={} to={} moved_links={} moved_grants={} merged_grants={}",
+                            from_norm, to_norm, moved_links, grant_report.moved, grant_report.merged
+                        ),
+                    );
+                    HttpResponse::ok_json(json!({"ok": true}))
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::AlreadyExists
+                            | std::io::ErrorKind::DirectoryNotEmpty
+                            | std::io::ErrorKind::IsADirectory
+                    ) =>
+                {
+                    HttpResponse::conflict(format!("destination already exists: {to}"))
+                }
+                Err(e) => HttpResponse::internal_error(e.to_string()),
+            }
+        })
     }
 
     fn audit_public_link_created(&self, actor: &str, link: &PublicLink) {
@@ -1370,6 +1702,10 @@ impl FileBrowserApp {
         let token = Uuid::new_v4().to_string().replace('-', "");
         let name = rp.file_name().to_string_lossy().to_string();
         let now = now_ms();
+        let password_hash = password.as_deref().map(|pw| {
+            let _slot = password_hash_slot();
+            crate::crypto::hash_password(pw)
+        });
 
         let link = PublicLink {
             token: token.clone(),
@@ -1379,9 +1715,10 @@ impl FileBrowserApp {
             is_dir: meta.is_dir(),
             name,
             password_protected: password.is_some(),
-            password_hash: password.as_deref().map(crate::crypto::hash_password),
+            password_hash,
             expires_ms: expires_hours.map(|h| now.saturating_add(h * 3600 * 1000)),
             created_by: created_by.to_string(),
+            created_user_id: self.creator_id_for_new_link(created_by),
             created_ms: now,
             download_count: 0,
         };
@@ -1445,6 +1782,7 @@ impl FileBrowserApp {
 
         let mut new_links: Vec<(PublicLink, String)> = Vec::new();
         let mut failed: Vec<Value> = Vec::new();
+        let created_user_id = self.creator_id_for_new_link(created_by);
         let safe = match open_safe_root(&link_ctx.root) {
             Ok(s) => s,
             Err(e) => return HttpResponse::bad_request(e),
@@ -1484,6 +1822,10 @@ impl FileBrowserApp {
             let name = rp.file_name().to_string_lossy().to_string();
             let rel_norm = rp.to_string_lossy().to_string();
             let now = now_ms();
+            let password_hash = password.as_deref().map(|pw| {
+                let _slot = password_hash_slot();
+                crate::crypto::hash_password(pw)
+            });
             let link = PublicLink {
                 token: token.clone(),
                 share_id: link_ctx.share_id.clone(),
@@ -1492,9 +1834,10 @@ impl FileBrowserApp {
                 is_dir: meta.is_dir(),
                 name,
                 password_protected: password.is_some(),
-                password_hash: password.as_deref().map(crate::crypto::hash_password),
+                password_hash,
                 expires_ms: expires_hours.map(|h| now.saturating_add(h * 3600 * 1000)),
                 created_by: created_by.to_string(),
+                created_user_id: created_user_id.clone(),
                 created_ms: now,
                 download_count: 0,
             };
@@ -1538,13 +1881,54 @@ impl FileBrowserApp {
         }))
     }
 
-    pub fn handle_list_shares(&self, _role: &str) -> HttpResponse {
-        let guard = self.shares.read();
-        let mut shares: Vec<Value> = guard
-            .values()
-            .filter(|s| !s.is_expired() && !s.share_id.trim().is_empty())
-            .map(|s| s.to_public_json())
-            .collect();
+    pub fn handle_list_shares(&self, req: &HttpRequest) -> HttpResponse {
+        let Some(caller) = Self::auth_from_req(req) else {
+            return HttpResponse::unauthorized();
+        };
+        let store = self.share_store.read().clone();
+        let candidates: Vec<PublicLink> = self.shares.read().values().cloned().collect();
+        let mut shares: Vec<Value> = Vec::new();
+        for link in candidates {
+            if link.is_expired() || link.share_id.trim().is_empty() {
+                continue;
+            }
+            let Some(def) = store.get_share(&link.share_id) else {
+                continue;
+            };
+            if self.resolve_link_creator(&link).is_none() {
+                continue;
+            }
+            let is_admin = caller.is_admin();
+            let is_owner = def.owner == caller.username;
+            let is_creator = self.link_creator_matches_username(&link, &caller.username);
+            if !(is_admin || is_owner || is_creator) {
+                continue;
+            }
+            let Ok(Some(rp)) = parse_rel(link.path.trim()) else {
+                continue;
+            };
+            if !store.role_at(&caller, &def.id, &rp).can_read() {
+                continue;
+            }
+            let prefix_trim = link.prefix.trim();
+            if !prefix_trim.is_empty()
+                && prefix_trim != link.path.trim()
+                && !parse_rel(prefix_trim)
+                    .ok()
+                    .map(|pr| match pr {
+                        Some(prp) => store.role_at(&caller, &def.id, &prp).can_read(),
+                        None => store.root_role(&caller, &def.id).can_read(),
+                    })
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let mut view = link.to_public_json();
+            if let Some(obj) = view.as_object_mut() {
+                obj.insert("can_manage".into(), json!(true));
+            }
+            shares.push(view);
+        }
         shares.sort_by(|a, b| {
             a["created_ms"]
                 .as_u64()
@@ -1561,22 +1945,41 @@ impl FileBrowserApp {
         };
 
         let existing = {
-            let mut guard = self.shares.write();
-            let Some(existing) = guard.get(&token).cloned() else {
+            let Some(existing) = self.shares.read().get(&token).cloned() else {
                 return HttpResponse::not_found("share not found");
             };
-            if role != "admin" && existing.created_by != user {
+            let is_admin = role == "admin"
+                || req
+                    .auth
+                    .as_ref()
+                    .map(|a| a.is_admin() && a.username == user)
+                    .unwrap_or(false);
+            let is_share_owner = self
+                .share_store
+                .read()
+                .get_share(&existing.share_id)
+                .map(|s| s.owner == user)
+                .unwrap_or(false);
+            let is_creator = self.link_creator_matches_username(&existing, user);
+            if !(is_admin || is_share_owner || is_creator) {
                 return HttpResponse::unauthorized();
             }
+            existing
+        };
+
+        {
+            let mut guard = self.shares.write();
+            let Some(current) = guard.get(&token).cloned() else {
+                return HttpResponse::not_found("share not found");
+            };
             guard.remove(&token);
             if let Err(e) = self.persist_links(&guard) {
-                guard.insert(token.clone(), existing.clone());
+                guard.insert(token.clone(), current);
                 return HttpResponse::internal_error(format!(
                     "failed to persist public links: {e}"
                 ));
             }
-            existing
-        };
+        }
         let tp = token_prefix(&token);
         self.audit(
             "security.share.revoked",
@@ -1593,6 +1996,42 @@ impl FileBrowserApp {
             ),
         );
         HttpResponse::ok_json(json!({"ok": true}))
+    }
+
+    fn remove_invalid_share_link(&self, token: &str, tp: &str) {
+        let mut guard = self.shares.write();
+        let removed = guard.remove(token).is_some();
+        if removed {
+            if let Err(e) = self.persist_links(&guard) {
+                log::error!(
+                    "filebrowser: failed to persist public links after removing invalid creator link token_prefix={}: {}",
+                    tp, e
+                );
+            }
+            log::info!(
+                "filebrowser: removed public link with unresolved creator token_prefix={}",
+                tp
+            );
+        }
+    }
+
+    fn bind_legacy_link_creator(&self, token: &str, user_id: &str, tp: &str) {
+        let mut guard = self.shares.write();
+        let mut changed = false;
+        if let Some(link) = guard.get_mut(token) {
+            if link.created_user_id.trim().is_empty() {
+                link.created_user_id = user_id.to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(e) = self.persist_links(&guard) {
+                log::warn!(
+                    "filebrowser: failed to persist legacy creator binding token_prefix={}: {}",
+                    tp, e
+                );
+            }
+        }
     }
 
     pub fn handle_share_access(&self, req: &HttpRequest, token: &str) -> HttpResponse {
@@ -1619,51 +2058,77 @@ impl FileBrowserApp {
             return share_error_page_status(404, "This share link is no longer valid.");
         };
         let root = PathBuf::from(&def.path);
-        let groups = match self.auth_service.read().as_ref() {
-            Some(us) => us.groups_for_user(&share.created_by),
-            None => {
-                if share.created_by == "admin" {
-                    vec!["admin".to_string(), "user".to_string()]
-                } else {
-                    Vec::new()
-                }
-            }
+        let Some(creator) = self.resolve_link_creator(&share) else {
+            self.remove_invalid_share_link(token, &tp);
+            return share_error_page_status(404, "This share link is no longer available.");
         };
+        if creator.legacy_bind {
+            if let Some(uid) = creator.user_id.as_deref() {
+                self.bind_legacy_link_creator(token, uid, &tp);
+            }
+        }
         let auth = AuthContext {
-            username: share.created_by.clone(),
-            display_name: share.created_by.clone(),
-            groups,
+            username: creator.username,
+            display_name: creator.display_name,
+            groups: creator.groups,
             method: bytehive_core::users::AuthMethod::DevMode,
         };
-        let target = if !share.prefix.trim().is_empty() {
-            share.prefix.clone()
-        } else {
-            share.path.clone()
+        // Require read access on the actual served path. Legacy links whose
+        // prefix differs from path must also be readable on the prefix
+        // (legacy mismatches are canonicalized on load, but in-memory or
+        // unparseable legacy values fail closed here).
+        let role_for = |raw: &str| -> Role {
+            match parse_rel(raw.trim()) {
+                Ok(Some(rp)) => store.role_at(&auth, &share.share_id, &rp),
+                Ok(None) => store.root_role(&auth, &share.share_id),
+                Err(_) => Role::None,
+            }
         };
-        let role = match parse_rel(&target) {
-            Ok(Some(rp)) => store.role_at(&auth, &share.share_id, &rp),
-            Ok(None) => store.root_role(&auth, &share.share_id),
-            Err(_) => Role::None,
-        };
-        if !role.can_read() {
+        if !role_for(&share.path).can_read() {
+            return share_error_page_status(404, "This share link is no longer available.");
+        }
+        let prefix_trim = share.prefix.trim();
+        if !prefix_trim.is_empty()
+            && prefix_trim != share.path.trim()
+            && !role_for(prefix_trim).can_read()
+        {
             return share_error_page_status(404, "This share link is no longer available.");
         }
 
         if share.password_protected {
             if req.method == "POST" {
-                if !self.password_attempt_allowed(token) {
+                let ip = header_value(&req.headers, CLIENT_IP_HEADER)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown");
+                let attempt_key = format!("{token}|{ip}");
+                if self.password_limiter.check_and_record(&attempt_key).is_err() {
                     return share_error_page_status(
                         429,
                         "Too many password attempts — try again later.",
                     );
                 }
-                let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
-                let provided = body["password"].as_str().unwrap_or("");
-                if !share.check_password(provided) {
-                    self.record_password_failure(token);
+                let content_type = header_value(&req.headers, "content-type")
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let provided = if content_type
+                    .starts_with("application/x-www-form-urlencoded")
+                {
+                    form_param(&req.body, "password").unwrap_or_default()
+                } else if let Ok(body) = serde_json::from_slice::<Value>(&req.body) {
+                    body["password"].as_str().unwrap_or("").to_string()
+                } else {
+                    // Fallback for form posts without a content-type header.
+                    form_param(&req.body, "password").unwrap_or_default()
+                };
+                let password_ok = {
+                    let _slot = password_hash_slot();
+                    share.check_password(&provided)
+                };
+                if !password_ok {
                     return share_password_page(token, true);
                 }
-                self.clear_password_failures(token);
+                self.password_limiter.clear(&attempt_key);
             } else {
                 return share_password_page(token, false);
             }
@@ -1710,7 +2175,7 @@ impl FileBrowserApp {
             log::info!(
                 "handle_share_access zip dir done token_prefix={tp} status={} bytes_out={} elapsed_ms={}",
                 resp.status,
-                resp.body.len(),
+                response_content_length(&resp).unwrap_or(0),
                 start.elapsed().as_millis()
             );
             if resp.status >= 500 {
@@ -1722,26 +2187,18 @@ impl FileBrowserApp {
             }
             resp
         } else {
-            match safe.read(&rp) {
-                Err(e) => HttpResponse::internal_error(e.to_string()),
-                Ok(bytes) => {
-                    let ct = mime_for_file(&share.path);
-                    let name = rp.file_name().to_string_lossy().to_string();
-                    HttpResponse {
-                        status: 200,
-                        content_type: ct.to_string(),
-                        headers: {
-                            let mut h = HashMap::with_capacity(1);
-                            h.insert(
-                                "content-disposition".into(),
-                                format!("attachment; filename=\"{}\"", name),
-                            );
-                            h
-                        },
-                        body: bytes,
-                    }
-                }
-            }
+            let ct = mime_for_file(&share.path);
+            let name = rp.file_name().to_string_lossy().to_string();
+            let range_header = header_value(&req.headers, "range").map(|s| s.to_string());
+            file_response(
+                &safe,
+                &rp,
+                ct,
+                DispositionKind::Attachment,
+                &name,
+                range_header.as_deref(),
+                &HashMap::new(),
+            )
         }
     }
 
@@ -1776,27 +2233,25 @@ impl FileBrowserApp {
             _ => {}
         }
 
-        match safe.read(&rp) {
-            Err(e) => HttpResponse::internal_error(e.to_string()),
-            Ok(bytes) => {
-                let ct = mime_for_file(&rel);
-                let name = rp.file_name().to_string_lossy().to_string();
-                HttpResponse {
-                    status: 200,
-                    content_type: ct.to_string(),
-                    headers: {
-                        let mut h = HashMap::with_capacity(2);
-                        h.insert(
-                            "content-disposition".into(),
-                            format!("inline; filename=\"{}\"", name),
-                        );
-                        h.insert("cache-control".into(), "private, max-age=60".into());
-                        h
-                    },
-                    body: bytes,
-                }
-            }
-        }
+        let ct = mime_for_file(&rel);
+        let name = rp.file_name().to_string_lossy().to_string();
+        let disposition = if mime_is_active(ct) {
+            DispositionKind::Attachment
+        } else {
+            DispositionKind::Inline
+        };
+        let mut extra = HashMap::with_capacity(1);
+        extra.insert("cache-control".into(), "private, max-age=60".into());
+        let range_header = header_value(&req.headers, "range").map(|s| s.to_string());
+        file_response(
+            &safe,
+            &rp,
+            ct,
+            disposition,
+            &name,
+            range_header.as_deref(),
+            &extra,
+        )
     }
 
     pub fn handle_read(&self, req: &HttpRequest) -> HttpResponse {
@@ -1837,8 +2292,7 @@ impl FileBrowserApp {
             return HttpResponse::bad_request("cannot read a directory");
         }
 
-        const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
-        if meta.size > MAX_READ_BYTES {
+        if meta.size > EDITOR_MAX_READ_BYTES {
             return HttpResponse::bad_request(format!(
                 "file too large to edit ({} MB > 2 MB limit)",
                 meta.size / (1024 * 1024)
@@ -1854,17 +2308,271 @@ impl FileBrowserApp {
         match safe.read(&rp) {
             Err(e) => HttpResponse::internal_error(e.to_string()),
             Ok(bytes) => {
-                let content = String::from_utf8(bytes)
-                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                let hash = crate::crypto::content_hash(&bytes);
+                let (content, is_binary) = match String::from_utf8(bytes) {
+                    Ok(text) => (Value::String(text), false),
+                    Err(_) => (Value::Null, true),
+                };
                 let lang = monaco_language(&rel);
                 HttpResponse::ok_json(json!({
-                    "content":  content,
-                    "size":     meta.size,
-                    "language": lang,
-                    "path":     rel,
-                    "forced":   force,
+                    "content":   content,
+                    "is_binary": is_binary,
+                    "hash":      hash,
+                    "size":      meta.size,
+                    "language":  lang,
+                    "path":      rel,
+                    "forced":    force,
                 }))
+                .with_header("x-content-type-options", "nosniff")
             }
+        }
+    }
+
+    fn editor_write_response(
+        &self,
+        scope: &RequestScope,
+        rel: &str,
+        abs: &Path,
+        size: usize,
+        hash: &str,
+    ) -> HttpResponse {
+        invalidate_dir_cache(&self.dir_size_cache, abs);
+        self.emit_file_op(
+            scope,
+            "filebrowser.write",
+            json!({"path": rel}),
+            &format!("path={rel} size={size}"),
+        );
+        HttpResponse::ok_json(json!({
+            "ok":     true,
+            "path":   rel,
+            "size":   size,
+            "hash":   hash,
+        }))
+    }
+
+    /// Inspect an existing regular file once: stream it through blake3 in
+    /// fixed-size chunks (never loading arbitrarily large files into memory),
+    /// validate UTF-8 incrementally, and retain content only when the whole
+    /// file is valid UTF-8 and at most `EDITOR_MAX_READ_BYTES`.
+    fn inspect_existing_editor_file(
+        safe: &SafeRoot,
+        rp: &RelPath,
+    ) -> Result<ExistingEditorFile, String> {
+        use std::io::Read;
+        let mut file = safe.open_read(rp).map_err(|e| e.to_string())?;
+        let declared_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        let mut utf8_pending: Vec<u8> = Vec::new();
+        let mut utf8_valid = true;
+        let mut retain = declared_size <= EDITOR_MAX_READ_BYTES;
+        let mut retained: Vec<u8> = if retain {
+            Vec::with_capacity(declared_size as usize)
+        } else {
+            Vec::new()
+        };
+        loop {
+            let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n];
+            hasher.update(chunk);
+            total = total.saturating_add(n as u64);
+            if retain {
+                if total > EDITOR_MAX_READ_BYTES {
+                    retain = false;
+                    retained.clear();
+                } else {
+                    retained.extend_from_slice(chunk);
+                }
+            }
+            if utf8_valid {
+                utf8_pending.extend_from_slice(chunk);
+                match std::str::from_utf8(&utf8_pending) {
+                    Ok(_) => utf8_pending.clear(),
+                    Err(e) => {
+                        if e.error_len().is_some() {
+                            utf8_valid = false;
+                            utf8_pending.clear();
+                        } else {
+                            // Keep only the trailing incomplete UTF-8 sequence
+                            // spanning the chunk boundary.
+                            utf8_pending = utf8_pending[e.valid_up_to()..].to_vec();
+                        }
+                    }
+                }
+            }
+        }
+        if !utf8_pending.is_empty() {
+            utf8_valid = false;
+        }
+        let content = if utf8_valid && retain {
+            String::from_utf8(retained).ok()
+        } else {
+            None
+        };
+        Ok(ExistingEditorFile {
+            hash: hasher.finalize().to_hex().to_string(),
+            size: total,
+            is_binary: !utf8_valid,
+            content,
+        })
+    }
+
+    fn editor_conflict_response(state: &ExistingEditorFile, code: &str) -> HttpResponse {
+        let mut body = json!({
+            "error": "conflict",
+            "code": code,
+            "current_hash": state.hash,
+            "current_size": state.size,
+            "is_binary": state.is_binary,
+        });
+        if let Some(content) = &state.content {
+            body["current_content"] = Value::String(content.clone());
+        }
+        conflict_json(body)
+    }
+
+    /// Check an existing regular file against the caller's base hash, returning
+    /// the appropriate 409 conflict response when it cannot be overwritten.
+    fn existing_editor_conflict(
+        state: &ExistingEditorFile,
+        base_hash: Option<&str>,
+    ) -> Result<(), HttpResponse> {
+        if state.is_binary {
+            return Err(Self::editor_conflict_response(state, "binary_read_only"));
+        }
+        match base_hash {
+            None => Err(Self::editor_conflict_response(state, "missing_base_hash")),
+            Some(base) if base != state.hash => {
+                Err(Self::editor_conflict_response(state, "hash_mismatch"))
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_editor_file_checked(
+        &self,
+        scope: &RequestScope,
+        safe: &SafeRoot,
+        rp: &RelPath,
+        rel: &str,
+        content: &str,
+        base_hash: Option<&str>,
+        force: bool,
+    ) -> HttpResponse {
+        let kind = match safe.kind(rp) {
+            Ok(k) => k,
+            Err(e) => return HttpResponse::internal_error(e.to_string()),
+        };
+        match kind {
+            Some(EntryKind::Symlink) => return HttpResponse::bad_request("not found"),
+            Some(EntryKind::Dir) => {
+                return conflict_json(json!({
+                    "error": "conflict",
+                    "code": "is_directory",
+                }));
+            }
+            Some(EntryKind::Other) => {
+                return conflict_json(json!({
+                    "error": "conflict",
+                    "code": "not_a_file",
+                }));
+            }
+            _ => {}
+        }
+        let existing = if matches!(kind, Some(EntryKind::File)) {
+            match Self::inspect_existing_editor_file(safe, rp) {
+                Ok(state) => Some(state),
+                Err(e) => return HttpResponse::internal_error(e),
+            }
+        } else {
+            None
+        };
+        if let Some(state) = &existing {
+            if state.is_binary {
+                return Self::editor_conflict_response(state, "binary_read_only");
+            }
+        }
+        if kind.is_none() && base_hash.is_some() {
+            return conflict_json(json!({
+                "error": "conflict",
+                "code": "file_deleted",
+                "current_hash": null,
+                "current_size": 0,
+                "is_binary": false,
+            }));
+        }
+        if !force && !is_text_file(rel) {
+            let ok_by_content = matches!(kind, Some(EntryKind::File)) && sniff_safe(safe, rp);
+            if !ok_by_content {
+                return HttpResponse::bad_request(
+                    "file type not writable via editor. Pass \"force\": true to override.",
+                );
+            }
+        }
+        let new_bytes = content.as_bytes();
+        let new_hash = crate::crypto::content_hash(new_bytes);
+        let abs = safe.abs_path(rp);
+        match kind {
+            Some(EntryKind::File) => {
+                let state = existing.expect("inspected existing file");
+                if let Err(resp) = Self::existing_editor_conflict(&state, base_hash) {
+                    return resp;
+                }
+                match safe.write_atomic(rp, new_bytes) {
+                    Ok(()) => self.editor_write_response(
+                        scope,
+                        rel,
+                        &abs,
+                        new_bytes.len(),
+                        &new_hash,
+                    ),
+                    Err(e) => HttpResponse::internal_error(e.to_string()),
+                }
+            }
+            None => {
+                match safe.write_atomic_noreplace(rp, new_bytes) {
+                    Ok(()) => self.editor_write_response(
+                        scope,
+                        rel,
+                        &abs,
+                        new_bytes.len(),
+                        &new_hash,
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        match Self::inspect_existing_editor_file(safe, rp) {
+                            Err(e) => HttpResponse::internal_error(e),
+                            Ok(state) => Self::editor_conflict_response(
+                                &state,
+                                if state.is_binary {
+                                    "binary_read_only"
+                                } else {
+                                    "missing_base_hash"
+                                },
+                            ),
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::IsADirectory
+                                | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        conflict_json(json!({
+                            "error": "conflict",
+                            "code": "not_a_file",
+                        }))
+                    }
+                    Err(e) => HttpResponse::internal_error(e.to_string()),
+                }
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -1873,16 +2581,15 @@ impl FileBrowserApp {
             Ok(s) => s,
             Err(r) => return r,
         };
-        let guard = self.inner.read();
-        let inner = match guard.as_ref() {
-            Some(i) => i,
+        let max_upload_bytes = match self.inner.read().as_ref() {
+            Some(i) => i.max_upload_bytes,
             None => return HttpResponse::internal_error("not running"),
         };
 
-        if req.body.len() as u64 > inner.max_upload_bytes {
+        if req.body.len() as u64 > max_upload_bytes {
             return HttpResponse::bad_request(format!(
                 "content exceeds limit of {} MB",
-                inner.max_upload_bytes / (1024 * 1024)
+                max_upload_bytes / (1024 * 1024)
             ));
         }
 
@@ -1899,7 +2606,10 @@ impl FileBrowserApp {
             Some(c) => c.to_string(),
             None => return HttpResponse::bad_request("content required"),
         };
-
+        let base_hash = body["base_hash"]
+            .as_str()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let force = body["force"].as_bool().unwrap_or(false);
 
         let safe = match open_safe_root(&scope.root) {
@@ -1915,36 +2625,18 @@ impl FileBrowserApp {
             return resp;
         }
 
-        if !force && !is_text_file(&rel) {
-            let ok_by_content = matches!(safe.kind(&rp), Ok(Some(EntryKind::File)))
-                && sniff_safe(&safe, &rp);
-            if !ok_by_content {
-                return HttpResponse::bad_request(
-                    "file type not writable via editor. Pass \"force\": true to override.",
-                );
-            }
-        }
-        if matches!(safe.kind(&rp), Ok(Some(EntryKind::Symlink))) {
-            return HttpResponse::bad_request("not found");
-        }
-        let abs = safe.abs_path(&rp);
-        match safe.write_atomic(&rp, content.as_bytes()) {
-            Ok(()) => {
-                invalidate_dir_cache(&self.dir_size_cache, &abs);
-                self.emit_file_op(
-                    &scope,
-                    "filebrowser.write",
-                    json!({"path": &rel}),
-                    &format!("path={rel} size={}", content.len()),
-                );
-                HttpResponse::ok_json(json!({
-                    "ok":   true,
-                    "path": rel,
-                    "size": content.len(),
-                }))
-            }
-            Err(e) => HttpResponse::internal_error(e.to_string()),
-        }
+        let lock_key = Self::path_lock_key(&self.scope_share_id(&scope), &rp);
+        self.with_path_locks(&[lock_key], || {
+            self.write_editor_file_checked(
+                &scope,
+                &safe,
+                &rp,
+                &rel,
+                &content,
+                base_hash.as_deref(),
+                force,
+            )
+        })
     }
 
     pub fn handle_copy(&self, req: &HttpRequest) -> HttpResponse {
@@ -2254,28 +2946,34 @@ impl FileBrowserApp {
         };
 
         let mut results: Vec<Value> = Vec::with_capacity(max_results);
-        search_dir(&base, &base, &query, max_results, &mut results);
         let rel_base = rel.trim_matches('/');
-        results.retain(|v| {
-            let Some(p) = v.get("path").and_then(|p| p.as_str()) else {
-                return false;
-            };
-            let full = if rel_base.is_empty() {
-                p.to_string()
-            } else {
-                format!("{rel_base}/{p}")
-            };
-            match parse_rel(&full) {
-                Ok(Some(rp)) => self.scope_role(&scope, Some(&rp)).can_read(),
-                _ => false,
-            }
-        });
+        let this = self;
+        let sc = &scope;
+        let truncated = search_dir_filtered(
+            &base,
+            &base,
+            &query,
+            max_results,
+            &mut results,
+            &|p| {
+                let p_str = p.to_string_lossy();
+                let full = if rel_base.is_empty() {
+                    p_str.into_owned()
+                } else {
+                    format!("{rel_base}/{p_str}")
+                };
+                match parse_rel(&full) {
+                    Ok(Some(rp)) => this.scope_role(sc, Some(&rp)).can_read(),
+                    _ => false,
+                }
+            },
+        );
 
         HttpResponse::ok_json(json!({
             "path":      rel,
             "query":     query,
             "results":   results,
-            "truncated": results.len() >= max_results,
+            "truncated": truncated,
         }))
     }
 
@@ -2443,49 +3141,78 @@ impl FileBrowserApp {
                 .filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from)
         });
-        if !self.scope_is_owner_or_admin(&scope) {
-            let check_path = dest
-                .as_ref()
-                .map(|d| {
-                    d.strip_prefix(&scope.root)
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or_else(|_| d.clone())
-                })
-                .or_else(|| original.clone());
-            let rp = check_path.as_ref().and_then(|p| RelPath::new(p).ok());
-            match rp {
-                Some(rp) => {
-                    if let Err(resp) = self.check_write(&scope, Some(&rp), is_dir) {
-                        return resp;
+        let original_rp: Option<RelPath> = match &entry_info {
+            Some((original_path, _)) => match RelPath::new(original_path) {
+                Ok(rp) => Some(rp),
+                Err(_) => return HttpResponse::forbidden(),
+            },
+            None => None,
+        };
+        let dest_rp: Option<RelPath> = if let Some(dest_path) = &dest {
+            // Absolute destinations inside the share root are checked as
+            // root-relative paths (core later rejects the absolute form with
+            // 400); absolute paths outside the root are forbidden.
+            let rel_dest = if let Ok(stripped) = dest_path.strip_prefix(&scope.root) {
+                stripped.to_path_buf()
+            } else if dest_path.is_relative() {
+                dest_path.clone()
+            } else {
+                return HttpResponse::forbidden();
+            };
+            match RelPath::new(&rel_dest) {
+                Ok(rp) if !rp.as_path().as_os_str().is_empty() => Some(rp),
+                _ => return HttpResponse::forbidden(),
+            }
+        } else {
+            None
+        };
+        let share_id = self.scope_share_id(&scope);
+        let mut lock_keys: Vec<String> = Vec::new();
+        if let Some(rp) = &original_rp {
+            lock_keys.push(Self::path_lock_key(&share_id, rp));
+        }
+        if let Some(rp) = &dest_rp {
+            lock_keys.push(Self::path_lock_key(&share_id, rp));
+        }
+        self.with_path_locks(&lock_keys, || {
+            if let Some(rp) = &original_rp {
+                if let Err(resp) = self.check_write(&scope, Some(rp), is_dir) {
+                    return resp;
+                }
+            }
+            if let Some(rp) = &dest_rp {
+                if let Err(resp) = self.check_write(&scope, Some(rp), is_dir) {
+                    return resp;
+                }
+            }
+            match manager.restore_entry_with_dest(id, dest.as_deref()) {
+                Ok(restored) => {
+                    if let Some(prefix) = original.as_ref() {
+                        bytehive_core::clear_ledger_covering(
+                            &scope.root,
+                            std::slice::from_ref(prefix),
+                        );
                     }
+                    // Restored file/dir changes its parent + ancestors.
+                    invalidate_dir_cache(
+                        &self.dir_size_cache,
+                        &cache_key(&scope.root, &restored),
+                    );
+                    let restored_str = restored.to_string_lossy().into_owned();
+                    self.emit_file_op(
+                        &scope,
+                        "filebrowser.restore",
+                        json!({"path": restored_str}),
+                        &format!("path={restored_str}"),
+                    );
+                    HttpResponse::ok_json(json!({ "ok": true, "path": restored }))
                 }
-                None => return HttpResponse::forbidden(),
-            }
-        }
-        match manager.restore_entry_with_dest(id, dest.as_deref()) {
-            Ok(restored) => {
-                if let Some(prefix) = original {
-                    bytehive_core::clear_ledger_covering(&scope.root, &[prefix]);
+                Err(bytehive_core::TrashRestoreError::DestinationExists(p)) => {
+                    HttpResponse::conflict(format!("destination already exists: {p:?}"))
                 }
-                // Restored file/dir changes its parent + ancestors.
-                invalidate_dir_cache(
-                    &self.dir_size_cache,
-                    &cache_key(&scope.root, &restored),
-                );
-                let restored_str = restored.to_string_lossy().into_owned();
-                self.emit_file_op(
-                    &scope,
-                    "filebrowser.restore",
-                    json!({"path": restored_str}),
-                    &format!("path={restored_str}"),
-                );
-                HttpResponse::ok_json(json!({ "ok": true, "path": restored }))
+                Err(e) => HttpResponse::bad_request(e.to_string()),
             }
-            Err(bytehive_core::TrashRestoreError::DestinationExists(p)) => {
-                HttpResponse::conflict(format!("destination already exists: {p:?}"))
-            }
-            Err(e) => HttpResponse::bad_request(e.to_string()),
-        }
+        })
     }
 
     pub fn handle_trash_purge_entry(&self, id: &str, req: &HttpRequest) -> HttpResponse {

@@ -56,6 +56,8 @@ fn bundle(rel: &str, content: &[u8], modified_ms: u64) -> FileBundle {
             metadata: file_meta(rel, content, modified_ms),
             content: content.to_vec(),
             action_ms: None,
+
+            base_hash: None,
         }],
         bundle_id: 1,
     }
@@ -129,7 +131,7 @@ fn handle_permission_denied_clears_metadata_status_and_notifies() {
     assert!(rx.try_recv().is_err());
 
     let paths = vec![PathBuf::from("b.txt"), PathBuf::from("a.txt")];
-    engine.journal().upsert(PathBuf::from("a.txt"), 5).unwrap();
+    engine.journal().upsert(PathBuf::from("a.txt"), 5, None).unwrap();
     engine.record_delete(PathBuf::from("a.txt"), 5, "cli", None, None);
     client.handle_permission_denied("denied-a", &paths);
     client.handle_permission_denied("denied-a2", &paths);
@@ -203,16 +205,18 @@ fn record_client_rescan_hold_threshold_entries_and_replace() {
     );
     let st = client.status();
     assert_eq!(st.held_paths.len(), 20);
+    assert_eq!(hold.client_ref, tripwire::client_ref("s1", &hold.paths));
+    assert_eq!(hold.server_hold_id, None);
     assert!(matches!(
         &st.status,
         ClientShareStatus::WaitingAdmin { hold_id, count }
-            if *hold_id == hold.hold_id && *count == 20
+            if *hold_id == hold.client_ref && *count == 20
     ));
     assert_eq!(client.tripwire.lock().holds.len(), 1);
 
-    // Same paths => same hold id; record replaces instead of duplicating.
+    // Same paths => same client_ref; record replaces instead of duplicating.
     let hold2 = client.record_client_rescan_hold("s1", &report).unwrap();
-    assert_eq!(hold2.hold_id, hold.hold_id);
+    assert_eq!(hold2.client_ref, hold.client_ref);
     assert_eq!(client.tripwire.lock().holds.len(), 1);
     // Missing hash parse: f00 recorded with valid hash string.
     let infos = engine.held_tombstone_infos();
@@ -328,7 +332,8 @@ fn send_tripwire_reports_sends_each_hold() {
     {
         let mut state = client.tripwire.lock();
         state.holds.push(ClientHold {
-            hold_id: "hold-2".into(),
+            client_ref: "ref-2".into(),
+            server_hold_id: None,
             paths: vec![PathBuf::from("z"), PathBuf::from("a")],
             count: 2,
             old_entries: vec![],
@@ -340,20 +345,20 @@ fn send_tripwire_reports_sends_each_hold() {
     for _ in 0..2 {
         match recv_msg(&peer) {
             Message::TripwireReport {
-                hold_id,
+                client_ref,
                 count,
                 sample,
-            } => reports.push((hold_id, count, sample)),
+            } => reports.push((client_ref, count, sample)),
             other => panic!("unexpected {other:?}"),
         }
     }
     let first = reports
         .iter()
-        .find(|(id, _, _)| *id == hold.hold_id)
+        .find(|(id, _, _)| *id == hold.client_ref)
         .unwrap();
     assert_eq!(first.1, 20);
     assert_eq!(first.2.len(), 20);
-    let second = reports.iter().find(|(id, _, _)| id == "hold-2").unwrap();
+    let second = reports.iter().find(|(id, _, _)| id == "ref-2").unwrap();
     assert_eq!(second.1, 2);
     assert_eq!(second.2, vec![PathBuf::from("a"), PathBuf::from("z")]);
 }
@@ -379,27 +384,29 @@ fn handle_server_resolved_unknown_is_noop_and_discard_chunks() {
         removed_entries: vec![],
     };
     let hold = client.record_client_rescan_hold("s1", &report).unwrap();
-    engine.journal().upsert(PathBuf::from("f00"), 1).unwrap();
+    engine.journal().upsert(PathBuf::from("f00"), 1, None).unwrap();
     let (conn, peer) = loopback_pair();
     // Chunk 1: discard=false done=false accumulates pending and returns.
     client.handle_server_resolved(
         &conn,
-        &hold.hold_id,
+        &hold.client_ref,
         true,
         vec![PathBuf::from("extra1")],
         false,
     );
-    assert!(engine.ledger_snapshot().contains(Path::new("f00")));
+    assert!(engine
+        .ledger_snapshot()
+        .contains_including_held(Path::new("f00")));
     assert!(client
         .tripwire
         .lock()
         .pending_discard
-        .get(&hold.hold_id)
+        .get(&hold.client_ref)
         .is_some());
     // Chunk 2: done=true forgets pending+hold paths and shuts conn down.
     client.handle_server_resolved(
         &conn,
-        &hold.hold_id,
+        &hold.client_ref,
         true,
         vec![PathBuf::from("extra2")],
         true,
@@ -447,7 +454,7 @@ fn handle_server_resolved_confirm_and_inbound_hold_paths() {
     };
     let hold = client.record_client_rescan_hold("s1", &report).unwrap();
     let (conn, peer) = loopback_pair();
-    client.handle_server_resolved(&conn, &hold.hold_id, false, vec![], true);
+    client.handle_server_resolved(&conn, &hold.client_ref, false, vec![], true);
     assert!(client.tripwire.lock().holds.is_empty());
     assert!(engine
         .tombstone_paths_with_origin(TombstoneOrigin::Held)
@@ -508,7 +515,7 @@ fn handle_permission_denied_live_paths_and_noop() {
     handle_permission_denied_live(&engine, &status, &None, "empty", &[]);
     assert!(status.read().permission_denied.is_empty());
 
-    engine.journal().upsert(PathBuf::from("p"), 1).unwrap();
+    engine.journal().upsert(PathBuf::from("p"), 1, None).unwrap();
     engine.record_delete(PathBuf::from("p"), 1, "cli", None, None);
     handle_permission_denied_live(
         &engine,
@@ -564,11 +571,12 @@ fn handle_resolved_live_unknown_discard_confirm() {
         "peer",
         TombstoneOrigin::Held,
     );
-    engine.journal().upsert(PathBuf::from("f00"), 1).unwrap();
+    engine.journal().upsert(PathBuf::from("f00"), 1, None).unwrap();
     {
         let mut t = tripwire.lock();
         t.holds.push(ClientHold {
-            hold_id: "hold-d".into(),
+            client_ref: "hold-d".into(),
+            server_hold_id: None,
             paths: deleted.clone(),
             count: 20,
             old_entries: vec![],
@@ -596,7 +604,9 @@ fn handle_resolved_live_unknown_discard_confirm() {
         vec![PathBuf::from("more")],
         false,
     );
-    assert!(engine.ledger_snapshot().contains(Path::new("f00")));
+    assert!(engine
+        .ledger_snapshot()
+        .contains_including_held(Path::new("f00")));
     // done=true forgets everything and shuts down.
     handle_resolved_live(
         &engine,
@@ -630,7 +640,8 @@ fn handle_resolved_live_unknown_discard_confirm() {
     {
         let mut t = tripwire.lock();
         t.holds.push(ClientHold {
-            hold_id: "hold-c".into(),
+            client_ref: "hold-c".into(),
+            server_hold_id: None,
             paths: deleted.clone(),
             count: 20,
             old_entries: vec![],
@@ -670,4 +681,126 @@ fn handle_resolved_live_unknown_discard_confirm() {
     assert!(status.read().held_paths.is_empty());
     assert_eq!(status.read().status, ClientShareStatus::Online);
     wait_closed(&peer2);
+}
+
+#[test]
+fn tripwire_report_ack_binds_server_id_and_routes_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (client, engine) = test_client(root, "cli");
+    let deleted: Vec<PathBuf> = (0..20).map(|i| PathBuf::from(format!("f{i:02}"))).collect();
+    let report = ScanTripwireReport {
+        pre_manifest_entries: 100,
+        deleted_paths: deleted.clone(),
+        removed_entries: vec![],
+    };
+    let hold = client.record_client_rescan_hold("s1", &report).unwrap();
+    let cref = hold.client_ref.clone();
+    assert!(hold.server_hold_id.is_none());
+
+    // Rejection ack: local held state/tombstones stay, status stays WaitingAdmin.
+    handle_tripwire_report_ack(
+        &client.tripwire,
+        &client.status,
+        &cref,
+        None,
+        20,
+        Some("count must be at least the sample length".into()),
+    );
+    assert!(client.tripwire.lock().holds[0].server_hold_id.is_none());
+    assert_eq!(
+        engine
+            .tombstone_paths_with_origin(TombstoneOrigin::Held)
+            .len(),
+        20
+    );
+    assert!(matches!(
+        client.status().status,
+        ClientShareStatus::WaitingAdmin { .. }
+    ));
+
+    // Accepted ack binds the server-generated hold id and updates status id.
+    handle_tripwire_report_ack(
+        &client.tripwire,
+        &client.status,
+        &cref,
+        Some("server-hold-7".into()),
+        20,
+        None,
+    );
+    assert_eq!(
+        client.tripwire.lock().holds[0].server_hold_id.as_deref(),
+        Some("server-hold-7")
+    );
+    match &client.status().status {
+        ClientShareStatus::WaitingAdmin { hold_id, count } => {
+            assert_eq!(hold_id, "server-hold-7");
+            assert_eq!(*count, 20);
+        }
+        other => panic!("expected WaitingAdmin, got {other:?}"),
+    }
+    // Unknown client_ref ack is ignored (no error/panic).
+    handle_tripwire_report_ack(
+        &client.tripwire,
+        &client.status,
+        "unknown-ref",
+        Some("other-hold".into()),
+        1,
+        None,
+    );
+    assert_eq!(client.tripwire.lock().holds.len(), 1);
+
+    // Resolution delivered with the server id resolves the hold via binding.
+    let (conn, peer) = loopback_pair();
+    client.handle_server_resolved(&conn, "server-hold-7", false, vec![], true);
+    assert!(client.tripwire.lock().holds.is_empty());
+    assert!(engine
+        .tombstone_paths_with_origin(TombstoneOrigin::Held)
+        .is_empty());
+    assert_eq!(
+        engine
+            .tombstone_paths_with_origin(TombstoneOrigin::Other)
+            .len(),
+        20
+    );
+    assert_eq!(client.status().status, ClientShareStatus::Online);
+    wait_closed(&peer);
+}
+
+#[test]
+fn client_compute_deletes_to_push_ignores_held_tombstones() {
+    use crate::protocol::Manifest;
+    use std::collections::HashMap;
+    let f = PathBuf::from("f.txt");
+    let mut remote = Manifest {
+        files: HashMap::new(),
+        node_id: "server".into(),
+    };
+    remote.files.insert(
+        f.clone(),
+        FileMetadata {
+            rel_path: f.clone(),
+            size: 3,
+            hash: [1u8; 32],
+            modified_ms: 100,
+            change_sequence: 0,
+            is_dir: false,
+        },
+    );
+    let local = Manifest {
+        files: HashMap::new(),
+        node_id: "client".into(),
+    };
+    let mut ledger = DeletionLedger::new();
+    ledger.record_with_origin(
+        f.clone(),
+        500,
+        "client".into(),
+        None,
+        None,
+        TombstoneOrigin::Held,
+    );
+    assert!(compute_deletes_to_push(&local, &remote, &ledger).is_empty());
+    ledger.set_origin(&[f.clone()], TombstoneOrigin::Other);
+    assert_eq!(compute_deletes_to_push(&local, &remote, &ledger).len(), 1);
 }

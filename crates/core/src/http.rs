@@ -1,12 +1,14 @@
 use crate::audit;
-use crate::auth::Auth;
-use crate::bus::{BusMessage, MessageBus};
+use crate::bus::{BusMessage, BusReceiver, MessageBus};
 use crate::config::FrameworkSection;
 use crate::config_store::ConfigStore;
 use crate::log_query::{EventsQuery, ServerQuery};
 use crate::html::{
     ADMIN_DASHBOARD_HTML, APP_CORE_JS, APP_FILES_JS, APP_NOTES_JS, APP_OPS_JS,
     BYTEHIVE_ICON_32_PNG, BYTEHIVE_ICON_64_PNG, PORTAL_HTML, SETUP_HTML,
+};
+use crate::ratelimit::{
+    AttemptLimiter, LOGIN_IP_MAX_ATTEMPTS, LOGIN_IP_WINDOW_MS, LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_MS,
 };
 use crate::registry::AppRegistry;
 use crate::safefs::{EntryKind, RelPath, SafeRoot};
@@ -16,7 +18,7 @@ use crate::users::{AuthContext, AuthMethod, Group, UserEntry, UserStore};
 
 use axum::{
     body::Body,
-    extract::{OriginalUri, Path, Request, State},
+    extract::{ConnectInfo, OriginalUri, Path, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{
@@ -26,14 +28,15 @@ use axum::{
     routing::{delete, get, post, put},
     Extension, Json, Router,
 };
+use futures_util::stream::{self, BoxStream};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tower_http::cors::{Any, CorsLayer};
 
 const BYTEHIVE_ICON_SVG: &str = include_str!("../assets/bytehive-icon.svg");
 const BYTEHIVE_LOGO_FULL_SVG: &str = include_str!("../assets/bytehive-logo-full.svg");
@@ -54,15 +57,300 @@ impl HttpRequest {
     }
 }
 
-#[derive(Debug, Clone)]
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Streaming HTTP response body backed by a file. Created through
+/// [`HttpResponse::streaming_file`] and turned into an axum body stream by the
+/// dispatcher.
+pub struct HttpStream {
+    inner: BoxStream<'static, Result<axum::body::Bytes, std::io::Error>>,
+}
+
+impl std::fmt::Debug for HttpStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<stream>")
+    }
+}
+
+struct StreamDebugMarker;
+impl std::fmt::Debug for StreamDebugMarker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<stream>")
+    }
+}
+
+impl HttpStream {
+    fn from_file(file: std::fs::File, length: Option<u64>) -> Self {
+        let file = tokio::fs::File::from_std(file);
+        struct State {
+            file: tokio::fs::File,
+            remaining: Option<u64>,
+            done: bool,
+        }
+        let state = State {
+            file,
+            remaining: length,
+            done: false,
+        };
+        let stream = stream::unfold(state, |mut state| async move {
+            use tokio::io::AsyncReadExt;
+            if state.done {
+                return None;
+            }
+            if state.remaining == Some(0) {
+                return None;
+            }
+            let to_read = match state.remaining {
+                Some(rem) => rem.min(STREAM_CHUNK_SIZE as u64) as usize,
+                None => STREAM_CHUNK_SIZE,
+            };
+            let mut buf = vec![0u8; to_read];
+            match state.file.read(&mut buf).await {
+                Ok(0) => {
+                    state.done = true;
+                    if state.remaining.map(|r| r > 0).unwrap_or(false) {
+                        Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "file ended before declared content length",
+                            )),
+                            state,
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                Ok(n) => {
+                    buf.truncate(n);
+                    if let Some(rem) = state.remaining.as_mut() {
+                        *rem = rem.saturating_sub(n as u64);
+                    }
+                    Some((Ok(axum::body::Bytes::from(buf)), state))
+                }
+                Err(e) => {
+                    state.done = true;
+                    Some((Err(e), state))
+                }
+            }
+        });
+        Self {
+            inner: Box::pin(stream),
+        }
+    }
+
+    /// Consume the stream as a boxed stream suitable for `Body::from_stream`.
+    pub fn into_stream(
+        self,
+    ) -> BoxStream<'static, Result<axum::body::Bytes, std::io::Error>> {
+        self.inner
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispositionKind {
+    Inline,
+    Attachment,
+}
+
+impl DispositionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DispositionKind::Inline => "inline",
+            DispositionKind::Attachment => "attachment",
+        }
+    }
+}
+
+/// Build an ASCII-only Content-Disposition header value with an RFC 5987
+/// UTF-8 `filename*` parameter and a sanitized quoted `filename` fallback.
+pub fn content_disposition(kind: DispositionKind, filename: &str) -> String {
+    let ascii_name = sanitize_disposition_filename(filename);
+    let encoded = percent_encode_rfc5987(filename);
+    format!(
+        "{}; filename=\"{}\"; filename*=UTF-8''{}",
+        kind.as_str(),
+        ascii_name,
+        encoded
+    )
+}
+
+fn sanitize_disposition_filename(filename: &str) -> String {
+    if filename.is_empty() {
+        return "download".to_string();
+    }
+    let mut out = String::new();
+    for ch in filename.chars() {
+        let c = if ch.is_ascii() {
+            let b = ch as u8;
+            if (0x20..=0x7e).contains(&b) && ch != '"' && ch != '\\' && ch != '/' {
+                ch
+            } else {
+                '_'
+            }
+        } else {
+            '_'
+        };
+        out.push(c);
+        // Cap the fallback at ~200 bytes; it is pure ASCII so chars == bytes.
+        if out.len() >= 200 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        "download".to_string()
+    } else {
+        out
+    }
+}
+
+fn percent_encode_rfc5987(filename: &str) -> String {
+    fn attr_char(b: u8) -> bool {
+        matches!(
+            b,
+            b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'!'
+                | b'#'
+                | b'$'
+                | b'&'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+    }
+    let source = if filename.is_empty() {
+        "download"
+    } else {
+        filename
+    };
+    let mut out = String::with_capacity(source.len());
+    for &b in source.as_bytes() {
+        if attr_char(b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
 pub struct HttpResponse {
     pub status: u16,
     pub content_type: String,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+    /// Optional streaming body. Must be mutually exclusive with non-empty
+    /// `body`.
+    pub stream: Option<HttpStream>,
+}
+
+impl std::fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("HttpResponse");
+        d.field("status", &self.status)
+            .field("content_type", &self.content_type)
+            .field("headers", &self.headers)
+            .field("body", &self.body);
+        match &self.stream {
+            Some(_) => {
+                d.field("stream", &StreamDebugMarker);
+            }
+            None => {
+                d.field("stream", &Option::<StreamDebugMarker>::None);
+            }
+        }
+        d.finish()
+    }
 }
 
 impl HttpResponse {
+    /// Construct a buffered response from raw parts.
+    pub fn raw(
+        status: u16,
+        content_type: impl Into<String>,
+        headers: HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> Self {
+        Self {
+            status,
+            content_type: content_type.into(),
+            headers,
+            body,
+            stream: None,
+        }
+    }
+
+    /// Construct a streaming response backed by an already-positioned file.
+    /// When `length` is `Some`, at most that many bytes are streamed and a
+    /// `content-length` header is emitted (replacing any existing one).
+    pub fn streaming_file(
+        status: u16,
+        content_type: impl Into<String>,
+        mut headers: HashMap<String, String>,
+        file: std::fs::File,
+        length: Option<u64>,
+    ) -> Self {
+        if let Some(len) = length {
+            let existing_keys: Vec<String> = headers
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case("content-length"))
+                .cloned()
+                .collect();
+            for key in existing_keys {
+                headers.remove(&key);
+            }
+            headers.insert("content-length".to_string(), len.to_string());
+        }
+        Self {
+            status,
+            content_type: content_type.into(),
+            headers,
+            body: Vec::new(),
+            stream: Some(HttpStream::from_file(file, length)),
+        }
+    }
+
+    /// Collect the entire response body, buffered or streaming, failing if it
+    /// would exceed `max_bytes`.
+    pub async fn collect_body(mut self, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+        if let Some(stream) = self.stream.take() {
+            if !self.body.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "response has both buffered body and stream",
+                ));
+            }
+            let mut out = Vec::new();
+            let mut stream = stream.into_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                let new_len = (out.len() as u64).saturating_add(chunk.len() as u64);
+                if new_len > max_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "response body exceeds limit",
+                    ));
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(out)
+        } else {
+            if self.body.len() as u64 > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "response body exceeds limit",
+                ));
+            }
+            Ok(self.body)
+        }
+    }
+
     pub fn ok_json(value: impl serde::Serialize) -> Self {
         let body = serde_json::to_vec_pretty(&value).unwrap_or_default();
         Self {
@@ -70,6 +358,7 @@ impl HttpResponse {
             content_type: "application/json; charset=utf-8".into(),
             headers: HashMap::new(),
             body,
+            stream: None,
         }
     }
     pub fn ok_html(html: impl Into<Vec<u8>>) -> Self {
@@ -78,6 +367,7 @@ impl HttpResponse {
             content_type: "text/html; charset=utf-8".into(),
             headers: HashMap::new(),
             body: html.into(),
+            stream: None,
         }
     }
     pub fn ok_text(text: impl Into<String>) -> Self {
@@ -86,6 +376,7 @@ impl HttpResponse {
             content_type: "text/plain; charset=utf-8".into(),
             headers: HashMap::new(),
             body: text.into().into_bytes(),
+            stream: None,
         }
     }
     pub fn not_found(msg: impl Into<String>) -> Self {
@@ -95,6 +386,7 @@ impl HttpResponse {
             content_type: "application/json".into(),
             headers: HashMap::new(),
             body: serde_json::to_vec(&body).unwrap_or_default(),
+            stream: None,
         }
     }
     pub fn unauthorized() -> Self {
@@ -103,6 +395,7 @@ impl HttpResponse {
             content_type: "application/json".into(),
             headers: HashMap::new(),
             body: serde_json::to_vec(&json!({"error":"unauthorized"})).unwrap_or_default(),
+            stream: None,
         }
     }
     pub fn forbidden() -> Self {
@@ -112,6 +405,7 @@ impl HttpResponse {
             headers: HashMap::new(),
             body: serde_json::to_vec(&json!({"error":"forbidden — admin role required"}))
                 .unwrap_or_default(),
+            stream: None,
         }
     }
     pub fn bad_request(msg: impl Into<String>) -> Self {
@@ -121,6 +415,7 @@ impl HttpResponse {
             content_type: "application/json".into(),
             headers: HashMap::new(),
             body: serde_json::to_vec(&body).unwrap_or_default(),
+            stream: None,
         }
     }
     pub fn conflict(msg: impl Into<String>) -> Self {
@@ -130,6 +425,7 @@ impl HttpResponse {
             content_type: "application/json".into(),
             headers: HashMap::new(),
             body: serde_json::to_vec(&body).unwrap_or_default(),
+            stream: None,
         }
     }
     pub fn internal_error(msg: impl Into<String>) -> Self {
@@ -139,6 +435,7 @@ impl HttpResponse {
             content_type: "application/json".into(),
             headers: HashMap::new(),
             body: serde_json::to_vec(&body).unwrap_or_default(),
+            stream: None,
         }
     }
     pub fn with_header(mut self, key: impl Into<String>, val: impl Into<String>) -> Self {
@@ -151,22 +448,22 @@ impl HttpResponse {
 pub struct ApiState {
     pub registry: Arc<AppRegistry>,
     pub bus: Arc<MessageBus>,
-    pub auth: Arc<Auth>,
     pub users: Arc<UserStore>,
     pub shares: Arc<ShareStore>,
     pub settings: SettingsStore,
-    pub web_root: String,
+    pub login_limiter: Arc<AttemptLimiter>,
+    pub login_ip_limiter: Arc<AttemptLimiter>,
 }
 
 pub struct ApiServer {
     addr: String,
     registry: Arc<AppRegistry>,
     bus: Arc<MessageBus>,
-    auth: Arc<Auth>,
     users: Arc<UserStore>,
     shares: Arc<ShareStore>,
     settings: SettingsStore,
-    web_root: String,
+    login_limiter: Arc<AttemptLimiter>,
+    login_ip_limiter: Arc<AttemptLimiter>,
 }
 
 /// Control handle for a server started with graceful shutdown enabled.
@@ -206,10 +503,8 @@ impl ApiServer {
         addr: impl Into<String>,
         registry: Arc<AppRegistry>,
         bus: Arc<MessageBus>,
-        auth: Arc<Auth>,
         users: Arc<UserStore>,
         shares: Arc<ShareStore>,
-        web_root: impl Into<String>,
     ) -> Self {
         // The registry carries the framework config path; per-user settings
         // live in `<config_dir>/users/<username>.toml`.
@@ -218,11 +513,17 @@ impl ApiServer {
             addr: addr.into(),
             registry,
             bus,
-            auth,
             users,
             shares,
             settings,
-            web_root: web_root.into(),
+            login_limiter: Arc::new(AttemptLimiter::new(
+                LOGIN_MAX_ATTEMPTS,
+                LOGIN_WINDOW_MS,
+            )),
+            login_ip_limiter: Arc::new(AttemptLimiter::new(
+                LOGIN_IP_MAX_ATTEMPTS,
+                LOGIN_IP_WINDOW_MS,
+            )),
         }
     }
 
@@ -287,20 +588,20 @@ impl ApiServer {
             addr,
             registry,
             bus,
-            auth,
             users,
             shares,
             settings,
-            web_root,
+            login_limiter,
+            login_ip_limiter,
         } = self;
         let state = ApiState {
             registry,
             bus,
-            auth,
             users,
             shares,
             settings,
-            web_root,
+            login_limiter,
+            login_ip_limiter,
         };
         let (shutdown_tx, shutdown_rx) = if graceful {
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -338,7 +639,9 @@ impl ApiServer {
                     };
                     log::info!("ByteHive portal -> http://{addr}/");
                     log::info!("ByteHive admin  -> http://{addr}/admin");
-                    let server = axum::serve(listener, router);
+                    let service = router
+                        .into_make_service_with_connect_info::<SocketAddr>();
+                    let server = axum::serve(listener, service);
                     match shutdown_rx {
                         Some(rx) => server
                             .with_graceful_shutdown(async move {
@@ -355,11 +658,6 @@ impl ApiServer {
 }
 
 fn build_router(state: ApiState) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-
     let admin_ops = Router::new()
         .route("/users", get(list_users_handler))
         .route("/users", post(create_user_handler))
@@ -456,7 +754,6 @@ fn build_router(state: ApiState) -> Router {
         .route("/bytehive-app-ops.js", get(app_ops_js_handler))
         .route("/bytehive-app-files.js", get(app_files_js_handler))
         .route("/bytehive-app-notes.js", get(app_notes_js_handler))
-        .route("/web/*path", get(static_handler))
         .route("/s/:token", get(share_handler).post(share_handler))
         .nest("/api/auth", public_auth.merge(authenticated_auth))
         .nest("/api/core", admin_ops)
@@ -464,7 +761,153 @@ fn build_router(state: ApiState) -> Router {
         .nest("/apps", apps_proxy)
         .nest("/api", api_proxy)
         .with_state(state)
-        .layer(cors)
+        .layer(middleware::from_fn(client_ip_middleware))
+}
+
+/// Internal header carrying the derived client IP to downstream apps.
+pub const CLIENT_IP_HEADER: &str = "x-bytehive-client-ip";
+
+/// Parse a comma-separated list of trusted reverse-proxy IPs (the
+/// `BYTEHIVE_TRUSTED_PROXIES` environment variable). Invalid entries are
+/// ignored. Loopback peers are always trusted; non-loopback reverse proxies
+/// must be listed here for forwarding headers to be honored.
+fn parse_trusted_proxy_list(raw: &str) -> Vec<IpAddr> {
+    raw.split(',')
+        .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+        .collect()
+}
+
+fn trusted_proxies_from_env() -> Vec<IpAddr> {
+    match std::env::var("BYTEHIVE_TRUSTED_PROXIES") {
+        Ok(raw) => parse_trusted_proxy_list(&raw),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn is_trusted_proxy_with(ip: IpAddr, extra: &[IpAddr]) -> bool {
+    ip.is_loopback() || extra.contains(&ip)
+}
+
+fn is_trusted_proxy(ip: IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    is_trusted_proxy_with(ip, &trusted_proxies_from_env())
+}
+
+/// Derive the client IP from forwarding headers of a trusted proxy.
+///
+/// X-Forwarded-For is walked right-to-left skipping trusted proxy entries and
+/// invalid values; the first valid non-proxy IP wins. X-Real-IP is a fallback
+/// when XFF yields nothing. All values are parsed through `IpAddr::from_str`
+/// and returned in canonical form.
+fn forwarded_client_ip(headers: &HeaderMap) -> Option<String> {
+    let mut xff_tokens: Vec<&str> = Vec::new();
+    for value in headers.get_all("x-forwarded-for").iter() {
+        if let Ok(raw) = value.to_str() {
+            xff_tokens.extend(
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty()),
+            );
+        }
+    }
+    for token in xff_tokens.into_iter().rev() {
+        if let Ok(ip) = token.parse::<IpAddr>() {
+            if !is_trusted_proxy(ip) {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    for value in headers.get_all("x-real-ip").iter() {
+        if let Ok(raw) = value.to_str() {
+            if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve_client_ip(req: &Request) -> String {
+    let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() else {
+        // No peer information (e.g. tower::oneshot tests): never trust
+        // client-supplied forwarding headers.
+        return "unknown".to_string();
+    };
+    let peer = addr.ip();
+    if is_trusted_proxy(peer) {
+        forwarded_client_ip(req.headers()).unwrap_or_else(|| peer.to_string())
+    } else {
+        peer.to_string()
+    }
+}
+
+fn client_ip_from_headers(headers: &HeaderMap) -> String {
+    headers
+        .get(CLIENT_IP_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<IpAddr>().ok())
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+async fn client_ip_middleware(mut req: Request, next: Next) -> Response {
+    let ip = resolve_client_ip(&req);
+    let name = axum::http::HeaderName::from_static(CLIENT_IP_HEADER);
+    match axum::http::HeaderValue::from_str(&ip) {
+        Ok(value) => {
+            // Overwrite any client-supplied internal header.
+            req.headers_mut().insert(name, value);
+        }
+        Err(_) => {
+            req.headers_mut().remove(name);
+        }
+    }
+    next.run(req).await
+}
+
+/// True when the original request was HTTPS according to a reverse proxy's
+/// `X-Forwarded-Proto` (first value) or RFC 7239 `Forwarded: ...;proto=https`.
+pub fn request_is_https(headers: &HeaderMap) -> bool {
+    if let Some(value) = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = value.split(',').next() {
+            if first.trim().eq_ignore_ascii_case("https") {
+                return true;
+            }
+        }
+    }
+    for value in headers.get_all("forwarded").iter() {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for part in raw.split([',', ';']) {
+            let Some((key, val)) = part.trim().split_once('=') else {
+                continue;
+            };
+            if key.trim().eq_ignore_ascii_case("proto")
+                && val
+                    .trim()
+                    .trim_matches('"')
+                    .eq_ignore_ascii_case("https")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn session_cookie_header(token: &str, max_age: u64, secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!(
+        "cc_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+    )
+}
+
+fn clear_session_cookie_header(secure: bool) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("cc_session=; Path=/; HttpOnly; Max-Age=0{secure}")
 }
 
 async fn auth_middleware(State(s): State<ApiState>, mut req: Request, next: Next) -> Response {
@@ -572,14 +1015,7 @@ fn resolve_auth_context(s: &ApiState, req: &Request) -> Option<AuthContext> {
         .headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ").map(|t| t.trim().to_string()))
-        .or_else(|| {
-            req.uri()
-                .query()
-                .unwrap_or("")
-                .split('&')
-                .find_map(|p| p.strip_prefix("token=").map(|v| v.to_string()))
-        });
+        .and_then(|v| v.strip_prefix("Bearer ").map(|t| t.trim().to_string()));
 
     if let Some(tok) = &cookie_tok {
         if let Some(sess) = s.users.validate(tok) {
@@ -637,10 +1073,99 @@ struct LoginBody {
     password: String,
 }
 
-async fn login_handler(State(s): State<ApiState>, Json(body): Json<LoginBody>) -> Response {
-    let users = s.users.clone();
+const MAX_LOGIN_USERNAME_BYTES: usize = 128;
+
+fn valid_login_username(username: &str) -> bool {
+    let trimmed = username.trim();
+    !trimmed.is_empty()
+        && username.len() <= MAX_LOGIN_USERNAME_BYTES
+        && !username.chars().any(|c| c.is_control())
+}
+
+fn too_many_login_response(retry_after: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(
+            axum::http::header::RETRY_AFTER,
+            retry_after.to_string(),
+        )],
+        Json(json!({
+            "ok": false,
+            "error": "too many login attempts",
+            "retry_after": retry_after,
+        })),
+    )
+        .into_response()
+}
+
+/// Map a [`UserStore`] error string to an HTTP response: persistence failures
+/// are 500, while validation/not-found/conflict errors keep the caller's 4xx
+/// status.
+fn user_store_error_response(error: String, fallback: StatusCode) -> Response {
+    if crate::users::is_persist_error(&error) {
+        log::error!("user store persistence failed: {error}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error})),
+        )
+            .into_response();
+    }
+    (fallback, Json(json!({"error": error}))).into_response()
+}
+
+async fn login_handler(
+    State(s): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<LoginBody>,
+) -> Response {
+    // Validate usernames before recording any limiter entry or running Argon2.
+    if !valid_login_username(&body.username) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok":false,"error":"invalid username or password"})),
+        )
+            .into_response();
+    }
+
     let attempted_username = body.username.clone();
-    let result = tokio::task::spawn_blocking(move || users.login(&body.username, &body.password))
+    let client_ip = client_ip_from_headers(&headers);
+    let normalized_username = body.username.trim().to_ascii_lowercase();
+    let attempt_key = format!("{client_ip}|{normalized_username}");
+
+    // Per-IP aggregate ceiling first so rotating usernames cannot create
+    // unbounded per-account keys or consume unbounded hashing CPU.
+    if let Err(retry_after) = s.login_ip_limiter.check_and_record(&client_ip) {
+        audit::warn(
+            &s.bus,
+            "auth.login_failed",
+            &attempted_username,
+            json!({
+                "username": &attempted_username,
+                "reason": "rate_limited_ip",
+                "client_ip": &client_ip,
+            }),
+        );
+        return too_many_login_response(retry_after);
+    }
+
+    if let Err(retry_after) = s.login_limiter.check_and_record(&attempt_key) {
+        audit::warn(
+            &s.bus,
+            "auth.login_failed",
+            &attempted_username,
+            json!({
+                "username": &attempted_username,
+                "reason": "rate_limited",
+                "client_ip": &client_ip,
+            }),
+        );
+        return too_many_login_response(retry_after);
+    }
+
+    let users = Arc::clone(&s.users);
+    let username = body.username.clone();
+    let password = body.password.clone();
+    let result = tokio::task::spawn_blocking(move || users.login(&username, &password))
         .await
         .unwrap_or_else(|e| {
             log::error!("login task panicked: {e}");
@@ -649,6 +1174,10 @@ async fn login_handler(State(s): State<ApiState>, Json(body): Json<LoginBody>) -
 
     match result {
         Some(sess) => {
+            // Clear only the per-account key; the IP aggregate remains in its
+            // window so intermittent successful logins cannot reset the
+            // per-IP abuse budget.
+            s.login_limiter.clear(&attempt_key);
             let groups = s.users.groups_for_user(&sess.username);
             audit::info(
                 &s.bus,
@@ -659,10 +1188,10 @@ async fn login_handler(State(s): State<ApiState>, Json(body): Json<LoginBody>) -
                     "method": "password",
                 }),
             );
-            let cookie = format!(
-                "cc_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
-                sess.token,
-                sess.ttl_secs()
+            let cookie = session_cookie_header(
+                &sess.token,
+                sess.cookie_max_age_secs(),
+                request_is_https(&headers),
             );
             (
                 StatusCode::OK,
@@ -719,7 +1248,7 @@ async fn logout_handler(
         StatusCode::OK,
         [(
             axum::http::header::SET_COOKIE,
-            "cc_session=; Path=/; HttpOnly; Max-Age=0",
+            clear_session_cookie_header(request_is_https(&headers)),
         )],
         Json(json!({"ok":true})),
     )
@@ -897,7 +1426,11 @@ struct SetupBody {
     password: String,
 }
 
-async fn setup_api_handler(State(s): State<ApiState>, Json(body): Json<SetupBody>) -> Response {
+async fn setup_api_handler(
+    State(s): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<SetupBody>,
+) -> Response {
     if !s.users.needs_setup() {
         return (
             StatusCode::FORBIDDEN,
@@ -906,8 +1439,29 @@ async fn setup_api_handler(State(s): State<ApiState>, Json(body): Json<SetupBody
             .into_response();
     }
 
-    if let Err(e) = s.users.complete_setup(&body.password) {
-        return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error":e}))).into_response();
+    let users = Arc::clone(&s.users);
+    let password = body.password;
+    let setup_password = password.clone();
+    let setup_result = tokio::task::spawn_blocking(move || users.complete_setup(&setup_password))
+        .await
+        .unwrap_or_else(|e| {
+            log::error!("setup task panicked: {e}");
+            Err("setup task panicked".to_string())
+        });
+    if let Err(e) = setup_result {
+        if crate::users::is_persist_error(&e) {
+            log::error!("setup persistence failed: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"ok": false, "error": e})),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": e})),
+        )
+            .into_response();
     }
 
     audit::info(
@@ -917,13 +1471,21 @@ async fn setup_api_handler(State(s): State<ApiState>, Json(body): Json<SetupBody
         json!({ "username": "admin" }),
     );
 
-    match s.users.login("admin", &body.password) {
+    let users = Arc::clone(&s.users);
+    let login_result = tokio::task::spawn_blocking(move || users.login("admin", &password))
+        .await
+        .unwrap_or_else(|e| {
+            log::error!("setup auto-login task panicked: {e}");
+            None
+        });
+
+    match login_result {
         Some(sess) => {
             let groups = s.users.groups_for_user(&sess.username);
-            let cookie = format!(
-                "cc_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
-                sess.token,
-                sess.ttl_secs()
+            let cookie = session_cookie_header(
+                &sess.token,
+                sess.cookie_max_age_secs(),
+                request_is_https(&headers),
             );
             (
                 StatusCode::OK,
@@ -1002,21 +1564,6 @@ async fn bytehive_icon_64_handler() -> impl IntoResponse {
         [(axum::http::header::CONTENT_TYPE, "image/png")],
         BYTEHIVE_ICON_64_PNG,
     )
-}
-
-async fn static_handler(State(s): State<ApiState>, Path(rel): Path<String>) -> impl IntoResponse {
-    if s.web_root.is_empty() {
-        return (StatusCode::NOT_FOUND, "no web_root configured").into_response();
-    }
-    let full = std::path::Path::new(&s.web_root).join(&rel);
-    match std::fs::read(&full) {
-        Ok(bytes) => (
-            [(axum::http::header::CONTENT_TYPE, mime_for_path(&rel))],
-            bytes,
-        )
-            .into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, format!("not found: {rel}")).into_response(),
-    }
 }
 
 async fn core_status_handler(State(s): State<ApiState>) -> impl IntoResponse {
@@ -1227,9 +1774,7 @@ async fn framework_config_get_handler(State(s): State<ApiState>) -> Response {
         Ok(Ok(f)) => Json(json!({
             "config": {
                 "http_addr": f.http_addr,
-                "web_root": f.web_root,
                 "log_level": f.log_level,
-                "http_token_set": !f.http_token.is_empty(),
             }
         }))
         .into_response(),
@@ -1250,11 +1795,7 @@ async fn framework_config_get_handler(State(s): State<ApiState>) -> Response {
 struct UpdateFrameworkConfigBody {
     http_addr: String,
     #[serde(default)]
-    web_root: String,
-    #[serde(default)]
     log_level: String,
-    #[serde(default)]
-    http_token: Option<String>,
 }
 
 async fn framework_config_put_handler(
@@ -1262,10 +1803,8 @@ async fn framework_config_put_handler(
     Extension(ctx): Extension<AuthContext>,
     Json(b): Json<UpdateFrameworkConfigBody>,
 ) -> Response {
-    let mut section = FrameworkSection {
+    let section = FrameworkSection {
         http_addr: b.http_addr,
-        http_token: b.http_token.clone().unwrap_or_default(),
-        web_root: b.web_root,
         log_level: b.log_level,
     }
     .normalized();
@@ -1278,43 +1817,21 @@ async fn framework_config_put_handler(
             .into_response();
     }
 
-    let requested_token = b.http_token;
     let reg = Arc::clone(&s.registry);
-    let result = tokio::task::spawn_blocking(
-        move || -> Result<(FrameworkSection, bool), (StatusCode, String)> {
-            let existing = reg.framework_section();
-            let http_token_changed = match (&requested_token, &existing) {
-                (Some(t), Ok(ex)) => t != &ex.http_token,
-                (Some(t), Err(_)) => !t.is_empty(),
-                (None, _) => false,
-            };
-            if requested_token.is_none() {
-                let existing = existing.map_err(|e| {
-                    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-                })?;
-                section.http_token = existing.http_token;
-                section
-                    .validate()
-                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-            }
-            reg.update_framework_config(&section)
-                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-            Ok((section, http_token_changed))
-        },
-    )
+    let result = tokio::task::spawn_blocking(move || {
+        reg.update_framework_config(&section).map(|()| section)
+    })
     .await;
 
     match result {
-        Ok(Ok((section, http_token_changed))) => {
+        Ok(Ok(section)) => {
             audit::info(
                 &s.bus,
                 "core.framework.config_updated",
                 &ctx.username,
                 json!({
                     "http_addr": section.http_addr,
-                    "web_root": section.web_root,
                     "log_level": section.log_level,
-                    "http_token_changed": http_token_changed,
                 }),
             );
             Json(json!({
@@ -1323,8 +1840,8 @@ async fn framework_config_put_handler(
             }))
             .into_response()
         }
-        Ok(Err((status, msg))) => {
-            (status, Json(json!({"error": msg}))).into_response()
+        Ok(Err(e)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response()
         }
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1655,21 +2172,75 @@ async fn logs_server_handler(
     }
 }
 
+const SSE_BRIDGE_POLL_MS: u64 = 100;
+
+/// Bridge a crossbeam bus receiver into a tokio unbounded channel until the
+/// tokio receiver is dropped or the bus disconnects. Polling with a timeout
+/// lets the thread notice a closed SSE client even when no bus messages
+/// arrive; dropping `bus_rx` on exit releases its bus subscription token and
+/// `bus.gc()` prunes the dead subscriber immediately.
+fn bridge_bus_to_tokio<T, F>(
+    bus: Arc<MessageBus>,
+    bus_rx: BusReceiver,
+    tx: tokio::sync::mpsc::UnboundedSender<T>,
+    mut convert: F,
+) where
+    T: Send + 'static,
+    F: FnMut(Arc<BusMessage>) -> Option<T>,
+{
+    loop {
+        if tx.is_closed() {
+            break;
+        }
+        match bus_rx.recv_timeout(std::time::Duration::from_millis(SSE_BRIDGE_POLL_MS)) {
+            Ok(msg) => {
+                if tx.is_closed() {
+                    break;
+                }
+                if let Some(item) = convert(msg) {
+                    if tx.send(item).is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    // Explicitly drop before returning so the subscription token is released
+    // even if the loop exits through any branch, then remove the dead entry.
+    drop(bus_rx);
+    bus.gc();
+}
+
+fn spawn_sse_bridge<T, F>(
+    bus: Arc<MessageBus>,
+    name: &str,
+    bus_rx: BusReceiver,
+    tx: tokio::sync::mpsc::UnboundedSender<T>,
+    convert: F,
+) -> std::io::Result<std::thread::JoinHandle<()>>
+where
+    T: Send + 'static,
+    F: FnMut(Arc<BusMessage>) -> Option<T> + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || bridge_bus_to_tokio(bus, bus_rx, tx, convert))
+}
+
 async fn events_handler(
     State(s): State<ApiState>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let rx = s.bus.sub("*");
     let (tx, rx_tok) = tokio::sync::mpsc::unbounded_channel::<Arc<BusMessage>>();
-    std::thread::Builder::new()
-        .name("sse-bridge".into())
-        .spawn(move || {
-            for msg in rx {
-                if tx.send(msg).is_err() {
-                    break;
-                }
-            }
-        })
-        .ok();
+    let _ = spawn_sse_bridge(
+        Arc::clone(&s.bus),
+        "sse-bridge",
+        rx,
+        tx,
+        |msg| Some(msg),
+    );
     let stream = UnboundedReceiverStream::new(rx_tok).map(|msg: Arc<BusMessage>| {
         let data = json!({
             "id": msg.id, "source": msg.source,
@@ -1692,20 +2263,17 @@ async fn user_events_handler(
     let (tx, rx_tok) =
         tokio::sync::mpsc::unbounded_channel::<(Arc<BusMessage>, serde_json::Value)>();
     let shares = Arc::clone(&s.shares);
-    std::thread::Builder::new()
-        .name("user-sse-bridge".into())
-        .spawn(move || {
-            for msg in rx {
-                if let Some(payload) =
-                    crate::user_events::visible_share_event(&shares, &auth, &msg)
-                {
-                    if tx.send((msg, payload)).is_err() {
-                        break;
-                    }
-                }
-            }
-        })
-        .ok();
+    let _ = spawn_sse_bridge(
+        Arc::clone(&s.bus),
+        "user-sse-bridge",
+        rx,
+        tx,
+        move |msg: Arc<BusMessage>| {
+            let payload =
+                crate::user_events::visible_share_event(&shares, &auth, &msg)?;
+            Some((msg, payload))
+        },
+    );
     let stream = UnboundedReceiverStream::new(rx_tok).map(
         |(msg, payload): (Arc<BusMessage>, serde_json::Value)| {
             let data = json!({
@@ -1754,33 +2322,56 @@ async fn create_user_handler(
     Extension(ctx): Extension<AuthContext>,
     Json(b): Json<CreateUserBody>,
 ) -> Response {
+    let username = b.username.clone();
     let display_name = b.display_name.clone();
-    let entry = UserEntry {
-        username: b.username.clone(),
-        password_hash: UserStore::hash_password(&b.password),
-        display_name: b.display_name,
-    };
-    if let Err(e) = s.users.add_user(entry) {
-        return (StatusCode::CONFLICT, Json(json!({"error":e}))).into_response();
-    }
-
+    let password = b.password;
     let target_groups = if b.groups.is_empty() {
         vec!["user".to_string()]
     } else {
         b.groups
     };
-    for group in &target_groups {
-        if let Err(e) = s.users.add_member_to_group(group, &b.username) {
-            log::warn!("create_user: add to group '{group}': {e}");
+    let users = Arc::clone(&s.users);
+    let username_task = username.clone();
+    let display_name_task = display_name.clone();
+    let groups_task = target_groups.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        // Hash inside the blocking pool; UserStore::hash_password acquires the
+        // process-wide password hashing slot only for the Argon2 call.
+        let entry = UserEntry {
+            username: username_task.clone(),
+            password_hash: UserStore::hash_password(&password),
+            display_name: display_name_task,
+            id: String::new(),
+        };
+        users.add_user(entry)?;
+        for group in &groups_task {
+            if let Err(e) = users.add_member_to_group(group, &username_task) {
+                log::warn!("create_user: add to group '{group}': {e}");
+            }
+        }
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return user_store_error_response(e, StatusCode::CONFLICT),
+        Err(e) => {
+            log::error!("create_user task panicked: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "create user task panicked"})),
+            )
+                .into_response();
         }
     }
-    let groups = s.users.groups_for_user(&b.username);
+
+    let groups = s.users.groups_for_user(&username);
     audit::info(
         &s.bus,
         "core.user.created",
         &ctx.username,
         json!({
-            "username": &b.username,
+            "username": &username,
             "display_name": &display_name,
             "groups": groups,
         }),
@@ -1800,22 +2391,26 @@ async fn update_user_handler(
     Path(username): Path<String>,
     Json(b): Json<UpdateUserBody>,
 ) -> Response {
-    let display_name_changed = match &b.display_name {
-        Some(new_name) => s
-            .users
-            .list_users()
-            .into_iter()
-            .find(|u| u.username == username)
-            .map(|u| u.display_name != *new_name)
-            .unwrap_or(false),
-        None => false,
-    };
     let password_changed = b.password.is_some();
-    match s
-        .users
-        .update_user(&username, b.display_name, b.password.as_deref())
-    {
-        Ok(()) => {
+    let users = Arc::clone(&s.users);
+    let username_task = username.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let display_name_changed = match &b.display_name {
+            Some(new_name) => users
+                .list_users()
+                .into_iter()
+                .find(|u| u.username == username_task)
+                .map(|u| u.display_name != *new_name)
+                .unwrap_or(false),
+            None => false,
+        };
+        // UserStore::update_user hashes the password before taking any locks.
+        let res = users.update_user(&username_task, b.display_name, b.password.as_deref());
+        (res, display_name_changed)
+    })
+    .await;
+    match result {
+        Ok((Ok(()), display_name_changed)) => {
             audit::info(
                 &s.bus,
                 "core.user.updated",
@@ -1828,7 +2423,15 @@ async fn update_user_handler(
             );
             Json(json!({"ok":true})).into_response()
         }
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
+        Ok((Err(e), _)) => user_store_error_response(e, StatusCode::NOT_FOUND),
+        Err(e) => {
+            log::error!("update_user task panicked: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "update user task panicked"})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1837,6 +2440,7 @@ async fn delete_user_handler(
     Extension(ctx): Extension<AuthContext>,
     Path(username): Path<String>,
 ) -> Response {
+    let user_id = s.users.user_id_for_username(&username);
     match s.users.remove_user(&username) {
         Ok(()) => {
             // Cascade: remove user grants + reassign owned shares to admin.
@@ -1848,11 +2452,11 @@ async fn delete_user_handler(
                 &s.bus,
                 "core.user.deleted",
                 &ctx.username,
-                json!({ "username": &username }),
+                json!({ "username": &username, "user_id": user_id }),
             );
             Json(json!({"ok":true})).into_response()
         }
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
+        Err(e) => user_store_error_response(e, StatusCode::NOT_FOUND),
     }
 }
 
@@ -1889,7 +2493,7 @@ async fn create_group_handler(
             audit::info(&s.bus, "core.group.created", &ctx.username, payload);
             Json(json!({"ok":true})).into_response()
         }
-        Err(e) => (StatusCode::CONFLICT, Json(json!({"error":e}))).into_response(),
+        Err(e) => user_store_error_response(e, StatusCode::CONFLICT),
     }
 }
 
@@ -1911,7 +2515,7 @@ async fn delete_group_handler(
             );
             Json(json!({"ok":true})).into_response()
         }
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
+        Err(e) => user_store_error_response(e, StatusCode::NOT_FOUND),
     }
 }
 
@@ -1930,7 +2534,7 @@ async fn add_member_handler(
             );
             Json(json!({"ok":true})).into_response()
         }
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
+        Err(e) => user_store_error_response(e, StatusCode::NOT_FOUND),
     }
 }
 
@@ -1949,7 +2553,7 @@ async fn remove_member_handler(
             );
             Json(json!({"ok":true})).into_response()
         }
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
+        Err(e) => user_store_error_response(e, StatusCode::NOT_FOUND),
     }
 }
 
@@ -1997,7 +2601,7 @@ async fn create_apikey_handler(
             )
             .into_response()
         }
-        Err(e) => (StatusCode::CONFLICT, Json(json!({"error":e}))).into_response(),
+        Err(e) => user_store_error_response(e, StatusCode::CONFLICT),
     }
 }
 
@@ -2016,7 +2620,7 @@ async fn revoke_apikey_handler(
             );
             Json(json!({"ok":true})).into_response()
         }
-        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error":e}))).into_response(),
+        Err(e) => user_store_error_response(e, StatusCode::NOT_FOUND),
     }
 }
 
@@ -2035,8 +2639,12 @@ async fn export_config_handler(State(s): State<ApiState>) -> impl IntoResponse {
 fn render_export_config(users: &UserStore) -> String {
     let mut out = String::new();
     for u in users.list_users() {
+        out.push_str("[[users]]\n");
+        if !u.id.is_empty() {
+            out.push_str(&format!("id = {:?}\n", u.id));
+        }
         out.push_str(&format!(
-            "[[users]]\nusername = {:?}\npassword_hash = {:?}\ndisplay_name = {:?}\n\n",
+            "username = {:?}\npassword_hash = {:?}\ndisplay_name = {:?}\n\n",
             u.username, u.password_hash, u.display_name
         ));
     }
@@ -2112,6 +2720,7 @@ async fn dispatch_to_registry(
     let method = req.method().to_string();
     let uri = req.uri().clone();
     let path = path_override.unwrap_or_else(|| uri.path().to_string());
+    let log_path = redact_log_path(&path);
     let query = uri.query().unwrap_or("").to_string();
     let mut headers = HashMap::new();
     for (k, v) in req.headers() {
@@ -2119,10 +2728,18 @@ async fn dispatch_to_registry(
             headers.insert(k.to_string().to_lowercase(), v.to_string());
         }
     }
-    let body = axum::body::to_bytes(req.into_body(), 512 * 1024 * 1024)
-        .await
-        .map(|b| b.to_vec())
-        .unwrap_or_default();
+    let body = match read_body_limited(req.into_body(), MAX_BODY_BYTES).await {
+        Ok(body) => body,
+        Err((status, msg)) => {
+            log::warn!(
+                "dispatch_to_registry body error {} {} status={}",
+                method,
+                log_path,
+                status.as_u16()
+            );
+            return (status, Json(json!({"error": msg}))).into_response();
+        }
+    };
 
     let http_req = HttpRequest {
         method: method.clone(),
@@ -2138,7 +2755,7 @@ async fn dispatch_to_registry(
     log::info!(
         "dispatch_to_registry start {} {} body_bytes={}",
         method,
-        path,
+        log_path,
         body_len
     );
     // `route_http` is synchronous and may do blocking fs/zip work. Offload it
@@ -2152,119 +2769,212 @@ async fn dispatch_to_registry(
             log::error!(
                 "dispatch_to_registry panic {} {} elapsed_ms={} error={e}",
                 method,
-                path,
+                log_path,
                 start.elapsed().as_millis()
             );
             HttpResponse::internal_error("handler panicked")
         }
     };
-    log::info!(
-        "dispatch_to_registry done {} {} status={} body_bytes={} elapsed_ms={}",
-        method,
-        path,
-        resp.status,
-        resp.body.len(),
-        start.elapsed().as_millis()
-    );
+    let streamed = resp.stream.is_some();
+    let content_length = resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .map(|(_, v)| v.clone());
+    if streamed {
+        if let Some(cl) = content_length.as_deref() {
+            log::info!(
+                "dispatch_to_registry done {} {} status={} streamed=true content-length={} elapsed_ms={}",
+                method,
+                log_path,
+                resp.status,
+                cl,
+                start.elapsed().as_millis()
+            );
+        } else {
+            log::info!(
+                "dispatch_to_registry done {} {} status={} streamed=true elapsed_ms={}",
+                method,
+                log_path,
+                resp.status,
+                start.elapsed().as_millis()
+            );
+        }
+    } else if let Some(cl) = content_length.as_deref() {
+        log::info!(
+            "dispatch_to_registry done {} {} status={} body_bytes={} streamed=false content-length={} elapsed_ms={}",
+            method,
+            log_path,
+            resp.status,
+            resp.body.len(),
+            cl,
+            start.elapsed().as_millis()
+        );
+    } else {
+        log::info!(
+            "dispatch_to_registry done {} {} status={} body_bytes={} streamed=false elapsed_ms={}",
+            method,
+            log_path,
+            resp.status,
+            resp.body.len(),
+            start.elapsed().as_millis()
+        );
+    }
 
+    let HttpResponse {
+        status,
+        content_type,
+        headers,
+        body,
+        stream,
+    } = resp;
+    let body = match stream {
+        Some(stream) => Body::from_stream(stream.into_stream()),
+        None => Body::from(body),
+    };
     let mut builder = Response::builder()
-        .status(resp.status)
-        .header("content-type", &resp.content_type);
-    for (k, v) in &resp.headers {
+        .status(status)
+        .header("content-type", &content_type);
+    for (k, v) in &headers {
         builder = builder.header(k.as_str(), v.as_str());
     }
-    builder
-        .body(Body::from(resp.body))
-        .unwrap_or_else(|_| Response::new(Body::empty()))
+    match builder.body(body) {
+        Ok(response) => response,
+        Err(e) => {
+            log::error!(
+                "dispatch_to_registry response build failed {} {} error={e}",
+                method,
+                log_path
+            );
+            fallback_500_response()
+        }
+    }
+}
+
+fn fallback_500_response() -> Response {
+    let mut response = Response::new(Body::from(
+        serde_json::to_vec(&json!({"error": "internal server error"})).unwrap_or_default(),
+    ));
+    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+const MAX_BODY_BYTES: usize = 512 * 1024 * 1024;
+const SHARE_PATH_PREFIX: &str = "/api/filebrowser/s/";
+
+/// Accept at most `limit` body bytes; a length-limit error maps to 413 and any
+/// other body error (disconnect/malformed stream) maps to 400.
+async fn read_body_limited(
+    body: Body,
+    limit: usize,
+) -> Result<Vec<u8>, (StatusCode, &'static str)> {
+    match axum::body::to_bytes(body, limit).await {
+        Ok(bytes) => Ok(bytes.to_vec()),
+        Err(err) => {
+            if is_length_limit_error(&err) {
+                Err((StatusCode::PAYLOAD_TOO_LARGE, "request body too large"))
+            } else {
+                Err((StatusCode::BAD_REQUEST, "failed to read request body"))
+            }
+        }
+    }
+}
+
+fn is_length_limit_error(err: &axum::Error) -> bool {
+    use std::error::Error as StdError;
+    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = current {
+        if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+            return true;
+        }
+        current = e.source();
+    }
+    false
+}
+
+/// Redact public share tokens from paths written to logs. The route is
+/// `/api/filebrowser/s/<token>`; keep only a short prefix of the token.
+fn redact_log_path(path: &str) -> String {
+    let Some(rest) = path.strip_prefix(SHARE_PATH_PREFIX) else {
+        return path.to_string();
+    };
+    if rest.is_empty() {
+        return path.to_string();
+    }
+    let (token, suffix) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if token.is_empty() {
+        return path.to_string();
+    }
+    let shown: String = token.chars().take(8).collect();
+    format!("{SHARE_PATH_PREFIX}{shown}\u{2026}{suffix}")
 }
 
 pub fn parse_cookie<'a>(header: &'a str, name: &str) -> Option<&'a str> {
+    if name.is_empty() {
+        return None;
+    }
     for part in header.split(';') {
         let part = part.trim();
-        if let Some(rest) = part.strip_prefix(name) {
-            let val = rest.trim_start_matches('=').trim();
-            if !val.is_empty() {
-                return Some(val);
-            }
+        let Some(rest) = part.strip_prefix(name) else {
+            continue;
+        };
+        let Some(val) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let val = val.trim();
+        if !val.is_empty() {
+            return Some(val);
         }
     }
     None
 }
 
 pub fn urlencoded(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' | '/' => c.to_string(),
-            c => format!("%{:02X}", c as u32),
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
 }
 
-pub fn mime_for_path(path: &str) -> &'static str {
-    let path_lower = path.to_ascii_lowercase();
+/// Percent-decode UTF-8 bytes. Malformed escapes are kept verbatim and `+`
+/// is left as a literal plus (path/segment semantics, not form encoding).
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
-    if path_lower.ends_with(".html") || path_lower.ends_with(".htm") {
-        "text/html; charset=utf-8"
-    } else if path_lower.ends_with(".js") || path_lower.ends_with(".mjs") {
-        "application/javascript"
-    } else if path_lower.ends_with(".css") {
-        "text/css"
-    } else if path_lower.ends_with(".json") {
-        "application/json"
-    } else if path_lower.ends_with(".txt") || path_lower.ends_with(".text") {
-        "text/plain"
-    } else if path_lower.ends_with(".png") {
-        "image/png"
-    } else if path_lower.ends_with(".jpg") || path_lower.ends_with(".jpeg") {
-        "image/jpeg"
-    } else if path_lower.ends_with(".gif") {
-        "image/gif"
-    } else if path_lower.ends_with(".webp") {
-        "image/webp"
-    } else if path_lower.ends_with(".svg") {
-        "image/svg+xml"
-    } else if path_lower.ends_with(".ico") {
-        "image/x-icon"
-    } else if path_lower.ends_with(".woff") {
-        "font/woff"
-    } else if path_lower.ends_with(".woff2") {
-        "font/woff2"
-    } else if path_lower.ends_with(".ttf") {
-        "font/ttf"
-    } else if path_lower.ends_with(".otf") {
-        "font/otf"
-    } else if path_lower.ends_with(".mp4") || path_lower.ends_with(".m4v") {
-        "video/mp4"
-    } else if path_lower.ends_with(".webm") {
-        "video/webm"
-    } else if path_lower.ends_with(".mp3") {
-        "audio/mpeg"
-    } else if path_lower.ends_with(".wav") {
-        "audio/wav"
-    } else if path_lower.ends_with(".ogg") || path_lower.ends_with(".oga") {
-        "audio/ogg"
-    } else if path_lower.ends_with(".pdf") {
-        "application/pdf"
-    } else if path_lower.ends_with(".zip") {
-        "application/zip"
-    } else if path_lower.ends_with(".tar.gz") || path_lower.ends_with(".tgz") {
-        "application/gzip"
-    } else if path_lower.ends_with(".gz") || path_lower.ends_with(".gzip") {
-        "application/gzip"
-    } else if path_lower.ends_with(".tar") {
-        "application/x-tar"
-    } else if path_lower.ends_with(".rar") {
-        "application/x-rar-compressed"
-    } else if path_lower.ends_with(".doc") {
-        "application/msword"
-    } else if path_lower.ends_with(".docx") {
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    } else if path_lower.ends_with(".xls") {
-        "application/vnd.ms-excel"
-    } else if path_lower.ends_with(".xlsx") {
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    } else {
-        "application/octet-stream"
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

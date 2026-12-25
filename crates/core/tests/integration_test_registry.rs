@@ -739,3 +739,101 @@ fn clear_app_config_removes_catalog_config_and_returns_to_not_configured() {
     assert_eq!(reg.app_info("mock").unwrap().status, AppStatus::Running);
     assert_eq!(reg.app_info("mock").unwrap().config_json["theme"], "light");
 }
+
+struct SlowApp {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl App for SlowApp {
+    fn manifest(&self) -> AppManifest {
+        AppManifest {
+            name: "slow",
+            version: "1.0",
+            description: "slow handler",
+            http_prefix: Some("/api/slow"),
+            ui_prefix: None,
+            nav_label: "Slow",
+            nav_icon: "S",
+            show_in_nav: false,
+            subscriptions: &[],
+            publishes: &[],
+        }
+    }
+
+    fn start(&self, _ctx: AppContext) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn stop(&self) {}
+
+    fn handle_http(&self, _req: &HttpRequest) -> Option<HttpResponse> {
+        let _ = self.entered.send(());
+        self.release
+            .lock()
+            .unwrap()
+            .recv()
+            .expect("release signal");
+        Some(HttpResponse::ok_text("done"))
+    }
+}
+
+#[test]
+fn route_http_releases_slots_lock_before_calling_handler() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (reg, _tmp) = responder_setup();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    reg.register(Arc::new(SlowApp {
+        entered: entered_tx,
+        release: std::sync::Mutex::new(release_rx),
+    }))
+    .unwrap();
+
+    let req = HttpRequest {
+        method: "GET".to_string(),
+        path: "/api/slow/wait".to_string(),
+        query: "".to_string(),
+        headers: HashMap::new(),
+        body: vec![],
+        auth: None,
+    };
+    let route_reg = Arc::clone(&reg);
+    let route_thread = std::thread::spawn(move || route_reg.route_http(&req));
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("handler did not start");
+
+    // A writer (stopping the app) must not be blocked by the in-flight
+    // handler: the registry read lock is released before handle_http.
+    let (done_tx, done_rx) = mpsc::channel();
+    let stop_reg = Arc::clone(&reg);
+    let stop_thread = std::thread::spawn(move || {
+        let res = stop_reg.stop_app("slow");
+        let _ = done_tx.send(res);
+    });
+    let stop_result = done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("registry writer blocked while handler was running");
+    assert!(stop_result.is_ok(), "stop_app failed: {stop_result:?}");
+
+    release_tx.send(()).expect("release handler");
+    let resp = route_thread.join().expect("route thread panicked");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"done");
+    stop_thread.join().expect("stop thread panicked");
+
+    // A stopped app is skipped on subsequent dispatches.
+    let resp = reg.route_http(&HttpRequest {
+        method: "GET".to_string(),
+        path: "/api/slow/wait".to_string(),
+        query: "".to_string(),
+        headers: HashMap::new(),
+        body: vec![],
+        auth: None,
+    });
+    assert_eq!(resp.status, 404);
+}

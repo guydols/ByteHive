@@ -532,27 +532,29 @@ impl AppRegistry {
     }
 
     pub fn route_http(&self, req: &HttpRequest) -> HttpResponse {
-        let slots = self.slots.read();
-        for slot in slots.iter() {
-            if slot.status != AppStatus::Running {
-                continue;
-            }
+        let candidates: Vec<Arc<dyn App>> = {
+            let slots = self.slots.read();
+            slots
+                .iter()
+                .filter(|slot| slot.status == AppStatus::Running)
+                .filter(|slot| {
+                    slot.manifest
+                        .http_prefix
+                        .map(|p| path_matches(p, &req.path))
+                        .unwrap_or(false)
+                        || slot
+                            .manifest
+                            .ui_prefix
+                            .map(|p| path_matches(p, &req.path))
+                            .unwrap_or(false)
+                })
+                .map(|slot| Arc::clone(&slot.app))
+                .collect()
+        };
 
-            let matches = slot
-                .manifest
-                .http_prefix
-                .map(|p| path_matches(p, &req.path))
-                .unwrap_or(false)
-                || slot
-                    .manifest
-                    .ui_prefix
-                    .map(|p| path_matches(p, &req.path))
-                    .unwrap_or(false);
-
-            if matches {
-                if let Some(resp) = slot.app.handle_http(req) {
-                    return resp;
-                }
+        for app in candidates {
+            if let Some(resp) = app.handle_http(req) {
+                return resp;
             }
         }
         HttpResponse::not_found(format!("no handler for {}", req.path))

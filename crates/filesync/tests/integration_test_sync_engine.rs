@@ -8,7 +8,7 @@ use bytehive_filesync::{
     exclusions::{ExclusionConfig, Exclusions},
     hex,
     ledger::{now_ms, DeletionLedger},
-    protocol::{FileBundle, FileData, FileMetadata, TombstoneDto},
+    protocol::{FileBundle, FileData, FileMetadata, TombstoneDto, FILE_CHUNK_SIZE},
     sync_engine::{safe_relative, SyncEngine},
 };
 
@@ -43,6 +43,8 @@ fn file_bundle(rel: &str, content: &[u8]) -> FileBundle {
             },
             content: content.to_vec(),
             action_ms: None,
+
+            base_hash: None,
         }],
         bundle_id: 1,
     }
@@ -61,6 +63,8 @@ fn dir_bundle(rel: &str) -> FileBundle {
             },
             content: vec![],
             action_ms: None,
+
+            base_hash: None,
         }],
         bundle_id: 2,
     }
@@ -151,6 +155,8 @@ fn apply_bundle_rejects_path_traversal() {
             },
             content: b"evil".to_vec(),
             action_ms: None,
+
+            base_hash: None,
         }],
         bundle_id: 99,
     };
@@ -176,6 +182,8 @@ fn apply_bundle_rejects_absolute_path() {
             },
             content: b"evil".to_vec(),
             action_ms: None,
+
+            base_hash: None,
         }],
         bundle_id: 100,
     };
@@ -213,6 +221,8 @@ fn apply_bundle_handles_multiple_files_in_one_bundle() {
                 },
                 content: b"a".to_vec(),
                 action_ms: None,
+
+                base_hash: None,
             },
             FileData {
                 metadata: FileMetadata {
@@ -225,6 +235,8 @@ fn apply_bundle_handles_multiple_files_in_one_bundle() {
                 },
                 content: b"b".to_vec(),
                 action_ms: None,
+
+                base_hash: None,
             },
         ],
         bundle_id: 5,
@@ -532,10 +544,11 @@ fn large_file_finish_detects_missing_chunks() {
     all_content.extend_from_slice(&chunk1);
     let hash: [u8; 32] = blake3::hash(&all_content).into();
     let rel = PathBuf::from("partial.bin");
+    // Declared size spans two FILE_CHUNK_SIZE chunks (geometry validation).
     let meta = FileMetadata {
         change_sequence: 0,
         rel_path: rel.clone(),
-        size: all_content.len() as u64,
+        size: (FILE_CHUNK_SIZE as u64) + 1024,
         hash,
         modified_ms: 0,
         is_dir: false,
@@ -692,7 +705,7 @@ fn clear_in_progress_removes_assembly() {
     let meta = FileMetadata {
         change_sequence: 0,
         rel_path: PathBuf::from("bigfile.bin"),
-        size: 1024,
+        size: (FILE_CHUNK_SIZE as u64) + 1,
         hash: [0u8; 32],
         modified_ms: 0,
         is_dir: false,
@@ -732,7 +745,7 @@ fn apply_deletes_records_tombstone_with_prev_info() {
     assert!(!dir.join("victim.txt").exists());
 
     // Read back through the persisted ledger (public API only).
-    let tomb = DeletionLedger::load(&dir)
+    let tomb = DeletionLedger::load(&dir).unwrap()
         .get(&PathBuf::from("victim.txt"))
         .cloned()
         .expect("tombstone must be recorded");
@@ -751,7 +764,7 @@ fn apply_deletes_absent_path_still_records_tombstone() {
         .apply_deletes(&[PathBuf::from("ghost.txt")], 42, "node-peer")
         .unwrap();
     assert_eq!(n, 1);
-    let tomb = DeletionLedger::load(&dir)
+    let tomb = DeletionLedger::load(&dir).unwrap()
         .get(&PathBuf::from("ghost.txt"))
         .cloned()
         .expect("absent path must still get a tombstone");
@@ -772,7 +785,7 @@ fn apply_deletes_preserves_sender_timestamp_lww() {
         .apply_deletes(&[PathBuf::from("a.txt")], 100, "n2")
         .unwrap();
     assert_eq!(
-        DeletionLedger::load(&dir)
+        DeletionLedger::load(&dir).unwrap()
             .get(&PathBuf::from("a.txt"))
             .unwrap()
             .deleter_node,
@@ -817,7 +830,7 @@ fn prune_ledger_drops_expired_only() {
     }]);
     engine.record_delete(PathBuf::from("fresh.txt"), now_ms(), "n", None, None);
     assert_eq!(engine.prune_ledger(), 1);
-    let loaded = DeletionLedger::load(&dir);
+    let loaded = DeletionLedger::load(&dir).unwrap();
     assert!(!loaded.contains(&PathBuf::from("old.txt")));
     assert!(loaded.contains(&PathBuf::from("fresh.txt")));
     fs::remove_dir_all(&dir).unwrap();
@@ -829,7 +842,7 @@ fn clear_tombstones_removes_on_recreate_win() {
     let engine = make_engine(dir.clone());
     engine.record_delete(PathBuf::from("back.txt"), 100, "n", None, None);
     engine.clear_tombstones(&[PathBuf::from("back.txt")]);
-    assert!(!DeletionLedger::load(&dir).contains(&PathBuf::from("back.txt")));
+    assert!(!DeletionLedger::load(&dir).unwrap().contains(&PathBuf::from("back.txt")));
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -846,4 +859,181 @@ fn scan_missing_root_errors_and_keeps_old_manifest() {
     let m2 = eng.get_manifest();
     assert!(m2.files.contains_key(Path::new("keep.txt")));
     assert_eq!(m2.files.len(), m1.files.len());
+}
+
+#[test]
+fn synced_hash_persists_restarts_and_falls_back_to_manifest_cache() {
+    let dir = tmp_dir("synced_persist");
+    let rel = PathBuf::from("a.txt");
+    fs::write(dir.join(&rel), b"abc").unwrap();
+    let h: [u8; 32] = blake3::hash(b"abc").into();
+    {
+        let engine = make_engine(dir.clone());
+        assert_eq!(engine.synced_hash(&rel), None);
+        engine.note_received(&rel, h);
+        assert_eq!(engine.synced_hash(&rel), Some(h));
+    }
+    {
+        let engine = make_engine(dir.clone());
+        assert_eq!(
+            engine.synced_hash(&rel),
+            Some(h),
+            "baseline must persist across restart"
+        );
+        // Clearing on delete persists too.
+        engine.apply_deletes(&[rel.clone()], 1_000, "peer").unwrap();
+        assert_eq!(engine.synced_hash(&rel), None);
+    }
+    {
+        let engine = make_engine(dir.clone());
+        assert_eq!(
+            engine.synced_hash(&rel),
+            None,
+            "cleared baseline must stay cleared after restart"
+        );
+    }
+
+    // Missing synced-hashes.json falls back to manifest cache hashes.
+    let dir2 = tmp_dir("synced_cache_fallback");
+    let rel2 = PathBuf::from("b.txt");
+    fs::write(dir2.join(&rel2), b"xyz").unwrap();
+    let h2: [u8; 32] = blake3::hash(b"xyz").into();
+    {
+        let engine = make_engine(dir2.clone());
+        engine.scan().unwrap();
+        assert_eq!(engine.synced_hash(&rel2), None);
+    }
+    let _ = fs::remove_file(dir2.join(".bh_filesync").join("synced-hashes.json"));
+    let engine = make_engine(dir2.clone());
+    assert_eq!(engine.synced_hash(&rel2), Some(h2));
+    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&dir2).unwrap();
+}
+
+#[test]
+fn synced_hash_updates_on_bundle_large_file_and_clears_on_rename() {
+    let dir = tmp_dir("synced_updates");
+    let engine = make_engine(dir.clone());
+    let rel = PathBuf::from("f.bin");
+    let h1: [u8; 32] = blake3::hash(b"one").into();
+    engine
+        .apply_bundle(&file_bundle("f.bin", b"one"))
+        .unwrap();
+    assert_eq!(engine.synced_hash(&rel), Some(h1));
+
+    let h2: [u8; 32] = blake3::hash(b"two").into();
+    let meta = FileMetadata {
+        change_sequence: 0,
+        rel_path: rel.clone(),
+        size: 3,
+        hash: h2,
+        modified_ms: 2_000,
+        is_dir: false,
+    };
+    engine.begin_large_file(meta, 1).unwrap();
+    engine.receive_large_file_chunk(&rel, 0, b"two").unwrap();
+    engine.finish_large_file(&rel, h2).unwrap();
+    assert_eq!(engine.synced_hash(&rel), Some(h2));
+
+    engine
+        .apply_rename(&rel, &PathBuf::from("g.bin"))
+        .unwrap();
+    assert_eq!(engine.synced_hash(&rel), None);
+    assert_eq!(engine.synced_hash(&PathBuf::from("g.bin")), None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn large_file_geometry_validation_rejects_untrusted_input() {
+    use bytehive_filesync::sync_engine::MAX_LARGE_FILE_BYTES;
+    let dir = tmp_dir("lf_validation");
+    let engine = make_engine(dir.clone());
+    let rel = PathBuf::from("big.bin");
+    let mk = |size: u64| FileMetadata {
+        change_sequence: 0,
+        rel_path: rel.clone(),
+        size,
+        hash: [0u8; 32],
+        modified_ms: 0,
+        is_dir: false,
+    };
+
+    // u32::MAX chunks with a 1-byte file: rejected immediately, no huge
+    // HashSet allocation / no staging file.
+    let err = engine.begin_large_file(mk(1), u32::MAX).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(!dir.join(".bh_filesync").join("transfers").exists());
+
+    // Chunk count mismatch.
+    let err = engine
+        .begin_large_file(mk(FILE_CHUNK_SIZE as u64 + 1), 1)
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // Oversized declared file.
+    let too_big = MAX_LARGE_FILE_BYTES + 1;
+    let chunks = (too_big.div_ceil(FILE_CHUNK_SIZE as u64)) as u32;
+    let err = engine.begin_large_file(mk(too_big), chunks).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // Valid 1-byte/1-chunk transfer: out-of-range index, oversized chunk and
+    // writes beyond declared size are rejected; valid flow still works.
+    engine
+        .begin_large_file(mk(1), 1)
+        .unwrap();
+    let err = match engine.receive_large_file_chunk(&rel, 1, b"x") {
+        Err(e) => e,
+        Ok(_) => panic!("out-of-range chunk index must be rejected"),
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let err = match engine.receive_large_file_chunk(&rel, 0, b"xy") {
+        Err(e) => e,
+        Ok(_) => panic!("chunk beyond declared size must be rejected"),
+    };
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    engine.receive_large_file_chunk(&rel, 0, b"z").unwrap();
+    let hash: [u8; 32] = blake3::hash(b"z").into();
+    engine.finish_large_file(&rel, hash).unwrap();
+    assert_eq!(fs::read(dir.join(&rel)).unwrap(), b"z");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn concurrent_synced_hash_persists_keep_all_baselines() {
+    let dir = tmp_dir("synced_persist_stress");
+    let engine = Arc::new(make_engine(dir.clone()));
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for t in 0..8usize {
+        let engine = Arc::clone(&engine);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for i in 0..10usize {
+                let path = PathBuf::from(format!("p-{t}-{i}.bin"));
+                let mut hash = [0u8; 32];
+                hash[0] = t as u8;
+                hash[1] = i as u8;
+                engine.note_synced_batch(vec![(path, hash)]);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let reloaded = make_engine(dir.clone());
+    for t in 0..8usize {
+        for i in 0..10usize {
+            let path = PathBuf::from(format!("p-{t}-{i}.bin"));
+            let mut hash = [0u8; 32];
+            hash[0] = t as u8;
+            hash[1] = i as u8;
+            assert_eq!(
+                reloaded.synced_hash(&path),
+                Some(hash),
+                "baseline for {path:?} must survive concurrent persists"
+            );
+        }
+    }
+    fs::remove_dir_all(&dir).unwrap();
 }

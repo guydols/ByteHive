@@ -1,9 +1,9 @@
 use bytehive_core::app::{App, AppContext, AppManifest};
 use bytehive_core::error::CoreError;
-use bytehive_core::http::{mime_for_path, ApiServerHandle, HttpRequest, HttpResponse};
-use bytehive_core::users::{UserEntry, UserStore};
+use bytehive_core::http::{ApiServerHandle, HttpRequest, HttpResponse};
+use bytehive_core::users::{ApiKey, Group, UserEntry, UserStore};
 use bytehive_core::{
-    ApiServer, AppRegistry, Auth, FrameworkConfig, MessageBus, ShareDef, ShareStore,
+    ApiServer, AppRegistry, FrameworkConfig, MessageBus, ShareDef, ShareStore,
 };
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -47,13 +47,11 @@ impl Harness {
 
 fn start_harness(
     users: Arc<UserStore>,
-    web_root: &str,
     config_dir: &Path,
     configure: impl FnOnce(&Arc<AppRegistry>),
 ) -> Harness {
     start_harness_with_config(
         users,
-        web_root,
         config_dir,
         Arc::new(FrameworkConfig::default()),
         configure,
@@ -62,7 +60,6 @@ fn start_harness(
 
 fn start_harness_with_config(
     users: Arc<UserStore>,
-    web_root: &str,
     config_dir: &Path,
     config: Arc<FrameworkConfig>,
     configure: impl FnOnce(&Arc<AppRegistry>),
@@ -84,10 +81,8 @@ fn start_harness_with_config(
         addr.clone(),
         registry.clone(),
         bus.clone(),
-        Arc::new(Auth::new("secret")),
         users.clone(),
         shares,
-        web_root.to_string(),
     );
     let handle = server.start_with_listener_shutdown(listener).unwrap();
 
@@ -99,7 +94,7 @@ fn start_harness_with_config(
 }
 
 fn admin_users_with_token() -> Arc<UserStore> {
-    let users = UserStore::new(vec![], vec![], vec![], "admin-token-xyz", None, String::new());
+    let users = UserStore::new(vec![], vec![], vec![], None, String::new());
     users.complete_setup("adminpass123").unwrap();
     users
 }
@@ -223,12 +218,9 @@ impl App for EchoApp {
 #[tokio::test]
 async fn setup_flow_pages_icons_and_static_files() {
     let tmp = tempfile::tempdir().unwrap();
-    let web_root = tmp.path().join("web");
-    std::fs::create_dir_all(&web_root).unwrap();
-    std::fs::write(web_root.join("hello.txt"), b"hi there").unwrap();
 
     let users = UserStore::empty();
-    let h = start_harness(users.clone(), web_root.to_str().unwrap(), tmp.path(), |_| {});
+    let h = start_harness(users.clone(), tmp.path(), |_| {});
     let c = h.client();
 
     // Before setup everything funnels to /setup.
@@ -308,53 +300,26 @@ async fn setup_flow_pages_icons_and_static_files() {
         assert!(!r.bytes().await.unwrap().is_empty());
     }
 
-    // Static files.
+    // The old /web static route has been removed entirely.
     let r = c.get(h.url("/web/hello.txt")).send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    assert_eq!(r.headers()["content-type"], "text/plain");
-    assert_eq!(r.bytes().await.unwrap().as_ref(), b"hi there");
-    let r = c.get(h.url("/web/missing.txt")).send().await.unwrap();
     assert_eq!(r.status(), 404);
 }
 
 #[tokio::test]
-async fn static_handler_without_web_root_and_mime_types() {
+async fn static_web_route_is_gone_even_if_legacy_web_root_is_configured() {
     let tmp = tempfile::tempdir().unwrap();
-    let h = start_harness(UserStore::empty(), "", tmp.path(), |_| {});
+    let web_root = tmp.path().join("web");
+    std::fs::create_dir_all(&web_root).unwrap();
+    std::fs::write(web_root.join("hello.txt"), b"hi there").unwrap();
+    let config = Arc::new(FrameworkConfig::from_toml(&format!(
+        "[framework]\nhttp_addr = \"127.0.0.1:0\"\nweb_root = {:?}\n",
+        web_root.to_string_lossy()
+    ))
+    .unwrap());
+    let h = start_harness_with_config(UserStore::empty(), tmp.path(), config, |_| {});
     let c = h.client();
-    let r = c.get(h.url("/web/anything.txt")).send().await.unwrap();
+    let r = c.get(h.url("/web/hello.txt")).send().await.unwrap();
     assert_eq!(r.status(), 404);
-    assert!(r.text().await.unwrap().contains("no web_root configured"));
-
-    // Exercise every MIME branch.
-    for (file, ct) in [
-        ("a.htm", "text/html; charset=utf-8"),
-        ("a.mjs", "application/javascript"),
-        ("a.text", "text/plain"),
-        ("a.png", "image/png"),
-        ("a.jpeg", "image/jpeg"),
-        ("a.gif", "image/gif"),
-        ("a.webp", "image/webp"),
-        ("a.ico", "image/x-icon"),
-        ("a.woff", "font/woff"),
-        ("a.woff2", "font/woff2"),
-        ("a.ttf", "font/ttf"),
-        ("a.otf", "font/otf"),
-        ("a.m4v", "video/mp4"),
-        ("a.webm", "video/webm"),
-        ("a.mp3", "audio/mpeg"),
-        ("a.wav", "audio/wav"),
-        ("a.oga", "audio/ogg"),
-        ("a.tgz", "application/gzip"),
-        ("a.gz", "application/gzip"),
-        ("a.tar", "application/x-tar"),
-        ("a.rar", "application/x-rar-compressed"),
-        ("a.xls", "application/vnd.ms-excel"),
-        ("a.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-        ("a.bin", "application/octet-stream"),
-    ] {
-        assert_eq!(mime_for_path(file), ct, "file {file}");
-    }
 }
 
 #[tokio::test]
@@ -366,6 +331,7 @@ async fn middleware_me_logout_and_role_injection() {
             username: "bob".into(),
             password_hash: UserStore::hash_password("bobpass123"),
             display_name: "Bob".into(),
+            id: String::new(),
         })
         .unwrap();
     users.add_member_to_group("user", "bob").unwrap();
@@ -374,11 +340,12 @@ async fn middleware_me_logout_and_role_injection() {
             username: "ro".into(),
             password_hash: UserStore::hash_password("ropass123"),
             display_name: "Read Only".into(),
+            id: String::new(),
         })
         .unwrap();
 
     let echo = EchoApp::new("mock", "/api/mock", "/apps/mock");
-    let h = start_harness(users.clone(), "", tmp.path(), |reg| {
+    let h = start_harness(users.clone(), tmp.path(), |reg| {
         reg.register(echo.clone()).unwrap();
     });
     let c = h.client();
@@ -424,20 +391,20 @@ async fn middleware_me_logout_and_role_injection() {
     assert_eq!(body["status"], "ok");
     assert!(body["apps"].is_array());
 
-    // Admin token via query param and Authorization header.
+    // Removed admin token/query-token auth: both are rejected now.
     let r = c
         .get(h.url("/api/core/status?token=admin-token-xyz"))
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
+    assert_eq!(r.status(), 401);
     let r = c
         .get(h.url("/api/core/status"))
         .header("Authorization", "Bearer admin-token-xyz")
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
+    assert_eq!(r.status(), 401);
 
     // Session token as bearer (triggers refresh via bearer fallback).
     let r = c
@@ -452,7 +419,7 @@ async fn middleware_me_logout_and_role_injection() {
     let r = c
         .get(h.url("/api/core/status"))
         .header("Cookie", "cc_session=bogus")
-        .header("Authorization", "Bearer admin-token-xyz")
+        .header("Authorization", format!("Bearer {admin_token}"))
         .send()
         .await
         .unwrap();
@@ -585,7 +552,7 @@ async fn middleware_me_logout_and_role_injection() {
 async fn admin_users_groups_apikeys_crud_and_export() {
     let tmp = tempfile::tempdir().unwrap();
     let users = admin_users();
-    let h = start_harness(users.clone(), "", tmp.path(), |_| {});
+    let h = start_harness(users.clone(), tmp.path(), |_| {});
     let c = h.client();
     let (admin_cookie, _) = login(&c, &h, "admin", "adminpass123").await;
 
@@ -868,10 +835,10 @@ async fn export_config_with_invalid_raw_snapshot_and_expiring_key() {
             username: "admin".into(),
             password_hash: UserStore::hash_password("adminpass123"),
             display_name: "Admin".into(),
+            id: String::new(),
         }],
         vec![],
         vec![],
-        "tok",
         None,
         "{ this is not valid toml".to_string(),
     );
@@ -879,7 +846,7 @@ async fn export_config_with_invalid_raw_snapshot_and_expiring_key() {
     users
         .create_api_key("expiring", "admin", Some(9_999_999_999_999))
         .unwrap();
-    let h = start_harness(users, "", tmp.path(), |_| {});
+    let h = start_harness(users, tmp.path(), |_| {});
     let c = h.client();
     let (cookie, _) = login(&c, &h, "admin", "adminpass123").await;
     let r = c
@@ -917,7 +884,7 @@ async fn list_shares_endpoint_returns_configured_shares_for_admin() {
         ],
         ..FrameworkConfig::default()
     });
-    let h = start_harness_with_config(users, "", tmp.path(), config, |_| {});
+    let h = start_harness_with_config(users, tmp.path(), config, |_| {});
     let c = h.client();
 
     // Unauthenticated requests are rejected by the admin middleware.
@@ -971,7 +938,7 @@ async fn list_share_folders_endpoint_lists_nested_dirs_safely_for_admin() {
         }],
         ..FrameworkConfig::default()
     });
-    let h = start_harness_with_config(users, "", tmp.path(), config, |_| {});
+    let h = start_harness_with_config(users, tmp.path(), config, |_| {});
     let c = h.client();
 
     // Unauthenticated -> 401.
@@ -1048,7 +1015,7 @@ async fn app_lifecycle_handlers_and_share_and_panic_dispatch() {
     let users = admin_users();
     let mock = EchoApp::new("mock", "/api/mock", "/apps/mock");
     let fb = EchoApp::new("fb", "/api/filebrowser", "/apps/fb");
-    let h = start_harness(users, "", tmp.path(), |reg| {
+    let h = start_harness(users, tmp.path(), |reg| {
         reg.register(mock.clone()).unwrap();
         reg.register(fb.clone()).unwrap();
     });
@@ -1243,7 +1210,7 @@ async fn app_lifecycle_handlers_and_share_and_panic_dispatch() {
 async fn me_settings_get_patch_and_events_sse() {
     let tmp = tempfile::tempdir().unwrap();
     let users = admin_users();
-    let h = start_harness(users, "", tmp.path(), |_| {});
+    let h = start_harness(users, tmp.path(), |_| {});
     let c = h.client();
     let (cookie, _) = login(&c, &h, "admin", "adminpass123").await;
 
@@ -1383,3 +1350,351 @@ async fn me_settings_get_patch_and_events_sse() {
     assert!(text.contains("\"hello\":\"world\""), "{text}");
 }
 
+
+struct StreamTestApp {
+    file_path: std::path::PathBuf,
+    file_len: u64,
+}
+
+impl App for StreamTestApp {
+    fn manifest(&self) -> AppManifest {
+        AppManifest {
+            name: "streamtest",
+            version: "1.0",
+            description: "streaming test app",
+            http_prefix: Some("/api/streamtest"),
+            ui_prefix: None,
+            nav_label: "Stream",
+            nav_icon: "S",
+            show_in_nav: false,
+            subscriptions: &[],
+            publishes: &[],
+        }
+    }
+
+    fn start(&self, _ctx: AppContext) -> Result<(), CoreError> {
+        Ok(())
+    }
+
+    fn stop(&self) {}
+
+    fn handle_http(&self, req: &HttpRequest) -> Option<HttpResponse> {
+        use std::io::{Seek, SeekFrom};
+        match req.path.as_str() {
+            "/api/streamtest/file" => {
+                let file = std::fs::File::open(&self.file_path).ok()?;
+                let headers = std::collections::HashMap::from([(
+                    "x-stream-test".to_string(),
+                    "yes".to_string(),
+                )]);
+                Some(HttpResponse::streaming_file(
+                    200,
+                    "application/octet-stream",
+                    headers,
+                    file,
+                    Some(self.file_len),
+                ))
+            }
+            "/api/streamtest/partial" => {
+                let mut file = std::fs::File::open(&self.file_path).ok()?;
+                file.seek(SeekFrom::Start(4)).ok()?;
+                Some(HttpResponse::streaming_file(
+                    206,
+                    "application/octet-stream",
+                    std::collections::HashMap::new(),
+                    file,
+                    Some(6),
+                ))
+            }
+            "/api/streamtest/badheader" => {
+                let file = std::fs::File::open(&self.file_path).ok()?;
+                let mut headers = std::collections::HashMap::new();
+                headers.insert("x-bad".to_string(), "bad\nheader".to_string());
+                Some(HttpResponse::streaming_file(
+                    200,
+                    "application/octet-stream",
+                    headers,
+                    file,
+                    Some(0),
+                ))
+            }
+            _ => Some(HttpResponse::raw(
+                200,
+                "text/plain",
+                std::collections::HashMap::new(),
+                b"raw-body".to_vec(),
+            )),
+        }
+    }
+}
+
+#[tokio::test]
+async fn streaming_http_response_over_real_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("stream.bin");
+    let content: Vec<u8> = (0..(150 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&path, &content).unwrap();
+    let len = content.len() as u64;
+
+    let users = admin_users();
+    let h = start_harness(users, tmp.path(), |reg| {
+        reg.register(Arc::new(StreamTestApp {
+            file_path: path.clone(),
+            file_len: len,
+        }))
+        .unwrap();
+    });
+    let c = h.client();
+    let (cookie, _) = login(&c, &h, "admin", "adminpass123").await;
+
+    let r = c
+        .get(h.url("/api/streamtest/file"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-stream-test"], "yes");
+    assert_eq!(r.headers()["content-type"], "application/octet-stream");
+    assert_eq!(r.headers()["content-length"], len.to_string());
+    assert_eq!(r.bytes().await.unwrap().as_ref(), content.as_slice());
+
+    let r = c
+        .get(h.url("/api/streamtest/partial"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 206);
+    assert_eq!(r.headers()["content-length"], "6");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &content[4..10]);
+
+    // Buffered raw responses still work.
+    let r = c
+        .get(h.url("/api/streamtest/raw"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.text().await.unwrap(), "raw-body");
+
+    // Invalid response header from an app becomes a logged 500, not empty 200.
+    let r = c
+        .get(h.url("/api/streamtest/badheader"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 500);
+    let body: Value = r.json().await.unwrap();
+    assert!(body["error"].as_str().is_some(), "{body}");
+}
+
+#[tokio::test]
+async fn user_group_key_persist_failures_return_500_and_keep_validation_statuses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let blocker = tmp.path().join("blocker");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let users = UserStore::new(
+        vec![UserEntry {
+            username: "admin".into(),
+            password_hash: UserStore::hash_password("adminpass123"),
+            display_name: "Administrator".into(),
+            id: "admin-id".into(),
+        }],
+        vec![
+            Group {
+                name: "admin".into(),
+                description: "admins".into(),
+                members: vec!["admin".into()],
+            },
+            Group {
+                name: "user".into(),
+                description: "users".into(),
+                members: vec![],
+            },
+            Group {
+                name: "custom".into(),
+                description: "custom".into(),
+                members: vec!["admin".into()],
+            },
+        ],
+        vec![ApiKey {
+            name: "existing".into(),
+            key: "existing-key".into(),
+            as_user: "admin".into(),
+            expires_ms: None,
+            created_at: 1,
+        }],
+        Some(blocker.join("config.toml")),
+        "[framework]\nhttp_addr = \"127.0.0.1:0\"\n".into(),
+    );
+    let h = start_harness(users.clone(), tmp.path(), |_| {});
+    let c = h.client();
+    let (cookie, _) = login(&c, &h, "admin", "adminpass123").await;
+
+    async fn expect_status(
+        resp: reqwest::Response,
+        expected: u16,
+        context: &str,
+    ) -> Value {
+        let status = resp.status().as_u16();
+        let body: Value = resp.json().await.unwrap_or(Value::Null);
+        assert_eq!(status, expected, "{context}: body={body}");
+        body
+    }
+
+    // Create / update / delete user all fail to persist -> 500.
+    let r = c
+        .post(h.url("/api/core/users"))
+        .header("Cookie", &cookie)
+        .json(&json!({"username": "alice", "password": "alicepass123"}))
+        .send()
+        .await
+        .unwrap();
+    let body = expect_status(r, 500, "create user persist failure").await;
+    assert!(
+        body["error"].as_str().unwrap().contains("persist"),
+        "{body}"
+    );
+    assert!(users.list_users().iter().all(|u| u.username != "alice"));
+
+    let r = c
+        .put(h.url("/api/core/users/admin"))
+        .header("Cookie", &cookie)
+        .json(&json!({"display_name": "Changed"}))
+        .send()
+        .await
+        .unwrap();
+    expect_status(r, 500, "update user persist failure").await;
+    assert_eq!(users.list_users()[0].display_name, "Administrator");
+
+    let r = c
+        .delete(h.url("/api/core/users/admin"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    expect_status(r, 500, "delete user persist failure").await;
+    assert!(users.list_users().iter().any(|u| u.username == "admin"));
+
+    // Groups and membership mutations -> 500.
+    let r = c
+        .post(h.url("/api/core/groups"))
+        .header("Cookie", &cookie)
+        .json(&json!({"name": "team"}))
+        .send()
+        .await
+        .unwrap();
+    expect_status(r, 500, "create group persist failure").await;
+    let r = c
+        .delete(h.url("/api/core/groups/custom"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    expect_status(r, 500, "delete group persist failure").await;
+    let r = c
+        .post(h.url("/api/core/groups/custom/members/bob"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    expect_status(r, 500, "add member persist failure").await;
+    let r = c
+        .delete(h.url("/api/core/groups/custom/members/admin"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    expect_status(r, 500, "remove member persist failure").await;
+
+    // API keys -> 500.
+    let r = c
+        .post(h.url("/api/core/apikeys"))
+        .header("Cookie", &cookie)
+        .json(&json!({"name": "newkey", "as_user": "admin"}))
+        .send()
+        .await
+        .unwrap();
+    expect_status(r, 500, "create key persist failure").await;
+    let r = c
+        .delete(h.url("/api/core/apikeys/existing"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    expect_status(r, 500, "revoke key persist failure").await;
+
+    // Not-found/conflict statuses are unchanged.
+    let r = c
+        .put(h.url("/api/core/users/nobody"))
+        .header("Cookie", &cookie)
+        .json(&json!({"display_name": "x"}))
+        .send()
+        .await
+        .unwrap();
+    expect_status(r, 404, "missing user").await;
+    let r = c
+        .delete(h.url("/api/core/users/nobody"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    expect_status(r, 404, "delete missing user").await;
+    let r = c
+        .post(h.url("/api/core/users"))
+        .header("Cookie", &cookie)
+        .json(&json!({"username": "admin", "password": "x"}))
+        .send()
+        .await
+        .unwrap();
+    expect_status(r, 409, "duplicate user").await;
+    let r = c
+        .post(h.url("/api/core/groups"))
+        .header("Cookie", &cookie)
+        .json(&json!({"name": "admin"}))
+        .send()
+        .await
+        .unwrap();
+    expect_status(r, 409, "duplicate group").await;
+    let r = c
+        .post(h.url("/api/core/apikeys"))
+        .header("Cookie", &cookie)
+        .json(&json!({"name": "existing", "as_user": "admin"}))
+        .send()
+        .await
+        .unwrap();
+    expect_status(r, 409, "duplicate key").await;
+}
+
+#[tokio::test]
+async fn setup_persist_failure_returns_500_and_leaves_setup_pending() {
+    let tmp = tempfile::tempdir().unwrap();
+    let blocker = tmp.path().join("blocker");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let users = UserStore::new(
+        vec![],
+        vec![],
+        vec![],
+        Some(blocker.join("config.toml")),
+        "[framework]\nhttp_addr = \"127.0.0.1:0\"\n".into(),
+    );
+    let h = start_harness(users.clone(), tmp.path(), |_| {});
+    let c = h.client();
+    let r = c
+        .post(h.url("/api/auth/setup"))
+        .json(&json!({"password": "adminpass123"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 500);
+    let body: Value = r.json().await.unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains("persist"),
+        "{body}"
+    );
+    assert!(users.needs_setup());
+    assert!(users.list_users().is_empty());
+}

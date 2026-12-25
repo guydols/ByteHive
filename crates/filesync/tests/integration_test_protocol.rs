@@ -35,6 +35,8 @@ fn bundle_msg(filename: &str, content: &[u8]) -> Message {
             },
             content: content.to_vec(),
             action_ms: None,
+
+            base_hash: None,
         }],
         bundle_id: 42,
     })
@@ -168,6 +170,8 @@ fn roundtrip_large_file_start() {
         metadata,
         total_chunks: 4,
         action_ms: Some(777),
+
+        base_hash: None,
     };
     let frame = serialise_message(&msg).unwrap();
     let mut cur = Cursor::new(frame);
@@ -176,6 +180,8 @@ fn roundtrip_large_file_start() {
             metadata: m,
             total_chunks,
             action_ms,
+
+            base_hash: None,
         } => {
             assert_eq!(action_ms, Some(777));
             assert_eq!(total_chunks, 4);

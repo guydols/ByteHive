@@ -120,12 +120,6 @@ pub struct FrameworkSection {
     #[serde(default = "default_http_addr")]
     pub http_addr: String,
 
-    #[serde(default)]
-    pub http_token: String,
-
-    #[serde(default)]
-    pub web_root: String,
-
     #[serde(default = "default_log_level")]
     pub log_level: String,
 }
@@ -134,8 +128,6 @@ impl Default for FrameworkSection {
     fn default() -> Self {
         Self {
             http_addr: default_http_addr(),
-            http_token: String::new(),
-            web_root: String::new(),
             log_level: default_log_level(),
         }
     }
@@ -143,13 +135,10 @@ impl Default for FrameworkSection {
 
 impl FrameworkSection {
     /// Return a copy with surrounding whitespace trimmed from the fields
-    /// where trimming is meaningful (`http_addr`, `web_root`, `log_level`).
-    /// The token is left verbatim so secrets are never silently altered.
+    /// where trimming is meaningful (`http_addr`, `log_level`).
     pub fn normalized(&self) -> Self {
         Self {
             http_addr: self.http_addr.trim().to_string(),
-            http_token: self.http_token.clone(),
-            web_root: self.web_root.trim().to_string(),
             log_level: self.log_level.trim().to_string(),
         }
     }
@@ -159,8 +148,6 @@ impl FrameworkSection {
     /// * `http_addr`: trimmed non-empty `host:port` (hostname or bracketed
     ///   IPv6; port 1..=65535; no whitespace or control characters).
     /// * `log_level`: one of `trace|debug|info|warn|error`.
-    /// * `web_root`: may be empty; no control characters or newlines.
-    /// * `http_token`: may be empty; no control characters or newlines.
     pub fn validate(&self) -> Result<(), CoreError> {
         let addr = self.http_addr.trim();
         if addr.is_empty() {
@@ -241,16 +228,6 @@ impl FrameworkSection {
             }
         }
 
-        if self.web_root.chars().any(|c| c.is_control() || c == '\n' || c == '\r') {
-            return Err(CoreError::Config(
-                "web_root must not contain control characters or newlines".into(),
-            ));
-        }
-        if self.http_token.chars().any(|c| c.is_control() || c == '\n' || c == '\r') {
-            return Err(CoreError::Config(
-                "http_token must not contain control characters or newlines".into(),
-            ));
-        }
         Ok(())
     }
 }

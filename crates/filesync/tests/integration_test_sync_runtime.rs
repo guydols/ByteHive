@@ -31,7 +31,7 @@ use bytehive_filesync::known_hosts::KnownClients;
 use bytehive_filesync::protocol::Message;
 use bytehive_filesync::sync_engine::SyncEngine;
 use bytehive_filesync::tripwire::{
-    hold_id, trips, HoldOrigin,
+    client_ref, trips, HoldOrigin,
 };
 use bytehive_filesync::FileSyncApp;
 
@@ -392,12 +392,14 @@ fn server_rescan_hold_is_redetected_after_restart_from_manifest_cache() {
         report.deleted_paths.len() as u64
     ));
     let rec = srv.server.check_scan_report("s1", &report).unwrap();
-    assert_eq!(rec.hold_id, hold_id("s1", HoldOrigin::ServerRescan, &deleted));
+    assert!(rec.hold_id.starts_with("server-rescan-"));
+    assert!(!rec.hold_id.is_empty());
     assert_eq!(rec.origin, HoldOrigin::ServerRescan);
+    assert_eq!(rec.paths.len(), deleted.len());
 }
 
 #[test]
-fn inbound_hold_redetected_after_server_restart_same_hold_id() {
+fn inbound_hold_persisted_across_server_restart_same_hold_id() {
     let dir = tmp_dir("restart_inbound");
     let root = make_share_root(&dir, "root", "s1", MarkerState::Bound);
     seed_files(&root, 600);
@@ -405,11 +407,6 @@ fn inbound_hold_redetected_after_server_restart_same_hold_id() {
     let entries: Vec<bytehive_filesync::protocol::TombstoneDto> = (0..120)
         .map(|i| tomb(&format!("f{i:04}.txt"), 5_000_000_000_000 + i as u64))
         .collect();
-    let expected_id = hold_id(
-        "s1",
-        HoldOrigin::InboundLedger,
-        &entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
-    );
     let srv1 = start_server(
         &dir,
         vec![share_def("s1", "Docs", &root)],
@@ -418,19 +415,21 @@ fn inbound_hold_redetected_after_server_restart_same_hold_id() {
         None,
     );
     srv1.engines["s1"].clone().scan().unwrap();
-    {
+    let first_id = {
         let conn = connect(&srv1.addr, &id_dir);
         hello_ok(&conn, "alice");
         bind(&conn, "Docs", None).unwrap();
         let _ = exchange_ledger(&conn, entries.clone());
-        match recv(&conn) {
-            Message::TripwireHold { hold_id: hid, .. } => assert_eq!(hid, expected_id),
+        let hid = match recv(&conn) {
+            Message::TripwireHold { hold_id: hid, .. } => hid,
             other => panic!("expected TripwireHold, got {other:?}"),
-        }
+        };
+        assert!(hid.starts_with("inbound-ledger-"));
         conn.shutdown();
-    }
+        hid
+    };
     drop(srv1);
-    // Restart: new Server with an empty in-memory hold registry.
+    // Restart: registry is restored from <share_root>/.bh_filesync/holds.json.
     let srv2 = start_server(
         &dir,
         vec![share_def("s1", "Docs", &root)],
@@ -439,14 +438,17 @@ fn inbound_hold_redetected_after_server_restart_same_hold_id() {
         None,
     );
     srv2.engines["s1"].clone().scan().unwrap();
-    assert!(srv2.server.list_holds("s1").is_empty());
+    let restored = srv2.server.list_holds("s1");
+    assert_eq!(restored.len(), 1, "active hold restored after restart");
+    assert_eq!(restored[0].hold_id, first_id);
+    assert_eq!(restored[0].origin, HoldOrigin::InboundLedger);
     let conn2 = connect(&srv2.addr, &id_dir);
     hello_ok(&conn2, "alice");
     bind(&conn2, "Docs", None).unwrap();
     let _ = exchange_ledger(&conn2, entries.clone());
     match recv(&conn2) {
         Message::TripwireHold { hold_id: hid, count } => {
-            assert_eq!(hid, expected_id);
+            assert_eq!(hid, first_id);
             assert_eq!(count, 120);
         }
         other => panic!("expected re-detected TripwireHold, got {other:?}"),
@@ -483,7 +485,7 @@ fn client_rescan_hold_redetected_after_restart_from_ledger() {
     // First client process scanned 30 then deleted 20 and persisted Held
     // tombstones + report (simulate via engine state directly).
     let deleted: Vec<PathBuf> = (0..20).map(|i| PathBuf::from(format!("f{i:04}.txt"))).collect();
-    let expected_id = hold_id("s1", HoldOrigin::ClientRescan, &deleted);
+    let expected_ref = client_ref("s1", &deleted);
     {
         let e = SyncEngine::new(local.clone(), "old-cli".into(), no_ex());
         e.scan().unwrap();
@@ -514,10 +516,10 @@ fn client_rescan_hold_redetected_after_restart_from_ledger() {
         cli.run();
     });
     wait_until("restarted client hold", Duration::from_secs(8), || {
-        srv.server
-            .list_holds("s1")
-            .iter()
-            .any(|h| h.hold_id == expected_id && h.origin == HoldOrigin::ClientRescan)
+        srv.server.list_holds("s1").iter().any(|h| {
+            h.client_ref.as_deref() == Some(expected_ref.as_str())
+                && h.origin == HoldOrigin::ClientRescan
+        })
     });
     // Held deletes retained in new ledger and still not propagated to server.
     assert_eq!(

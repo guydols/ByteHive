@@ -25,7 +25,7 @@ use bytehive_filesync::exclusions::{ExclusionConfig, Exclusions};
 use bytehive_filesync::gui::state::{new_shared_state, ConnectionStatus};
 use bytehive_filesync::protocol::{
     FileBundle, FileData, FileMetadata, Manifest, Message, RejectCode, ShareListItem,
-    PROTOCOL_VERSION,
+    FILE_CHUNK_SIZE, PROTOCOL_VERSION,
 };
 use bytehive_filesync::sync_engine::SyncEngine;
 use bytehive_filesync::transport::Connection;
@@ -508,6 +508,21 @@ fn fetch_share_list_surfaces_rejected_hello() {
 }
 
 #[test]
+fn fetch_share_list_surfaces_resync_required() {
+    let err = fetch_share_list_error(|_n, conn| {
+        expect_hello(conn);
+        conn.send(&Message::Rejected {
+            code: RejectCode::ResyncRequired,
+            reason: "offline longer than the 90-day deletion-ledger retention; admin approval required to resync".into(),
+        })
+        .unwrap();
+    });
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("resync_required"), "{err}");
+    assert!(err.to_string().contains("Resync requires admin approval"), "{err}");
+}
+
+#[test]
 fn fetch_share_list_rejects_unexpected_first_message() {
     let err = fetch_share_list_error(|_n, conn| {
         expect_hello(conn);
@@ -629,6 +644,72 @@ fn session_hello_rejected_sets_error_status() {
         }
         other => panic!("expected Error status, got {other:?}"),
     };
+}
+
+#[test]
+fn session_hello_resync_required_sets_clear_status_and_error() {
+    let srv = MockServer::start(|_n, conn| {
+        expect_hello(conn);
+        conn.send(&Message::Rejected {
+            code: RejectCode::ResyncRequired,
+            reason: "offline longer than the 90-day deletion-ledger retention; admin approval required to resync".into(),
+        })
+        .unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let gs = new_shared_state();
+    let (client, _e, _root) = make_client(dir.path(), &srv.addr, None, Some(gs.clone()));
+    let err = client.session().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("resync_required"), "{err}");
+    assert!(err.to_string().contains("Resync requires admin approval"), "{err}");
+    match &gs.read().status {
+        ConnectionStatus::Error(msg) => {
+            assert!(msg.contains("Resync requires admin approval"), "{msg}");
+        }
+        other => panic!("expected Error status, got {other:?}"),
+    }
+    let st = client.status();
+    assert!(
+        matches!(&st.status, ClientShareStatus::Offline(msg) if msg.contains("Resync requires admin approval")),
+        "status={:?}",
+        st.status
+    );
+    assert!(st
+        .last_error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("Resync requires admin approval"));
+}
+
+#[test]
+fn run_loop_resync_required_backs_off_without_tight_loop() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_srv = calls.clone();
+    let srv = MockServer::start(move |_n, conn| {
+        calls_srv.fetch_add(1, Ordering::SeqCst);
+        expect_hello(conn);
+        conn.send(&Message::Rejected {
+            code: RejectCode::ResyncRequired,
+            reason: "stale device".into(),
+        })
+        .unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (client, _e, _root) = make_client(dir.path(), &srv.addr, Some(("Docs", None)), None);
+    let c = client.clone();
+    let handle = thread::spawn(move || c.run());
+    wait_until("resync rejected once", Duration::from_secs(4), || {
+        calls.load(Ordering::SeqCst) == 1
+    });
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "resync rejection must wait (no tight reconnect loop)"
+    );
+    client.shutdown();
+    handle.join().unwrap();
 }
 
 #[test]
@@ -787,7 +868,8 @@ fn session_ledger_and_manifest_loop_handles_events() {
         hello_ok(conn);
         expect_share_bind(conn, "Docs", None);
         send_bound(conn, "s1", full_editor());
-        // Ledger phase: PermissionDenied + AccessChanged (viewer) + LedgerExchange.
+        // Ledger phase: PermissionDenied + AccessChanged (viewer) +
+        // TripwireReportAck + LedgerExchange.
         conn.send(&Message::PermissionDenied {
             reason: "ledger-deny".into(),
             paths: vec![PathBuf::from("a.txt")],
@@ -795,6 +877,13 @@ fn session_ledger_and_manifest_loop_handles_events() {
         .unwrap();
         conn.send(&Message::AccessChanged {
             regions: vec![(String::new(), Role::Viewer)],
+        })
+        .unwrap();
+        conn.send(&Message::TripwireReportAck {
+            client_ref: "unknown-ref".into(),
+            hold_id: None,
+            count: 0,
+            reason: Some("rejected".into()),
         })
         .unwrap();
         conn.send(&Message::LedgerExchange { entries: vec![] }).unwrap();
@@ -819,6 +908,13 @@ fn session_ledger_and_manifest_loop_handles_events() {
             discard: true,
             paths: vec![],
             done: false,
+        })
+        .unwrap();
+        conn.send(&Message::TripwireReportAck {
+            client_ref: "unknown-ref".into(),
+            hold_id: Some("srv-hold".into()),
+            count: 1,
+            reason: None,
         })
         .unwrap();
         conn.send(&Message::ManifestExchange(Manifest {
@@ -846,6 +942,13 @@ fn session_ledger_and_manifest_loop_handles_events() {
         conn.send(&Message::ChangeAcknowledgment {
             bundle_id: 9,
             sequence_numbers: vec![1],
+        })
+        .unwrap();
+        conn.send(&Message::TripwireReportAck {
+            client_ref: "unknown-ref".into(),
+            hold_id: None,
+            count: 0,
+            reason: Some("rejected".into()),
         })
         .unwrap();
         finish_initial_sync(conn);
@@ -1096,10 +1199,13 @@ fn session_initial_sync_tripwire_hold_sets_waiting_admin() {
 fn session_initial_sync_request_chunks_retransmit_does_not_commit_incomplete() {
     let srv = MockServer::start(|_n, conn| {
         handshake_to_client_manifest(conn, "s1", full_editor());
+        let mut meta = mk_meta("miss.bin", b"abcd", 1_000);
+        meta.size = FILE_CHUNK_SIZE as u64 + 4;
         conn.send(&Message::LargeFileStart {
-            metadata: mk_meta("miss.bin", b"abcd", 1_000),
+            metadata: meta,
             total_chunks: 2,
             action_ms: None,
+            base_hash: None,
         })
         .unwrap();
         conn.send(&Message::LargeFileChunk {
@@ -1145,6 +1251,8 @@ fn session_initial_sync_applies_bundle_large_file_and_delete() {
             metadata: mk_meta("initbig.bin", b"bigdata", 1_000),
             total_chunks: 1,
             action_ms: Some(1_000),
+
+            base_hash: None,
         })
         .unwrap();
         conn.send(&Message::LargeFileChunk {
@@ -1251,6 +1359,8 @@ fn mk_bundle(rel: &str, content: &[u8], mtime_ms: u64, seq: u64) -> FileBundle {
             metadata: meta,
             content: content.to_vec(),
             action_ms: None,
+
+            base_hash: None,
         }],
         bundle_id: 7,
     }
@@ -1272,6 +1382,8 @@ fn live_phase_applies_bundle_large_file_rename_and_delete_with_stats() {
             metadata: mk_meta("big.bin", b"largecontent", 1_000),
             total_chunks: 1,
             action_ms: None,
+
+            base_hash: None,
         })
         .unwrap();
         conn.send(&Message::LargeFileChunk {
@@ -1379,6 +1491,13 @@ fn live_phase_ignores_unexpected_hello_and_ends_on_disk_space() {
             credential: None,
         })
         .unwrap();
+        conn.send(&Message::TripwireReportAck {
+            client_ref: "unknown-ref".into(),
+            hold_id: None,
+            count: 0,
+            reason: Some("rejected".into()),
+        })
+        .unwrap();
         conn.send(&Message::InsufficientDiskSpace {
             available_bytes: 1,
             required_bytes: 2,
@@ -1447,26 +1566,35 @@ fn live_tripwire_resolved_confirm_releases_reconstructed_hold() {
         hello_ok(conn);
         expect_share_bind(conn, "Docs", None);
         send_bound(conn, "s1", full_editor());
-        // Client sends TripwireReport before its LedgerExchange.
+        // Client sends TripwireReport before its LedgerExchange. The mock
+        // assigns a server hold id via TripwireReportAck and later resolves it
+        // using that server id (not the client_ref).
         let mut report = None;
         conn.send(&Message::LedgerExchange { entries: vec![] }).unwrap();
         loop {
             match recv_msg(conn) {
                 Message::TripwireReport {
-                    hold_id,
+                    client_ref,
                     count,
                     sample,
                 } => {
                     assert!(report.is_none(), "single hold expected");
-                    report = Some((hold_id, count, sample));
+                    report = Some((client_ref, count, sample));
                 }
                 Message::LedgerExchange { .. } => break,
                 other => panic!("unexpected during handshake: {other:?}"),
             }
         }
-        let (hold_id, count, sample) = report.expect("tripwire report sent");
+        let (client_ref, count, sample) = report.expect("tripwire report sent");
         assert_eq!(count, 20);
         assert_eq!(sample.len(), 20);
+        conn.send(&Message::TripwireReportAck {
+            client_ref,
+            hold_id: Some("srv-hold-1".into()),
+            count,
+            reason: None,
+        })
+        .unwrap();
         conn.send(&Message::ManifestExchange(Manifest {
             files: HashMap::new(),
             node_id: "srv".into(),
@@ -1480,7 +1608,7 @@ fn live_tripwire_resolved_confirm_releases_reconstructed_hold() {
         }
         finish_initial_sync(conn);
         conn.send(&Message::TripwireResolved {
-            hold_id,
+            hold_id: "srv-hold-1".into(),
             discard: false,
             paths: vec![],
             done: true,

@@ -22,7 +22,9 @@ pub mod watcher;
 pub use app::FileSyncApp;
 pub use server::{Server, ShareRegistry};
 pub use known_hosts::{ClientStatus, KnownClient, KnownClients, KnownServer, KnownServers};
-pub use ledger::{DeletionLedger, Tombstone, TombstoneOrigin, DELETION_LEDGER_TTL_MS};
+pub use ledger::{
+    DeletionLedger, LedgerLoadError, Tombstone, TombstoneOrigin, DELETION_LEDGER_TTL_MS,
+};
 pub use manifest_cache::{CachedEntry, ManifestCache, CACHE_MIN_AGE_MS};
 
 pub fn timestamp_id() -> u64 {
@@ -51,6 +53,22 @@ pub fn timestamp_id() -> u64 {
 
 pub fn hex(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Parse exactly 64 hex characters (case-insensitive) into a 32-byte hash.
+pub fn parse_hex_hash(s: &str) -> Option<[u8; 32]> {
+    let s = s.trim();
+    if s.len() != 64 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = (bytes[i * 2] as char).to_digit(16)?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+        *slot = (hi * 16 + lo) as u8;
+    }
+    Some(out)
 }
 
 pub fn cert_fingerprint(cert_der: &[u8]) -> String {

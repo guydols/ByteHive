@@ -32,11 +32,15 @@ fn file_data_action_stamp_roundtrips_some_and_none() {
                 metadata: meta("live.txt"),
                 content: b"abc".to_vec(),
                 action_ms: Some(9_000),
+
+                base_hash: None,
             },
             FileData {
                 metadata: meta("catchup.txt"),
                 content: b"abc".to_vec(),
                 action_ms: None,
+
+                base_hash: None,
             },
         ],
         bundle_id: 5,
@@ -58,6 +62,8 @@ fn large_file_start_stamp_roundtrips_none() {
         metadata: meta("big.bin"),
         total_chunks: 2,
         action_ms: None,
+
+        base_hash: None,
     };
     match roundtrip(&msg) {
         Message::LargeFileStart { action_ms, total_chunks, .. } => {

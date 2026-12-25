@@ -5,7 +5,7 @@ use bytehive_core::config::{FrameworkConfig, GrantDef, ShareDef};
 use bytehive_core::html::NOTES_HTML;
 use bytehive_core::shares::ShareStore;
 use bytehive_core::users::{AuthContext, AuthMethod, UserStore};
-use bytehive_core::{AppRegistry, AppStatus, HttpRequest, HttpResponse, MessageBus};
+use bytehive_core::{AppRegistry, AppStatus, HttpRequest, HttpResponse, MessageBus, TrashManager};
 use bytehive_notes::{hash_content, NotesApp, NotesConfig};
 use crossbeam_channel::{bounded, Sender};
 use serde_json::{json, Value};
@@ -28,7 +28,7 @@ fn start_cfg(cfg: FrameworkConfig) -> Running {
 fn start_cfg_at(cfg: FrameworkConfig, config_path: PathBuf) -> Running {
     let app = NotesApp::new();
     let bus = MessageBus::new();
-    let shares = ShareStore::from_config(&cfg, None);
+    let shares = ShareStore::from_config(&cfg, Some(config_path.clone()));
     let (tx, rx) = bounded(1);
     let ctx = AppContext {
         bus: Arc::clone(&bus),
@@ -160,6 +160,10 @@ impl Fx {
 
     fn local_notes_path(&self) -> PathBuf {
         self.config_dir.join("notes.json")
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
     }
 
     fn call(&self, req: &HttpRequest) -> HttpResponse {
@@ -956,6 +960,374 @@ fn delete_is_editor_only_and_publishes_event() {
     assert_eq!(again.status, 404);
     // Read after delete -> 404.
     assert_eq!(fx.call(&read_req("gone.md", &eve())).status, 404);
+}
+
+#[test]
+fn delete_moves_note_to_share_trash_and_can_be_restored() {
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
+    assert_eq!(
+        fx.call(&write_req("trashed.md", "keep me", Some(""), &eve())).status,
+        200
+    );
+    let rx = fx.running.bus.sub("notes.deleted");
+    let del = fx.call(&req(
+        "DELETE",
+        "/delete",
+        "path=trashed.md",
+        None,
+        Some(&eve()),
+    ));
+    assert_eq!(del.status, 200, "{:?}", body_json(&del));
+    assert!(!fx.notes_root().join("trashed.md").exists());
+    let listing = fx.call(&list_req("", &eve()));
+    assert_eq!(listing.status, 200);
+    assert!(!list_paths(&listing).iter().any(|p| p == "trashed.md"));
+    let msg = rx.try_recv().expect("notes.deleted event");
+    assert_eq!(msg.topic, "notes.deleted");
+
+    let trash = TrashManager::new(fx.root.clone(), None);
+    let entries = trash.list_trash();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].original_path,
+        PathBuf::from("Notes/trashed.md")
+    );
+    assert_eq!(entries[0].deleted_by, "eve");
+    assert!(!entries[0].is_dir);
+    assert!(fx
+        .root
+        .join(".bh_filesync/trash")
+        .join(&entries[0].id)
+        .is_dir());
+
+    trash
+        .restore_entry(&entries[0].id)
+        .expect("restore from trash");
+    assert_eq!(
+        std::fs::read_to_string(fx.notes_root().join("trashed.md")).unwrap(),
+        "keep me"
+    );
+    assert!(trash.list_trash().is_empty());
+}
+
+#[test]
+fn delete_trash_failure_preserves_note_and_returns_error() {
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
+    assert_eq!(
+        fx.call(&write_req("precious.md", "do not lose", Some(""), &eve()))
+            .status,
+        200
+    );
+    // Block the trash directory with a regular file so moving to trash fails.
+    std::fs::create_dir_all(fx.root.join(".bh_filesync")).unwrap();
+    std::fs::write(fx.root.join(".bh_filesync/trash"), b"blocker").unwrap();
+
+    let rx = fx.running.bus.sub("notes.deleted");
+    let del = fx.call(&req(
+        "DELETE",
+        "/delete",
+        "path=precious.md",
+        None,
+        Some(&eve()),
+    ));
+    assert_eq!(del.status, 500, "{:?}", body_json(&del));
+    assert_eq!(
+        std::fs::read_to_string(fx.notes_root().join("precious.md")).unwrap(),
+        "do not lose"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "failed delete must not publish notes.deleted"
+    );
+}
+
+fn has_grant(grants: &[GrantDef], share_id: &str, principal: &str, prefix: &str) -> bool {
+    grants.iter().any(|g| {
+        g.share_id == share_id && g.principal == principal && g.prefix == prefix
+    })
+}
+
+#[test]
+fn delete_revokes_acl_grants_for_note_and_descendants_and_persists() {
+    let grants = vec![
+        grant("s1", "user", "eve", "editor", "Notes/sub"),
+        grant("s1", "user", "bob", "viewer", "Notes/sub/gone.md"),
+        grant(
+            "s1",
+            "user",
+            "carol",
+            "viewer",
+            "Notes/sub/gone.md/child.md",
+        ),
+        grant("s1", "user", "dave", "viewer", "Notes/sub/gone.mdx"),
+        grant("s1", "user", "frank", "viewer", "Notes/sub/keep.md"),
+        grant("s1", "user", "grace", "viewer", ""),
+        grant("s2", "user", "bob", "viewer", "Notes/sub/gone.md"),
+    ];
+    let fx = Fx::new(grants, None, Some("s1"), None);
+    std::fs::create_dir_all(fx.notes_root().join("sub")).unwrap();
+    std::fs::write(fx.notes_root().join("sub/gone.md"), b"bye").unwrap();
+
+    let del = fx.call(&req(
+        "DELETE",
+        "/delete",
+        "path=sub/gone.md",
+        None,
+        Some(&owner()),
+    ));
+    assert_eq!(del.status, 200, "{:?}", body_json(&del));
+    assert!(!fx.notes_root().join("sub/gone.md").exists());
+
+    let store = fx
+        .app()
+        .state
+        .read()
+        .as_ref()
+        .unwrap()
+        .share_store
+        .clone();
+    let live = store.grants_for_share("s1");
+    assert!(!has_grant(&live, "s1", "bob", "Notes/sub/gone.md"));
+    assert!(!has_grant(
+        &live,
+        "s1",
+        "carol",
+        "Notes/sub/gone.md/child.md"
+    ));
+    assert!(has_grant(&live, "s1", "eve", "Notes/sub"));
+    assert!(has_grant(&live, "s1", "dave", "Notes/sub/gone.mdx"));
+    assert!(has_grant(&live, "s1", "frank", "Notes/sub/keep.md"));
+    assert!(has_grant(&live, "s1", "grace", ""));
+    assert!(has_grant(
+        &store.grants_for_share("s2"),
+        "s2",
+        "bob",
+        "Notes/sub/gone.md"
+    ));
+
+    let persisted =
+        FrameworkConfig::from_toml(&std::fs::read_to_string(fx.config_path()).unwrap()).unwrap();
+    assert!(!has_grant(
+        &persisted.grants,
+        "s1",
+        "bob",
+        "Notes/sub/gone.md"
+    ));
+    assert!(!has_grant(
+        &persisted.grants,
+        "s1",
+        "carol",
+        "Notes/sub/gone.md/child.md"
+    ));
+    assert!(has_grant(&persisted.grants, "s1", "eve", "Notes/sub"));
+    assert!(has_grant(&persisted.grants, "s1", "dave", "Notes/sub/gone.mdx"));
+    assert!(has_grant(&persisted.grants, "s1", "frank", "Notes/sub/keep.md"));
+    assert!(has_grant(&persisted.grants, "s1", "grace", ""));
+    assert!(has_grant(
+        &persisted.grants,
+        "s2",
+        "bob",
+        "Notes/sub/gone.md"
+    ));
+}
+
+#[test]
+fn rename_moves_acl_grants_for_note_and_descendants_and_persists() {
+    let grants = vec![
+        grant("s1", "user", "eve", "editor", "Notes/sub"),
+        grant("s1", "user", "bob", "viewer", "Notes/sub/old.md"),
+        grant(
+            "s1",
+            "user",
+            "carol",
+            "viewer",
+            "Notes/sub/old.md/child.md",
+        ),
+        grant("s1", "user", "dave", "viewer", "Notes/sub/old.mdx"),
+        grant("s1", "user", "frank", "viewer", "Notes/sub/keep.md"),
+        grant("s2", "user", "bob", "viewer", "Notes/sub/old.md"),
+    ];
+    let fx = Fx::new(grants, None, Some("s1"), None);
+    std::fs::create_dir_all(fx.notes_root().join("sub")).unwrap();
+    std::fs::write(fx.notes_root().join("sub/old.md"), b"body").unwrap();
+    let rx = fx.running.bus.sub("notes.renamed");
+
+    let resp = fx.call(&rename_req("sub/old.md", "Renamed", Some(2222), &eve()));
+    assert_eq!(resp.status, 200, "{:?}", body_json(&resp));
+    assert!(!fx.notes_root().join("sub/old.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(fx.notes_root().join("sub/Renamed.md")).unwrap(),
+        "body"
+    );
+    let msg = rx.try_recv().expect("notes.renamed event");
+    assert_eq!(msg.payload["path"], "sub/Renamed.md");
+    assert_eq!(msg.payload["share_path"], "Notes/sub/Renamed.md");
+
+    let store = fx
+        .app()
+        .state
+        .read()
+        .as_ref()
+        .unwrap()
+        .share_store
+        .clone();
+    let live = store.grants_for_share("s1");
+    assert!(!has_grant(&live, "s1", "bob", "Notes/sub/old.md"));
+    assert!(!has_grant(
+        &live,
+        "s1",
+        "carol",
+        "Notes/sub/old.md/child.md"
+    ));
+    assert!(has_grant(&live, "s1", "bob", "Notes/sub/Renamed.md"));
+    assert!(has_grant(
+        &live,
+        "s1",
+        "carol",
+        "Notes/sub/Renamed.md/child.md"
+    ));
+    assert!(has_grant(&live, "s1", "eve", "Notes/sub"));
+    assert!(has_grant(&live, "s1", "dave", "Notes/sub/old.mdx"));
+    assert!(has_grant(&live, "s1", "frank", "Notes/sub/keep.md"));
+    assert!(has_grant(
+        &store.grants_for_share("s2"),
+        "s2",
+        "bob",
+        "Notes/sub/old.md"
+    ));
+
+    let persisted =
+        FrameworkConfig::from_toml(&std::fs::read_to_string(fx.config_path()).unwrap()).unwrap();
+    assert!(!has_grant(&persisted.grants, "s1", "bob", "Notes/sub/old.md"));
+    assert!(!has_grant(
+        &persisted.grants,
+        "s1",
+        "carol",
+        "Notes/sub/old.md/child.md"
+    ));
+    assert!(has_grant(
+        &persisted.grants,
+        "s1",
+        "bob",
+        "Notes/sub/Renamed.md"
+    ));
+    assert!(has_grant(
+        &persisted.grants,
+        "s1",
+        "carol",
+        "Notes/sub/Renamed.md/child.md"
+    ));
+    assert!(has_grant(&persisted.grants, "s1", "eve", "Notes/sub"));
+    assert!(has_grant(&persisted.grants, "s1", "dave", "Notes/sub/old.mdx"));
+    assert!(has_grant(&persisted.grants, "s1", "frank", "Notes/sub/keep.md"));
+    assert!(has_grant(
+        &persisted.grants,
+        "s2",
+        "bob",
+        "Notes/sub/old.md"
+    ));
+}
+
+#[test]
+fn rename_collision_is_atomic_and_does_not_overwrite_existing_destination() {
+    let fx = Fx::new(default_grants(), None, Some("s1"), None);
+    assert_eq!(
+        fx.call(&write_req("src.md", "source", Some(""), &eve())).status,
+        200
+    );
+    assert_eq!(
+        fx.call(&write_req("dst.md", "destination", Some(""), &eve())).status,
+        200
+    );
+    let rx = fx.running.bus.sub("notes.renamed");
+
+    let resp = fx.call(&rename_req("src.md", "dst", None, &eve()));
+    assert_eq!(resp.status, 409);
+    assert_eq!(body_json(&resp), json!({ "error": "name taken" }));
+    assert_eq!(std::fs::read(fx.notes_root().join("src.md")).unwrap(), b"source");
+    assert_eq!(
+        std::fs::read(fx.notes_root().join("dst.md")).unwrap(),
+        b"destination"
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn rename_rolls_back_when_acl_persist_fails() {
+    let grants = vec![
+        grant("s1", "user", "eve", "editor", ""),
+        grant("s1", "user", "bob", "viewer", "Notes/old.md"),
+    ];
+    let fx = Fx::new(grants, None, Some("s1"), None);
+    assert_eq!(
+        fx.call(&write_req("old.md", "keep", Some(""), &eve())).status,
+        200
+    );
+    let rx = fx.running.bus.sub("notes.renamed");
+    // Make the ShareStore config path unreadable/unwritable (a directory) so
+    // rename_prefixes fails to persist.
+    std::fs::create_dir_all(fx.config_path()).unwrap();
+
+    let resp = fx.call(&rename_req("old.md", "moved", None, &eve()));
+    assert_eq!(resp.status, 500, "{:?}", body_json(&resp));
+    assert_eq!(std::fs::read(fx.notes_root().join("old.md")).unwrap(), b"keep");
+    assert!(!fx.notes_root().join("moved.md").exists());
+    assert!(rx.try_recv().is_err(), "failed rename must not publish notes.renamed");
+
+    let store = fx
+        .app()
+        .state
+        .read()
+        .as_ref()
+        .unwrap()
+        .share_store
+        .clone();
+    let live = store.grants_for_share("s1");
+    assert!(has_grant(&live, "s1", "bob", "Notes/old.md"));
+    assert!(!has_grant(&live, "s1", "bob", "Notes/moved.md"));
+}
+
+#[test]
+fn delete_restores_note_when_acl_persist_fails() {
+    let grants = vec![
+        grant("s1", "user", "eve", "editor", ""),
+        grant("s1", "user", "bob", "viewer", "Notes/keep.md"),
+    ];
+    let fx = Fx::new(grants, None, Some("s1"), None);
+    assert_eq!(
+        fx.call(&write_req("keep.md", "precious", Some(""), &eve())).status,
+        200
+    );
+    let rx = fx.running.bus.sub("notes.deleted");
+    // Force revoke_prefixes persistence to fail.
+    std::fs::create_dir_all(fx.config_path()).unwrap();
+
+    let resp = fx.call(&req(
+        "DELETE",
+        "/delete",
+        "path=keep.md",
+        None,
+        Some(&eve()),
+    ));
+    assert_eq!(resp.status, 500, "{:?}", body_json(&resp));
+    assert_eq!(
+        std::fs::read(fx.notes_root().join("keep.md")).unwrap(),
+        b"precious"
+    );
+    assert!(rx.try_recv().is_err(), "failed delete must not publish notes.deleted");
+
+    let store = fx
+        .app()
+        .state
+        .read()
+        .as_ref()
+        .unwrap()
+        .share_store
+        .clone();
+    let live = store.grants_for_share("s1");
+    assert!(has_grant(&live, "s1", "bob", "Notes/keep.md"));
+    let trash = TrashManager::new(fx.root.clone(), None);
+    assert!(trash.list_trash().is_empty());
 }
 
 fn rename_req(old_path: &str, name: &str, action_ms: Option<u64>, auth: &AuthContext) -> HttpRequest {

@@ -27,18 +27,10 @@ fn small_u64() -> impl Strategy<Value = u64> {
 }
 
 fn framework_section() -> impl Strategy<Value = FrameworkSection> {
-    (
-        safe_word(),
-        maybe_word(),
-        maybe_word(),
-        safe_word(),
-    )
-        .prop_map(|(http_addr, http_token, web_root, log_level)| FrameworkSection {
-            http_addr,
-            http_token,
-            web_root,
-            log_level,
-        })
+    (safe_word(), safe_word()).prop_map(|(http_addr, log_level)| FrameworkSection {
+        http_addr,
+        log_level,
+    })
 }
 
 fn logging_config() -> impl Strategy<Value = LoggingConfig> {
@@ -109,6 +101,7 @@ fn users() -> impl Strategy<Value = Vec<UserEntry>> {
                 username,
                 password_hash,
                 display_name,
+                id: String::new(),
             }),
         0..=3,
     )
@@ -199,8 +192,6 @@ fn config_strategy() -> impl Strategy<Value = FrameworkConfig> {
 
 fn assert_framework_section_eq(a: &FrameworkSection, b: &FrameworkSection) {
     assert_eq!(a.http_addr, b.http_addr);
-    assert_eq!(a.http_token, b.http_token);
-    assert_eq!(a.web_root, b.web_root);
     assert_eq!(a.log_level, b.log_level);
 }
 

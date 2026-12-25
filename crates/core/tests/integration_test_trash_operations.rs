@@ -170,9 +170,9 @@ fn move_edge_cases_directory_roundtrip_and_hard_delete_fallback() {
     std::fs::create_dir_all(&root).unwrap();
     let tm = TrashManager::new(root.clone(), Some(7));
 
-    // Unsafe rel paths are refused without touching anything.
+    // Unsafe rel paths are refused with an error without touching anything.
     for bad in [Path::new("../evil"), Path::new(""), Path::new(".bh_filesync/x"), Path::new("a//b")] {
-        let _ = tm.move_to_trash_rel(bad, "u");
+        assert!(tm.move_to_trash_rel(bad, "u").is_err(), "bad={bad:?}");
     }
     assert!(tm.list_trash().is_empty());
 
@@ -205,25 +205,28 @@ fn move_edge_cases_directory_roundtrip_and_hard_delete_fallback() {
     tm.restore_entry(&list[0].id).unwrap();
     assert_eq!(std::fs::read(root.join("c.txt")).unwrap(), b"abc");
 
-    // When the trash dir cannot be created, the item is hard-deleted.
+    // When the trash dir cannot be created, the move fails and the source is
+    // preserved (no hard-delete fallback).
     let root2 = d.path().join("root2");
     std::fs::create_dir_all(root2.join(".bh_filesync")).unwrap();
     std::fs::write(root2.join(".bh_filesync/trash"), b"blocker").unwrap();
     std::fs::write(root2.join("doomed.txt"), b"gone").unwrap();
     let tm2 = TrashManager::new(root2.clone(), Some(7));
-    tm2.move_to_trash(&root2.join("doomed.txt"), Path::new("doomed.txt"), "u")
-        .unwrap();
-    assert!(!root2.join("doomed.txt").exists());
+    assert!(tm2
+        .move_to_trash(&root2.join("doomed.txt"), Path::new("doomed.txt"), "u")
+        .is_err());
+    assert_eq!(std::fs::read(root2.join("doomed.txt")).unwrap(), b"gone");
     assert!(tm2.list_trash().is_empty());
     // empty() still works (save_index cannot create trash dir -> warns, returns 0).
     assert_eq!(tm2.empty(), 0);
 
-    // Non-existent root: every operation degrades gracefully.
+    // Non-existent root: list/purge/empty degrade gracefully, while a move
+    // returns the open-root error instead of silently succeeding.
     let tm3 = TrashManager::new(d.path().join("does-not-exist"), Some(7));
     assert!(tm3.list_trash().is_empty());
     assert_eq!(tm3.purge_expired(), 0);
     assert_eq!(tm3.empty(), 0);
-    tm3.move_to_trash_rel(Path::new("x.txt"), "u").unwrap();
+    assert!(tm3.move_to_trash_rel(Path::new("x.txt"), "u").is_err());
     assert!(matches!(
         tm3.restore_entry_with_dest("abc", None).unwrap_err(),
         TrashRestoreError::NotFound(_)

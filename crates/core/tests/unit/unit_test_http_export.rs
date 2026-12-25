@@ -16,11 +16,17 @@ fn state_with(users: Arc<UserStore>) -> (ApiState, tempfile::TempDir) {
     let state = ApiState {
         registry,
         bus,
-        auth: Arc::new(Auth::new("")),
         users,
         shares,
         settings: SettingsStore::new(tmp.path()),
-        web_root: String::new(),
+        login_limiter: Arc::new(crate::ratelimit::AttemptLimiter::new(
+            crate::ratelimit::LOGIN_MAX_ATTEMPTS,
+            crate::ratelimit::LOGIN_WINDOW_MS,
+        )),
+        login_ip_limiter: Arc::new(crate::ratelimit::AttemptLimiter::new(
+            crate::ratelimit::LOGIN_IP_MAX_ATTEMPTS,
+            crate::ratelimit::LOGIN_IP_WINDOW_MS,
+        )),
     };
     (state, tmp)
 }
@@ -47,7 +53,7 @@ principal = "alice"
 role = "editor"
 prefix = "team/"
 "#;
-    let users = UserStore::new(vec![], vec![], vec![], "", None, raw.to_string());
+    let users = UserStore::new(vec![], vec![], vec![], None, raw.to_string());
     let (state, _tmp) = state_with(users);
     let resp = export_config_handler(State(state)).await.into_response();
     assert_eq!(resp.status(), StatusCode::OK);

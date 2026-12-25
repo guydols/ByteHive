@@ -19,7 +19,7 @@ fn tmp_dir(suffix: &str) -> std::path::PathBuf {
 
 fn collect_messages(root: &std::path::Path, paths: &[PathBuf]) -> Vec<Message> {
     let (tx, rx) = bounded(256);
-    stream_messages(root, paths, &tx, None, &|_, _| None);
+    stream_messages(root, paths, &tx, None, &|_, _| None, &|_| None);
     drop(tx);
     rx.iter().collect()
 }
@@ -325,5 +325,62 @@ fn multiple_files_produce_correct_total_size() {
         total_in_bundles, expected_total,
         "sum of metadata.size in bundles must equal sum of actual file sizes"
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn stream_messages_emits_base_hash_from_lookup_for_bundles_and_large_files() {
+    let dir = tmp_dir("base_lookup");
+    std::fs::write(dir.join("small.txt"), b"hello").unwrap();
+    let large_size = LARGE_FILE_THRESHOLD as usize + 1;
+    std::fs::write(dir.join("large.bin"), vec![0u8; large_size]).unwrap();
+
+    let expected = [0xABu8; 32];
+    let (tx, rx) = bounded(512);
+    stream_messages(
+        &dir,
+        &[PathBuf::from("small.txt"), PathBuf::from("large.bin")],
+        &tx,
+        None,
+        &|_, _| None,
+        &|path| {
+            if path == std::path::Path::new("small.txt")
+                || path == std::path::Path::new("large.bin")
+            {
+                Some(expected)
+            } else {
+                None
+            }
+        },
+    );
+    drop(tx);
+    let msgs: Vec<Message> = rx.iter().collect();
+
+    let bundle = msgs
+        .iter()
+        .find_map(|m| match m {
+            Message::Bundle(b) => Some(b),
+            _ => None,
+        })
+        .expect("small file bundle");
+    let small = bundle
+        .files
+        .iter()
+        .find(|f| f.metadata.rel_path == PathBuf::from("small.txt"))
+        .unwrap();
+    assert_eq!(small.base_hash, Some(expected));
+
+    let start = msgs
+        .iter()
+        .find_map(|m| match m {
+            Message::LargeFileStart { metadata, base_hash, .. }
+                if metadata.rel_path == PathBuf::from("large.bin") =>
+            {
+                Some(*base_hash)
+            }
+            _ => None,
+        })
+        .expect("large file start");
+    assert_eq!(start, Some(expected));
     std::fs::remove_dir_all(&dir).unwrap();
 }

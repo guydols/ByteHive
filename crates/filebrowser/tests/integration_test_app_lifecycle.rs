@@ -3,7 +3,7 @@ use bytehive_core::{
     App, AppRegistry, CoreError, FrameworkConfig, HttpRequest, HttpResponse, MessageBus, ShareDef,
     ShareStore,
 };
-use bytehive_filebrowser::app::{PasswordAttempt, SHARE_PASSWORD_WINDOW_MS};
+use bytehive_filebrowser::app::SHARE_PASSWORD_MAX_ATTEMPTS;
 use bytehive_filebrowser::{now_ms, FileBrowserApp, Inner, PublicLink};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -92,6 +92,15 @@ fn body_json(resp: &HttpResponse) -> Value {
     serde_json::from_slice(&resp.body).unwrap_or(Value::Null)
 }
 
+fn body_bytes(resp: HttpResponse) -> Vec<u8> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(resp.collect_body(256 * 1024 * 1024))
+        .unwrap()
+}
+
 fn user_ctx(username: &str, groups: &[&str]) -> AuthContext {
     AuthContext {
         username: username.into(),
@@ -147,40 +156,18 @@ fn password_attempt_tracking_window_and_reset() {
     let default_cfg = FrameworkConfig::default();
     let app = make_app(tmp.path(), default_cfg);
 
-    // Password attempts: empty, increment, limit, clear.
-    assert!(app.password_attempt_allowed("t1"));
-    app.record_password_failure("t1");
-    assert!(app.password_attempt_allowed("t1"));
-    for _ in 0..4 {
-        app.record_password_failure("t1");
+    // Per-app limiter allows the configured attempts per key, blocks after,
+    // keeps buckets independent, and clears after success.
+    let key = "t1|1.2.3.4";
+    for _ in 0..SHARE_PASSWORD_MAX_ATTEMPTS {
+        assert!(app.password_limiter.check_and_record(key).is_ok());
     }
-    assert!(!app.password_attempt_allowed("t1"));
-    app.clear_password_failures("t1");
-    assert!(app.password_attempt_allowed("t1"));
+    assert!(app.password_limiter.check_and_record(key).is_err());
+    assert!(app.password_limiter.check_and_record("t2|1.2.3.4").is_ok());
+    assert!(app.password_limiter.check_and_record("t1|5.6.7.8").is_ok());
+    app.password_limiter.clear(key);
+    assert!(app.password_limiter.check_and_record(key).is_ok());
     assert!(app.shares.read().is_empty());
-
-    // Expired attempt window is reset on check.
-    app.password_attempts.write().insert(
-        "old".into(),
-        PasswordAttempt {
-            count: 5,
-            window_start_ms: now_ms().saturating_sub(SHARE_PASSWORD_WINDOW_MS + 10),
-        },
-    );
-    assert!(app.password_attempt_allowed("old"));
-    assert!(!app.password_attempts.read().contains_key("old"));
-
-    // Expired entry is replaced on record.
-    app.password_attempts.write().insert(
-        "stale".into(),
-        PasswordAttempt {
-            count: 3,
-            window_start_ms: now_ms().saturating_sub(SHARE_PASSWORD_WINDOW_MS + 10),
-        },
-    );
-    app.record_password_failure("stale");
-    let rec = app.password_attempts.read().get("stale").cloned().unwrap();
-    assert_eq!(rec.count, 1);
 }
 
 #[test]
@@ -360,7 +347,11 @@ fn http_routes_mutation_and_share_success_paths() {
         "POST",
         "/api/filebrowser/write",
         "",
-        Some(json!({"path": "a.txt", "content": "updated"})),
+        Some(json!({
+            "path": "a.txt",
+            "content": "updated",
+            "base_hash": bytehive_filebrowser::crypto::content_hash(b"hello")
+        })),
         None,
         &user,
     );
@@ -718,6 +709,7 @@ fn start_shares_fallback_and_auth_service_share_access() {
             password_hash: None,
             expires_ms: None,
             created_by: "bob".into(),
+            created_user_id: String::new(),
             created_ms: now_ms(),
             download_count: 0,
         },
@@ -734,7 +726,7 @@ fn start_shares_fallback_and_auth_service_share_access() {
         ))
         .unwrap();
     assert_eq!(resp.status, 200);
-    assert_eq!(resp.body, b"a");
+    assert_eq!(body_bytes(resp), b"a");
 }
 
 #[test]

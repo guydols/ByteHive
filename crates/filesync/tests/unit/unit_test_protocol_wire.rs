@@ -26,6 +26,7 @@ fn file_data(name: &str, content: &[u8], action_ms: Option<u64>) -> FileData {
         metadata: meta(name),
         content: content.to_vec(),
         action_ms,
+        base_hash: None,
     }
 }
 
@@ -93,6 +94,13 @@ fn golden_messages() -> Vec<(&'static str, Message)> {
             },
         ),
         (
+            "rejected_resync_required",
+            Message::Rejected {
+                code: RejectCode::ResyncRequired,
+                reason: "offline longer than the 90-day deletion-ledger retention; admin approval required to resync".to_string(),
+            },
+        ),
+        (
             "manifest_exchange",
             Message::ManifestExchange(Manifest {
                 files: manifest_files,
@@ -139,6 +147,7 @@ fn golden_messages() -> Vec<(&'static str, Message)> {
                 metadata: meta("media/big.bin"),
                 total_chunks: 4,
                 action_ms: Some(9_001),
+                base_hash: None,
             },
         ),
         (
@@ -147,6 +156,7 @@ fn golden_messages() -> Vec<(&'static str, Message)> {
                 metadata: meta("media/big.bin"),
                 total_chunks: 4,
                 action_ms: None,
+                base_hash: None,
             },
         ),
         (
@@ -244,7 +254,9 @@ fn golden_messages() -> Vec<(&'static str, Message)> {
         (
             "tripwire_report",
             Message::TripwireReport {
-                hold_id: "hold-1".to_string(),
+                // Renamed field (wire layout unchanged): keep the same bytes
+                // as the previous hold_id golden snapshot.
+                client_ref: "hold-1".to_string(),
                 count: 3,
                 sample: vec![PathBuf::from("docs/readme.txt")],
             },
@@ -265,12 +277,21 @@ fn golden_messages() -> Vec<(&'static str, Message)> {
                 done: false,
             },
         ),
+        (
+            "tripwire_report_ack",
+            Message::TripwireReportAck {
+                client_ref: "hold-1".to_string(),
+                hold_id: Some("hold-1".to_string()),
+                count: 3,
+                reason: None,
+            },
+        ),
     ]
 }
 
 #[test]
-fn protocol_version_is_eleven() {
-    assert_eq!(PROTOCOL_VERSION, 11);
+fn protocol_version_is_twelve() {
+    assert_eq!(PROTOCOL_VERSION, 12);
 }
 
 #[test]

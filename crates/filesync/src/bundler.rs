@@ -33,12 +33,14 @@ fn rel_from_path(p: &Path) -> Option<RelPath> {
 
 /// `stamp(rel_path, modified_ms)` gives each streamed file its action stamp:
 /// `None` for a catch-up transfer, `Some` for a live action.
+/// `base(rel_path)` gives the hash the sender's edit was based on.
 pub fn stream_messages(
     root: &Path,
     rel_paths: &[PathBuf],
     tx: &Sender<Message>,
     engine: Option<Arc<SyncEngine>>,
     stamp: &(dyn Fn(&Path, u64) -> Option<u64> + Send + Sync),
+    base: &(dyn Fn(&Path) -> Option<[u8; 32]> + Send + Sync),
 ) {
     debug!(
         "bundler: stream_messages starting — {} path(s) from {:?}",
@@ -97,6 +99,7 @@ pub fn stream_messages(
                 },
                 content: Vec::new(),
                 action_ms: stamp(rel, modified_ms(&meta)),
+                base_hash: None,
             });
             continue;
         }
@@ -111,7 +114,7 @@ pub fn stream_messages(
             flush_bundle(&mut cur, &mut cur_bytes, tx);
 
             if let Err(e) =
-                stream_large_file(&safe, rel, &rp, &meta, tx, engine.clone(), stamp)
+                stream_large_file(&safe, rel, &rp, &meta, tx, engine.clone(), stamp, base)
             {
                 warn!("large-file stream({rel:?}): {e}");
             }
@@ -148,6 +151,7 @@ pub fn stream_messages(
             },
             content,
             action_ms: stamp(rel, modified_ms(&meta)),
+            base_hash: base(rel),
         });
     }
 
@@ -182,6 +186,7 @@ fn stream_large_file(
     tx: &Sender<Message>,
     engine: Option<Arc<SyncEngine>>,
     stamp: &(dyn Fn(&Path, u64) -> Option<u64> + Send + Sync),
+    base: &(dyn Fn(&Path) -> Option<[u8; 32]> + Send + Sync),
 ) -> std::io::Result<()> {
     let file_size = meta.size;
     let total_chunks = ((file_size as usize + FILE_CHUNK_SIZE - 1) / FILE_CHUNK_SIZE).max(1) as u32;
@@ -218,6 +223,7 @@ fn stream_large_file(
         },
         total_chunks,
         action_ms: stamp(rel, mms),
+        base_hash: base(rel),
     })
     .ok();
 

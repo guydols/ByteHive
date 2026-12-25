@@ -167,11 +167,15 @@ fn known_client_requested_user_roundtrip_insert_and_pipeline_helpers() {
 
     // Legacy record without requested_user loads as None.
     let legacy_cfg = dir.join("legacy.toml");
+    let recent_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
     std::fs::write(
         &legacy_cfg,
         format!(
             "[[filesync_known_clients]]\nnode_id = \"n\"\nfingerprint = \"{FP}\"\n\
-             status = \"pending\"\nfirst_seen_ms = 1\nlast_seen_ms = 2\n"
+             status = \"pending\"\nfirst_seen_ms = 1\nlast_seen_ms = {recent_ms}\n"
         ),
     )
     .unwrap();

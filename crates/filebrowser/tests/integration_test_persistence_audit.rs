@@ -119,6 +119,15 @@ fn body_json(resp: &HttpResponse) -> Value {
     serde_json::from_slice(&resp.body).unwrap_or(Value::Null)
 }
 
+fn body_bytes(resp: HttpResponse) -> Vec<u8> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(resp.collect_body(256 * 1024 * 1024))
+        .unwrap()
+}
+
 fn body_text(resp: &HttpResponse) -> String {
     String::from_utf8_lossy(&resp.body).into_owned()
 }
@@ -143,6 +152,7 @@ fn link(token: &str, share_id: &str, path: &str, expires_ms: Option<u64>) -> Pub
         password_hash: None,
         expires_ms,
         created_by: "owner".into(),
+        created_user_id: String::new(),
         created_ms: now_ms(),
         download_count: 0,
     }
@@ -262,7 +272,7 @@ fn public_links_persist_across_restart_and_hash_is_never_in_api() {
             ))
             .unwrap();
         assert_eq!(ok.status, 200);
-        assert_eq!(ok.body, b"secret body");
+        assert_eq!(body_bytes(ok), b"secret body");
     }
 }
 
@@ -390,11 +400,13 @@ fn principals_endpoint_admin_owner_and_forbidden() {
                 username: "alice".into(),
                 password_hash: String::new(),
                 display_name: "Alice A".into(),
+                id: String::new(),
             },
             UserEntry {
                 username: "bob".into(),
                 password_hash: String::new(),
                 display_name: "Bob B".into(),
+                id: String::new(),
             },
         ],
         vec![Group {
@@ -403,7 +415,6 @@ fn principals_endpoint_admin_owner_and_forbidden() {
             members: vec!["alice".into()],
         }],
         vec![],
-        "",
         Some(config_dir.path().join("config.toml")),
         String::new(),
     );

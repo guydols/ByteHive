@@ -126,6 +126,33 @@ fn gc_removes_entries_when_all_receivers_dropped() {
 }
 
 #[test]
+fn publish_removes_disconnected_subscribers_automatically() {
+    let bus = MessageBus::new();
+    let dead = bus.sub("drop.topic");
+    let alive = bus.sub("drop.topic");
+    let other_pattern_dead = bus.sub("never.published");
+    drop(dead);
+    drop(other_pattern_dead);
+
+    // Publishing to the topic notices the dead subscriber and prunes it,
+    // while the live subscriber for the same pattern stays registered.
+    bus.publish("src", "drop.topic", json!({"x": 1}));
+    let msg = alive
+        .recv_timeout(std::time::Duration::from_millis(200))
+        .expect("live subscriber should receive message");
+    assert_eq!(msg.payload["x"], 1);
+    assert_eq!(bus.patterns(), vec!["drop.topic".to_string()]);
+
+    drop(alive);
+    bus.publish("src", "drop.topic", json!({"x": 2}));
+    assert!(
+        bus.patterns().is_empty(),
+        "disconnected subscribers remained: {:?}",
+        bus.patterns()
+    );
+}
+
+#[test]
 fn publish_to_disconnected_subscriber_does_not_panic() {
     let bus = MessageBus::new();
     let rx = bus.sub("dropped.topic");

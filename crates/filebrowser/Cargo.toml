@@ -13,7 +13,9 @@ uuid              = { version = "1", features = ["v4"] }
 
 # For zip downloads
 zip = "2"
+tempfile = "3"
+blake3 = "1"
 
 [dev-dependencies]
 insta = { version = "1", features = ["json"] }
-tempfile = "3"
+tokio = { version = "1", features = ["full"] }

@@ -14,6 +14,11 @@ pub fn constant_eq(a: &str, b: &str) -> bool {
     bytehive_core::crypto::constant_eq(a, b)
 }
 
+/// Lowercase blake3 hex digest of raw file bytes.
+pub fn content_hash(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

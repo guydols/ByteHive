@@ -286,6 +286,7 @@ fn manifest_metadata_and_messages_before_start_are_safe() {
     for topic in [
         "security.known_client.pending",
         "security.known_client.approved",
+        "security.known_client.resync_approved",
         "security.known_client.rejected",
         "security.known_client.revoked",
         "security.known_client.updated",
@@ -1068,6 +1069,17 @@ fn client_mode_known_clients_endpoints_read_only() {
     let r = fx
         .app
         .handle_http(&req_bytes("POST", &format!("/known-clients/{FP1}/reject"), "", b"", admin()))
+        .unwrap();
+    assert_eq!(r.status, 400);
+    let r = fx
+        .app
+        .handle_http(&req_bytes(
+            "POST",
+            &format!("/known-clients/{FP1}/approve-resync"),
+            "",
+            b"",
+            admin(),
+        ))
         .unwrap();
     assert_eq!(r.status, 400);
     let r = fx

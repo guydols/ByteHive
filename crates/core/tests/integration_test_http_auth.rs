@@ -7,7 +7,7 @@ use std::time::Duration;
 use bytehive_core::http::ApiServerHandle;
 use bytehive_core::{
     config::{FrameworkSection, GrantDef, ShareDef, SpacesConfig},
-    ApiServer, AppRegistry, Auth, FrameworkConfig, Group, MessageBus, ShareStore, UserEntry,
+    ApiServer, AppRegistry, FrameworkConfig, Group, MessageBus, ShareStore, UserEntry,
     UserStore, GROUP_ADMIN,
 };
 use serde_json::json;
@@ -32,7 +32,6 @@ impl TestHttpServer {
     fn new(
         registry: Arc<AppRegistry>,
         bus: Arc<MessageBus>,
-        auth: Arc<Auth>,
         users: Arc<UserStore>,
         shares: Arc<ShareStore>,
         tmp: tempfile::TempDir,
@@ -41,8 +40,6 @@ impl TestHttpServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to bind to port");
         let socket_addr = listener.local_addr().expect("Failed to get local address");
         let addr_str = format!("127.0.0.1:{}", socket_addr.port());
-        let web_root = tmp.path().join("web_root");
-        std::fs::create_dir_all(&web_root).expect("Failed to create web_root");
 
         eprintln!("[TestHttpServer] starting on {}", addr_str);
 
@@ -50,10 +47,8 @@ impl TestHttpServer {
             addr_str.clone(),
             registry,
             bus,
-            auth,
             users,
             shares,
-            web_root.to_string_lossy().into_owned(),
         );
 
         let handle = server
@@ -84,12 +79,9 @@ fn create_test_server() -> (TestHttpServer, Arc<UserStore>) {
     let bus = MessageBus::new();
     let tmp = tempfile::tempdir().expect("Failed to create tempdir");
     let config_path = tmp.path().join("config.toml");
-    let web_root = tmp.path().join("web_root");
     let config = Arc::new(FrameworkConfig {
         framework: FrameworkSection {
             http_addr: "127.0.0.1:0".to_string(),
-            http_token: String::new(),
-            web_root: web_root.to_string_lossy().into_owned(),
             log_level: "debug".to_string(),
         },
         users: vec![],
@@ -110,9 +102,7 @@ fn create_test_server() -> (TestHttpServer, Arc<UserStore>) {
         config_path,
         shares.clone(),
     );
-    let auth = Arc::new(Auth::new("test-secret-key"));
-
-    let server = TestHttpServer::new(registry, bus.clone(), auth, users.clone(), shares, tmp);
+    let server = TestHttpServer::new(registry, bus.clone(), users.clone(), shares, tmp);
     (server, users)
 }
 
@@ -479,11 +469,11 @@ async fn test_error_responses_are_json() {
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// Test: CORS headers are present on OPTIONS
+// Test: same-origin only (no CORS headers)
 // ───────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn test_cors_headers_present() {
+async fn test_no_cors_headers_on_options() {
     let (server, _users) = create_test_server();
 
     let client = create_test_client();
@@ -491,16 +481,21 @@ async fn test_cors_headers_present() {
 
     let response = client
         .request(reqwest::Method::OPTIONS, &url)
+        .header("Origin", "https://example.test")
+        .header("Access-Control-Request-Method", "POST")
         .send()
         .await
         .expect("Failed to send request");
 
-    // OPTIONS request should return 2xx or 404 (not 401)
-    assert!(
-        response.status().as_u16() < 400 || response.status() == 404,
-        "OPTIONS request should not require auth, got {}",
-        response.status()
-    );
+    assert_eq!(response.status().as_u16(), 405);
+    assert!(response
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+    assert!(response
+        .headers()
+        .get("access-control-allow-methods")
+        .is_none());
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -711,6 +706,7 @@ async fn test_can_create_multiple_users() {
         username: "testuser".to_string(),
         display_name: "Test User".to_string(),
         password_hash: UserStore::hash_password("testpass123"),
+        id: String::new(),
     };
 
     users.add_user(new_user).expect("failed to add user");
@@ -779,12 +775,8 @@ async fn test_delete_user_and_group_cascade_shares_and_publish_event() {
     let bus = MessageBus::new();
     let tmp = tempfile::tempdir().expect("Failed to create tempdir");
     let config_path = tmp.path().join("config.toml");
-    let web_root = tmp.path().join("web_root");
     let config = Arc::new(FrameworkConfig {
-        framework: FrameworkSection {
-            web_root: web_root.to_string_lossy().into_owned(),
-            ..FrameworkSection::default()
-        },
+        framework: FrameworkSection::default(),
         users: vec![],
         groups: vec![],
         api_keys: vec![],
@@ -821,6 +813,7 @@ async fn test_delete_user_and_group_cascade_shares_and_publish_event() {
             username: "alice".into(),
             password_hash: UserStore::hash_password("pw12345678"),
             display_name: "Alice".into(),
+            id: String::new(),
         })
         .unwrap();
     users
@@ -839,9 +832,8 @@ async fn test_delete_user_and_group_cascade_shares_and_publish_event() {
         config_path,
         shares.clone(),
     );
-    let auth = Arc::new(Auth::new(""));
     let server =
-        TestHttpServer::new(registry, bus.clone(), auth, users.clone(), shares.clone(), tmp);
+        TestHttpServer::new(registry, bus.clone(), users.clone(), shares.clone(), tmp);
     let client = create_test_client();
 
     let login = client

@@ -25,13 +25,16 @@ use bytehive_core::MessageBus;
 use bytehive_filesync::client::{Client, ClientShareStatus};
 use bytehive_filesync::common::PendingChanges;
 use bytehive_filesync::exclusions::{ExclusionConfig, Exclusions};
+use bytehive_filesync::ledger::{now_ms, TombstoneOrigin};
 use bytehive_filesync::protocol::*;
 use bytehive_filesync::tripwire::{
-    chunk_paths, hold_id, inbound_delete_entries, sample_of, threshold, trips, HoldDecision,
-    HoldOrigin, SAMPLE_MAX,
+    chunk_paths, client_ref, inbound_delete_entries, load_share, new_hold_id, sample_of,
+    threshold, trips, HoldDecision, HoldOrigin, SAMPLE_MAX,
 };
 use bytehive_filesync::sync_engine::SyncEngine;
+use bytehive_filesync::transport::Connection;
 use bytehive_filesync::FileSyncApp;
+use std::time::Instant;
 
 fn no_ex() -> Arc<Exclusions> {
     Arc::new(Exclusions::compile(&ExclusionConfig::default()))
@@ -54,6 +57,9 @@ fn tripwire_thresholds_hold_id_and_chunking_unit() {
     assert_eq!(threshold(HoldOrigin::InboundLedger, 0), 100);
     assert_eq!(threshold(HoldOrigin::InboundLedger, 499), 100);
     assert_eq!(threshold(HoldOrigin::InboundLedger, 600), 120);
+    assert_eq!(threshold(HoldOrigin::LiveDelete, 0), 20);
+    assert_eq!(threshold(HoldOrigin::LiveDelete, 199), 20);
+    assert_eq!(threshold(HoldOrigin::LiveDelete, 400), 40);
 
     assert!(!trips(HoldOrigin::ServerRescan, 19, 19));
     assert!(trips(HoldOrigin::ServerRescan, 19, 20));
@@ -61,15 +67,27 @@ fn tripwire_thresholds_hold_id_and_chunking_unit() {
     assert!(trips(HoldOrigin::ServerRescan, 300, 30));
     assert!(!trips(HoldOrigin::InboundLedger, 600, 119));
     assert!(trips(HoldOrigin::InboundLedger, 600, 120));
+    assert!(!trips(HoldOrigin::LiveDelete, 19, 19));
+    assert!(trips(HoldOrigin::LiveDelete, 19, 20));
+    assert!(!trips(HoldOrigin::LiveDelete, 400, 39));
+    assert!(trips(HoldOrigin::LiveDelete, 400, 40));
     assert!(!trips(HoldOrigin::ServerRescan, 0, 0));
 
     let paths = vec![PathBuf::from("b"), PathBuf::from("a"), PathBuf::from("a")];
-    let id1 = hold_id("s1", HoldOrigin::ServerRescan, &paths);
-    let id2 = hold_id("s1", HoldOrigin::ServerRescan, &[PathBuf::from("a"), PathBuf::from("b")]);
-    assert_eq!(id1, id2, "hold_id must be order-independent/deterministic");
-    assert_ne!(id1, hold_id("s1", HoldOrigin::ClientRescan, &paths));
-    assert_ne!(id1, hold_id("s2", HoldOrigin::ServerRescan, &paths));
-    assert_ne!(id1, hold_id("s1", HoldOrigin::ServerRescan, &[PathBuf::from("a")]));
+    let id1 = client_ref("s1", &paths);
+    let id2 = client_ref("s1", &[PathBuf::from("a"), PathBuf::from("b")]);
+    assert_eq!(id1, id2, "client_ref must be order-independent/deterministic");
+    assert_ne!(id1, client_ref("s2", &paths));
+    assert_ne!(id1, client_ref("s1", &[PathBuf::from("a")]));
+    // Server-generated incident ids are unique even with identical inputs.
+    let s1 = new_hold_id("s1", HoldOrigin::ServerRescan, None, 123);
+    let s2 = new_hold_id("s1", HoldOrigin::ServerRescan, None, 123);
+    assert_ne!(s1, s2);
+    assert!(s1.starts_with("server-rescan-"));
+    assert_ne!(
+        new_hold_id("s1", HoldOrigin::ClientRescan, Some("dev"), 123),
+        new_hold_id("s1", HoldOrigin::ClientRescan, Some("dev2"), 123)
+    );
 
     let many: Vec<PathBuf> = (0..25).map(|i| PathBuf::from(format!("p{i:02}"))).collect();
     assert_eq!(sample_of(&many).len(), SAMPLE_MAX);
@@ -127,7 +145,7 @@ fn server_rescan_hold_threshold_miss_and_confirm_discard() {
     for i in 0..19 {
         std::fs::remove_file(root.join(format!("f{i:04}.txt"))).unwrap();
     }
-    engine.scan().unwrap();
+    engine.scan_ignoring_live_delete_tags().unwrap();
     let report = engine.take_scan_report().unwrap();
     assert_eq!(report.deleted_paths.len(), 19);
     assert!(srv.server.check_scan_report("s1", &report).is_none());
@@ -176,7 +194,7 @@ fn server_rescan_hold_threshold_miss_and_confirm_discard() {
         std::fs::remove_file(root3.join(&name)).unwrap();
         deleted.push(PathBuf::from(name));
     }
-    e3.scan().unwrap();
+    e3.scan_ignoring_live_delete_tags().unwrap();
     let report = e3.take_scan_report().unwrap();
     assert!(trips(
         HoldOrigin::ServerRescan,
@@ -250,7 +268,7 @@ fn server_rescan_hold_threshold_miss_and_confirm_discard() {
         std::fs::remove_file(root4.join(&name)).unwrap();
         deleted4.push(PathBuf::from(name));
     }
-    e4.scan().unwrap();
+    e4.scan_ignoring_live_delete_tags().unwrap();
     let report4 = e4.take_scan_report().unwrap();
     let rec4 = srv4.server.check_scan_report("s1", &report4).unwrap();
     srv4.server
@@ -287,15 +305,15 @@ fn chunked_resolved_discard_500_paths_ordered_done() {
     let (hid, count) = {
         let holds_handle = srv.server.holds_handle();
         let mut reg = holds_handle.lock();
-        let rec = reg.register(
+        let rec = reg.register_inbound_hold(
             "s1",
-            HoldOrigin::ClientRescan,
+            &fp,
+            Some("node".into()),
+            Some("alice".into()),
             paths.clone(),
             paths.len() as u64,
             sample_of(&paths),
-            Some(fp.clone()),
-            Some("node".into()),
-            Some("alice".into()),
+            bytehive_filesync::ledger::now_ms(),
         );
         (rec.hold_id.clone(), rec.count)
     };
@@ -384,10 +402,14 @@ fn client_rescan_hold_discard_redownloads_and_reports_status() {
         assert!(root.join(p).exists(), "held delete must not propagate before resolution");
     }
     assert!(client.status().held_paths.contains(&deleted[0]));
-    assert!(matches!(
-        client.status().status,
-        ClientShareStatus::WaitingAdmin { .. }
-    ));
+    // Client learns the server-generated hold id via TripwireReportAck and
+    // surfaces that id in WaitingAdmin.
+    wait_until("client status uses server hold id", Duration::from_secs(5), || {
+        matches!(
+            &client.status().status,
+            ClientShareStatus::WaitingAdmin { hold_id, .. } if hold_id == &hold.hold_id
+        )
+    });
     assert_eq!(
         engine
             .tombstone_paths_with_origin(bytehive_filesync::ledger::TombstoneOrigin::Held)
@@ -513,29 +535,22 @@ fn inbound_ledger_threshold_hold_redetect_discard_and_confirm() {
     hello_ok(&conn, "alice");
     bind(&conn, "Docs", None).unwrap();
     let _server_ledger = exchange_ledger(&conn, entries.clone());
-    match recv(&conn) {
+    let first_id = match recv(&conn) {
         Message::TripwireHold { hold_id: hid, count } => {
             assert_eq!(count, 120);
+            assert!(hid.starts_with("inbound-ledger-"));
             assert!(engine.ledger_snapshot().iter().all(|(p, _)| !entries.iter().any(|e| &e.path == p)));
             let holds = srv.server.list_holds("s1");
             assert_eq!(holds.len(), 1);
             assert_eq!(holds[0].origin, HoldOrigin::InboundLedger);
             assert_eq!(holds[0].hold_id, hid);
             assert_eq!(holds[0].bound_user.as_deref(), Some("alice"));
-            assert_eq!(
-                hid,
-                hold_id(
-                    "s1",
-                    HoldOrigin::InboundLedger,
-                    &entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
-                )
-            );
+            hid
         }
         other => panic!("expected TripwireHold, got {other:?}"),
-    }
+    };
 
-    // Re-detect after reconnect: same ledger re-sends the same deterministic
-    // hold id (retained tombstones / sender backs off and re-sends).
+    // Reconnect while the hold is still active reuses the same server id.
     let conn2 = connect(&srv.addr, &id_dir);
     hello_ok(&conn2, "alice2");
     bind(&conn2, "Docs", None).unwrap();
@@ -543,18 +558,14 @@ fn inbound_ledger_threshold_hold_redetect_discard_and_confirm() {
     match recv(&conn2) {
         Message::TripwireHold { hold_id: hid2, count } => {
             assert_eq!(count, 120);
-            assert_eq!(
-                hid2,
-                hold_id(
-                    "s1",
-                    HoldOrigin::InboundLedger,
-                    &entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
-                )
-            );
+            assert_eq!(hid2, first_id, "active reconnect reuses server hold id");
+            // Resolve while conn2 is still handshaking: keep resolved state
+            // for one delivery to the target device.
             srv.server
                 .resolve_hold("s1", &hid2, HoldDecision::Discard)
                 .unwrap();
-            // Third connection replays the resolved discard with chunked paths.
+            // Third connection receives the resolved discard once with chunked
+            // paths, then the record expires.
             let conn3 = connect(&srv.addr, &id_dir);
             hello_ok(&conn3, "alice3");
             bind(&conn3, "Docs", None).unwrap();
@@ -584,6 +595,12 @@ fn inbound_ledger_threshold_hold_redetect_discard_and_confirm() {
                 .ledger_snapshot()
                 .iter()
                 .all(|(p, _)| !entries.iter().any(|e| &e.path == p)));
+            assert!(srv
+                .server
+                .holds_handle()
+                .lock()
+                .resolved_undelivered("s1", &fp)
+                .is_empty());
             conn3.shutdown();
         }
         other => panic!("expected re-detected TripwireHold, got {other:?}"),
@@ -914,4 +931,418 @@ fn holds_http_endpoints_admin_only_and_resolve() {
         .unwrap();
     assert_eq!(body_json(&r)["holds"].as_array().unwrap().len(), 0);
     app.stop();
+}
+
+fn raw_live_conn(srv: &TestServer, id_dir: &Path, node: &str) -> Connection {
+    let conn = connect(&srv.addr, id_dir);
+    hello_ok(&conn, node);
+    bind(&conn, "Docs", None).unwrap();
+    exchange_ledger(&conn, vec![]);
+    finish_to_live(&conn, node);
+    conn
+}
+
+fn drain_delete_contains(conn: &Connection, want: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(m) = try_recv(conn, Duration::from_millis(100)) {
+            if let Message::Delete { paths, .. } = m {
+                if paths.iter().any(|p| p == want) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn incoming_delete_covered_by_any_active_hold_is_absorbed_not_applied() {
+    let dir = tmp_dir("held_any_delete");
+    let root = make_share_root(&dir, "root", "s1", MarkerState::Bound);
+    seed_files(&root, 30);
+    let (id_a, fp_a) = make_identity(&dir, "a");
+    let (id_b, fp_b) = make_identity(&dir, "b");
+    let srv = start_server(
+        &dir,
+        vec![share_def("s1", "Docs", &root)],
+        vec![
+            grant("s1", "alice", "editor", ""),
+            grant("s1", "bob", "editor", ""),
+        ],
+        |kc| {
+            allow_client(kc, &fp_a, Some("alice"));
+            allow_client(kc, &fp_b, Some("bob"));
+        },
+        None,
+    );
+    let engine = srv.engines["s1"].clone();
+    engine.scan().unwrap();
+    for i in 0..20 {
+        std::fs::remove_file(root.join(format!("f{i:04}.txt"))).unwrap();
+    }
+    engine.scan_ignoring_live_delete_tags().unwrap();
+    let report = engine.take_scan_report().unwrap();
+    let rec = srv.server.check_scan_report("s1", &report).unwrap();
+    assert_eq!(rec.origin, HoldOrigin::ServerRescan);
+
+    // Recreate one held path so applying the incoming Delete would be visible.
+    std::fs::write(root.join("f0000.txt"), b"recreated during hold").unwrap();
+    engine.scan().unwrap();
+    assert!(engine.get_manifest().files.contains_key(Path::new("f0000.txt")));
+
+    let conn_a = raw_live_conn(&srv, &id_a, "alice");
+    let conn_b = raw_live_conn(&srv, &id_b, "bob");
+    wait_until("both peers live", Duration::from_secs(4), || {
+        srv.server.connected_peers("s1") >= 2
+    });
+    let newer = now_ms() + 1_000;
+    conn_a
+        .send(&Message::Delete {
+            paths: vec![PathBuf::from("f0000.txt")],
+            deleted_at_ms: newer,
+            deleter: "alice".into(),
+        })
+        .unwrap();
+    wait_until("server-rescan hold absorbs delete", Duration::from_secs(4), || {
+        let reg = srv.server.holds_handle();
+        let reg = reg.lock();
+        reg.get(&rec.hold_id)
+            .map(|h| {
+                h.held_deletes
+                    .iter()
+                    .any(|(paths, stamp, _)| paths.contains(&PathBuf::from("f0000.txt")) && *stamp == newer)
+            })
+            .unwrap_or(false)
+    });
+    assert!(
+        root.join("f0000.txt").exists(),
+        "held incoming delete must not be applied"
+    );
+    assert!(engine.get_manifest().files.contains_key(Path::new("f0000.txt")));
+    assert!(
+        !drain_delete_contains(&conn_b, Path::new("f0000.txt"), Duration::from_millis(400)),
+        "held incoming delete must not be broadcast"
+    );
+    let persisted = load_share(&root, "s1").unwrap();
+    let p = persisted.iter().find(|h| h.hold_id == rec.hold_id).unwrap();
+    assert!(p
+        .held_deletes
+        .iter()
+        .any(|(paths, stamp, _)| paths.contains(&PathBuf::from("f0000.txt")) && *stamp == newer));
+    conn_a.shutdown();
+    conn_b.shutdown();
+}
+
+#[test]
+fn ledger_delete_for_held_path_is_absorbed_with_newest_stamp_and_confirm_uses_it() {
+    let dir = tmp_dir("held_ledger_merge");
+    let root = make_share_root(&dir, "root", "s1", MarkerState::Bound);
+    seed_files(&root, 30);
+    let (id_dir, fp) = make_identity(&dir, "id");
+    let srv = start_server(
+        &dir,
+        vec![share_def("s1", "Docs", &root)],
+        vec![grant("s1", "alice", "editor", "")],
+        |kc| allow_client(kc, &fp, Some("alice")),
+        None,
+    );
+    let engine = srv.engines["s1"].clone();
+    engine.scan().unwrap();
+    for i in 0..20 {
+        std::fs::remove_file(root.join(format!("f{i:04}.txt"))).unwrap();
+    }
+    engine.scan_ignoring_live_delete_tags().unwrap();
+    let report = engine.take_scan_report().unwrap();
+    let rec = srv.server.check_scan_report("s1", &report).unwrap();
+    let held_stamp = engine
+        .ledger_snapshot()
+        .get_including_held(Path::new("f0000.txt"))
+        .unwrap()
+        .deleted_at_ms;
+    let newer = held_stamp + 1_000;
+
+    let conn = connect(&srv.addr, &id_dir);
+    hello_ok(&conn, "alice");
+    bind(&conn, "Docs", None).unwrap();
+    let _ = exchange_ledger(&conn, vec![tomb("f0000.txt", newer)]);
+    // Active-hold absorption notifies the connection once.
+    match recv(&conn) {
+        Message::TripwireHold { hold_id, .. } => assert_eq!(hold_id, rec.hold_id),
+        other => panic!("expected TripwireHold, got {other:?}"),
+    }
+    let held = srv
+        .server
+        .holds_handle()
+        .lock()
+        .get(&rec.hold_id)
+        .cloned()
+        .unwrap();
+    assert!(held
+        .held_deletes
+        .iter()
+        .any(|(paths, stamp, _)| paths.contains(&PathBuf::from("f0000.txt")) && *stamp == newer));
+    assert!(held.ledger_entries.iter().any(|e| {
+        e.path == PathBuf::from("f0000.txt") && e.deleted_at_ms == newer
+    }));
+    let snap = engine.ledger_snapshot();
+    let t = snap.get_including_held(Path::new("f0000.txt")).unwrap();
+    assert_eq!(t.origin, TombstoneOrigin::Held);
+    assert_eq!(t.deleted_at_ms, newer, "newest held stamp stored");
+    assert!(!snap.contains(Path::new("f0000.txt")), "held tombstone stays hidden");
+    let persisted = load_share(&root, "s1").unwrap();
+    assert!(persisted
+        .iter()
+        .find(|h| h.hold_id == rec.hold_id)
+        .unwrap()
+        .ledger_entries
+        .iter()
+        .any(|e| e.path == PathBuf::from("f0000.txt") && e.deleted_at_ms == newer));
+
+    srv.server
+        .resolve_hold("s1", &rec.hold_id, HoldDecision::Confirm)
+        .unwrap();
+    let snap = engine.ledger_snapshot();
+    let t = snap
+        .get(Path::new("f0000.txt"))
+        .expect("confirmed tombstone visible as Other");
+    assert_eq!(t.origin, TombstoneOrigin::Other);
+    assert_eq!(t.deleted_at_ms, newer);
+    assert!(!engine.is_path_held(Path::new("f0000.txt")));
+    conn.shutdown();
+}
+
+#[test]
+fn server_rescan_confirm_applies_recreated_file_broadcast_and_revokes_grants() {
+    let dir = tmp_dir("srv_confirm_apply");
+    let root = make_share_root(&dir, "root", "s1", MarkerState::Bound);
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    for i in 0..30 {
+        std::fs::write(
+            root.join(format!("docs/f{i:04}.txt")),
+            format!("content-{i}"),
+        )
+        .unwrap();
+    }
+    let (id_dir, fp) = make_identity(&dir, "id");
+    let srv = start_server(
+        &dir,
+        vec![share_def("s1", "Docs", &root)],
+        vec![
+            grant("s1", "alice", "editor", ""),
+            grant("s1", "bob", "viewer", "docs/f0000.txt"),
+        ],
+        |kc| allow_client(kc, &fp, Some("alice")),
+        None,
+    );
+    let engine = srv.engines["s1"].clone();
+    engine.scan().unwrap();
+    let conn = raw_live_conn(&srv, &id_dir, "alice");
+    wait_until("peer live", Duration::from_secs(4), || {
+        srv.server.connected_peers("s1") >= 1
+    });
+    for i in 0..20 {
+        std::fs::remove_file(root.join(format!("docs/f{i:04}.txt"))).unwrap();
+    }
+    engine.scan_ignoring_live_delete_tags().unwrap();
+    let report = engine.take_scan_report().unwrap();
+    let rec = srv.server.check_scan_report("s1", &report).unwrap();
+    assert_eq!(rec.origin, HoldOrigin::ServerRescan);
+
+    // Recreate one file during the hold; it is on disk and in the manifest.
+    std::fs::write(root.join("docs/f0000.txt"), b"recreated during hold").unwrap();
+    engine.scan().unwrap();
+    assert!(engine.get_manifest().files.contains_key(Path::new("docs/f0000.txt")));
+
+    srv.server
+        .resolve_hold("s1", &rec.hold_id, HoldDecision::Confirm)
+        .unwrap();
+    assert!(
+        !root.join("docs/f0000.txt").exists(),
+        "confirm must apply deletion locally to recreated file"
+    );
+    assert!(
+        !engine.get_manifest().files.contains_key(Path::new("docs/f0000.txt")),
+        "confirm must update manifest"
+    );
+    assert!(!engine.is_path_held(Path::new("docs/f0000.txt")));
+    let snap = engine.ledger_snapshot();
+    let t = snap
+        .get(Path::new("docs/f0000.txt"))
+        .expect("released tombstone visible");
+    assert_eq!(t.origin, TombstoneOrigin::Other);
+    assert!(snap.contains(Path::new("docs/f0001.txt")));
+    assert!(
+        drain_delete_contains(&conn, Path::new("docs/f0000.txt"), Duration::from_secs(4)),
+        "confirm must broadcast Delete"
+    );
+    assert!(
+        !srv.shares
+            .grants_for_share("s1")
+            .iter()
+            .any(|g| g.principal == "bob" && g.prefix == "docs/f0000.txt"),
+        "confirm must revoke grants under deleted paths"
+    );
+    assert!(srv.server.list_holds("s1").is_empty());
+    conn.shutdown();
+}
+
+#[test]
+fn server_rescan_discard_keeps_recreated_file() {
+    let dir = tmp_dir("srv_discard_keeps_recreated");
+    let root = make_share_root(&dir, "root", "s1", MarkerState::Bound);
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    for i in 0..30 {
+        std::fs::write(
+            root.join(format!("docs/f{i:04}.txt")),
+            format!("content-{i}"),
+        )
+        .unwrap();
+    }
+    let srv = start_server(
+        &dir,
+        vec![share_def("s1", "Docs", &root)],
+        vec![grant("s1", "alice", "editor", "")],
+        |_kc| {},
+        None,
+    );
+    let engine = srv.engines["s1"].clone();
+    engine.scan().unwrap();
+    for i in 0..20 {
+        std::fs::remove_file(root.join(format!("docs/f{i:04}.txt"))).unwrap();
+    }
+    engine.scan_ignoring_live_delete_tags().unwrap();
+    let report = engine.take_scan_report().unwrap();
+    let rec = srv.server.check_scan_report("s1", &report).unwrap();
+    std::fs::write(root.join("docs/f0000.txt"), b"kept after discard").unwrap();
+    engine.scan().unwrap();
+    srv.server
+        .resolve_hold("s1", &rec.hold_id, HoldDecision::Discard)
+        .unwrap();
+    assert_eq!(
+        std::fs::read(root.join("docs/f0000.txt")).unwrap(),
+        b"kept after discard",
+        "discard must keep recreated file"
+    );
+    engine.scan().unwrap();
+    assert!(engine.get_manifest().files.contains_key(Path::new("docs/f0000.txt")));
+    assert!(srv.server.list_holds("s1").is_empty());
+}
+
+#[test]
+fn restarted_client_replays_undelivered_discard_and_clears_state() {
+    let dir = tmp_dir("client_restart_discard");
+    let root = make_share_root(&dir, "root", "s1", MarkerState::Bound);
+    seed_files(&root, 3);
+    let (id_dir, fp) = make_identity(&dir, "id");
+    let srv = start_server(
+        &dir,
+        vec![share_def("s1", "Docs", &root)],
+        vec![grant("s1", "alice", "editor", "")],
+        |kc| allow_client(kc, &fp, Some("alice")),
+        None,
+    );
+    srv.engines["s1"].clone().scan().unwrap();
+    let hold_paths = vec![PathBuf::from("f0000.txt"), PathBuf::from("f0001.txt")];
+    let hold_id = {
+        let reg = srv.server.holds_handle();
+        let mut reg = reg.lock();
+        reg.register_inbound_hold(
+            "s1",
+            &fp,
+            Some("restart-cli".into()),
+            Some("alice".into()),
+            hold_paths.clone(),
+            2,
+            sample_of(&hold_paths),
+            now_ms(),
+        )
+        .hold_id
+    };
+    srv.server
+        .resolve_hold("s1", &hold_id, HoldDecision::Discard)
+        .unwrap();
+    assert_eq!(
+        srv.server
+            .holds_handle()
+            .lock()
+            .resolved_undelivered("s1", &fp)
+            .len(),
+        1
+    );
+
+    let local = dir.join("local");
+    std::fs::create_dir_all(&local).unwrap();
+    write_marker(
+        &local,
+        &ShareMarker {
+            share_id: "s1".into(),
+            state: MarkerState::Bound,
+        },
+    )
+    .unwrap();
+    // Simulate prior client process writing ledger tombstones and journal
+    // deletes, then restarting before the discard resolution was delivered.
+    {
+        let engine = SyncEngine::new(local.clone(), "restart-cli".into(), no_ex());
+        for (i, p) in hold_paths.iter().enumerate() {
+            engine.record_delete(
+                p.clone(),
+                5_000_000_000_000 + i as u64,
+                "restart-cli",
+                None,
+                None,
+            );
+            engine
+                .journal()
+                .delete(p.clone(), 5_000_000_000_000 + i as u64)
+                .unwrap();
+        }
+    }
+    let engine = Arc::new(SyncEngine::new(local.clone(), "restart-cli".into(), no_ex()));
+    assert!(hold_paths
+        .iter()
+        .all(|p| engine.ledger_snapshot().contains(p)));
+    assert_eq!(engine.journal().snapshot().len(), 2);
+    let client = Arc::new(Client::new_standalone(
+        engine.clone(),
+        srv.addr.clone(),
+        id_dir,
+        None,
+    ));
+    client.set_share_binding("Docs", Some("s1".into()));
+    let mut timing = bytehive_filesync::client::RunTiming::default();
+    timing.hold_backoff = Duration::from_millis(150);
+    timing.offline_backoff = Duration::from_millis(150);
+    client.set_timing(timing);
+    let cli = Arc::clone(&client);
+    let handle = thread::spawn(move || {
+        cli.run();
+    });
+
+    wait_until("replayed discard clears journal/ledger", Duration::from_secs(12), || {
+        engine.journal().is_empty()
+            && hold_paths
+                .iter()
+                .all(|p| !engine.ledger_snapshot().contains(p))
+    });
+    assert!(
+        !matches!(
+            client.status().status,
+            ClientShareStatus::WaitingAdmin { .. }
+        ),
+        "held state must not be stuck: {:?}",
+        client.status().status
+    );
+    wait_until("resolved hold delivered/expired", Duration::from_secs(5), || {
+        srv.server
+            .holds_handle()
+            .lock()
+            .resolved_undelivered("s1", &fp)
+            .is_empty()
+    });
+    assert!(srv.server.list_holds("s1").is_empty());
+    client.shutdown();
+    srv.server.shutdown();
+    let _ = handle.join();
 }

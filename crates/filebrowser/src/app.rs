@@ -2,16 +2,19 @@ use crate::config::FileBrowserConfig;
 use crate::crypto::now_ms;
 use crate::fs_util::CachedDirSize;
 use crate::http_util::query_param;
-use crate::share::PublicLink;
+use crate::share::{
+    revoke_links_under, token_prefix, transform_links_for_rename, PublicLink,
+};
+use bytehive_core::ratelimit::AttemptLimiter;
 use bytehive_core::safefs::{RelPath, SafeRoot};
 use bytehive_core::shares::{Role, ShareStore};
-use bytehive_core::users::{AuthContext, AuthMethod, UserStore};
+use bytehive_core::users::{AuthContext, AuthMethod, UserEntry, UserStore};
 use bytehive_core::{
     App, AppContext, AppManifest, BusMessage, CoreError, FrameworkConfig, HttpRequest, HttpResponse,
     TrashManager,
 };
-use parking_lot::RwLock;
-use serde_json::Value;
+use parking_lot::{Mutex, RwLock};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -19,16 +22,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Maximum failed password attempts per link token within the window.
+/// Maximum failed password attempts per link token and client IP within the
+/// window.
 pub const SHARE_PASSWORD_MAX_ATTEMPTS: u32 = 5;
 /// Password attempt window (15 minutes).
 pub const SHARE_PASSWORD_WINDOW_MS: u64 = 15 * 60 * 1000;
-
-#[derive(Debug, Clone, Copy)]
-pub struct PasswordAttempt {
-    pub count: u32,
-    pub window_start_ms: u64,
-}
 
 /// Runtime state while the app is started. Paths come from the configured
 /// share definitions (`ShareStore`); there is no single legacy root.
@@ -57,12 +55,43 @@ pub struct FileBrowserApp {
     /// Real user/group store; used to revalidate link creators and list
     /// principals.
     pub auth_service: RwLock<Option<Arc<UserStore>>>,
-    pub password_attempts: Arc<RwLock<HashMap<String, PasswordAttempt>>>,
+    /// Brute-force limiter for public-link password attempts, keyed by
+    /// `token|client_ip`.
+    pub password_limiter: Arc<AttemptLimiter>,
     /// Persistence path for public links (`<config_dir>/filebrowser_links.json`).
     links_path: Arc<RwLock<Option<PathBuf>>>,
+    /// Per-share/per-path locks serializing editor saves.
+    pub(crate) write_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// Per-share trash managers keyed by share id, with their root path.
     trash_managers: Arc<RwLock<HashMap<String, (PathBuf, Arc<TrashManager>)>>>,
     filesync_trash_expiry_days: Option<u64>,
+}
+
+const LABEL_CREATOR_PREFIX: &str = "label:";
+
+pub(crate) struct CreatorResolution {
+    pub username: String,
+    pub display_name: String,
+    pub groups: Vec<String>,
+    pub user_id: Option<String>,
+    pub legacy_bind: bool,
+}
+
+fn user_display_name(entry: &UserEntry) -> String {
+    let name = entry.display_name.trim();
+    if name.is_empty() {
+        entry.username.clone()
+    } else {
+        name.to_string()
+    }
+}
+
+fn default_admin_groups(username: &str) -> Vec<String> {
+    if username == "admin" {
+        vec!["admin".to_string(), "user".to_string()]
+    } else {
+        Vec::new()
+    }
 }
 
 fn atomic_write_links(path: &Path, map: &HashMap<String, PublicLink>) -> std::io::Result<()> {
@@ -170,8 +199,12 @@ impl FileBrowserApp {
             share_store: RwLock::new(shares),
             bus: RwLock::new(None),
             auth_service: RwLock::new(None),
-            password_attempts: Arc::new(RwLock::new(HashMap::new())),
+            password_limiter: Arc::new(AttemptLimiter::new(
+                SHARE_PASSWORD_MAX_ATTEMPTS,
+                SHARE_PASSWORD_WINDOW_MS,
+            )),
             links_path: Arc::new(RwLock::new(None)),
+            write_locks: Arc::new(Mutex::new(HashMap::new())),
             trash_managers: Arc::new(RwLock::new(HashMap::new())),
             filesync_trash_expiry_days,
         })
@@ -415,41 +448,571 @@ impl FileBrowserApp {
         Ok(())
     }
 
-    /// Password attempt rate-limit check (per link token).
-    pub fn password_attempt_allowed(&self, token: &str) -> bool {
-        let now = now_ms();
-        let mut map = self.password_attempts.write();
-        match map.get(token) {
-            None => true,
-            Some(a) if now.saturating_sub(a.window_start_ms) >= SHARE_PASSWORD_WINDOW_MS => {
-                map.remove(token);
-                true
-            }
-            Some(a) => a.count < SHARE_PASSWORD_MAX_ATTEMPTS,
+    pub(crate) fn auth_service_snapshot(&self) -> Option<Arc<UserStore>> {
+        self.auth_service.read().clone()
+    }
+
+    /// Stable creator id assigned to a new public link: the creator's user
+    /// UUID, `label:<username>` for a non-user principal while user accounts
+    /// exist, or empty on setups without a populated user store.
+    pub(crate) fn creator_id_for_new_link(&self, username: &str) -> String {
+        let Some(store) = self.auth_service_snapshot() else {
+            return String::new();
+        };
+        if !store.has_users() {
+            return String::new();
+        }
+        match store.user_id_for_username(username) {
+            Some(id) => id,
+            None => format!("{LABEL_CREATOR_PREFIX}{username}"),
         }
     }
 
-    pub fn record_password_failure(&self, token: &str) {
-        let now = now_ms();
-        let mut map = self.password_attempts.write();
-        match map.get_mut(token) {
-            Some(a) if now.saturating_sub(a.window_start_ms) < SHARE_PASSWORD_WINDOW_MS => {
-                a.count = a.count.saturating_add(1);
+    fn fallback_groups(us: Option<&Arc<UserStore>>, username: &str) -> Vec<String> {
+        match us {
+            Some(store) => store.groups_for_user(username),
+            None => default_admin_groups(username),
+        }
+    }
+
+    /// Resolve a link's creator identity against the current user store.
+    /// Returns `None` when the identity no longer resolves (deleted user,
+    /// missing legacy principal, or unknown stable id).
+    pub(crate) fn resolve_link_creator(&self, link: &PublicLink) -> Option<CreatorResolution> {
+        let us = self.auth_service_snapshot();
+        let populated = us.as_ref().map(|u| u.has_users()).unwrap_or(false);
+        let raw_id = link.created_user_id.trim();
+
+        if populated {
+            let store = us.as_ref()?;
+            if let Some(label) = raw_id.strip_prefix(LABEL_CREATOR_PREFIX) {
+                let username = label.trim();
+                if username.is_empty() {
+                    return None;
+                }
+                // A label identity is only valid while no real user owns the
+                // username. Once a real user is created with the same name it
+                // must not inherit this link's ownership or ACL identity.
+                let creator = link.created_by.trim();
+                if store.user_id_for_username(username).is_some()
+                    || (!creator.is_empty() && store.user_id_for_username(creator).is_some())
+                {
+                    return None;
+                }
+                return Some(CreatorResolution {
+                    username: username.to_string(),
+                    display_name: username.to_string(),
+                    groups: store.groups_for_user(username),
+                    user_id: None,
+                    legacy_bind: false,
+                });
             }
-            _ => {
-                map.insert(
-                    token.to_string(),
-                    PasswordAttempt {
-                        count: 1,
-                        window_start_ms: now,
-                    },
+            if raw_id.is_empty() {
+                let username = link.created_by.trim();
+                if username.is_empty() {
+                    return None;
+                }
+                let uid = store.user_id_for_username(username)?;
+                let user = store.find_user_by_id(&uid)?;
+                let display_name = user_display_name(&user);
+                let groups = store.groups_for_user(&user.username);
+                return Some(CreatorResolution {
+                    username: user.username,
+                    display_name,
+                    groups,
+                    user_id: Some(user.id),
+                    legacy_bind: true,
+                });
+            }
+            let user = store.find_user_by_id(raw_id)?;
+            let display_name = user_display_name(&user);
+            let groups = store.groups_for_user(&user.username);
+            return Some(CreatorResolution {
+                username: user.username,
+                display_name,
+                groups,
+                user_id: Some(user.id),
+                legacy_bind: false,
+            });
+        }
+
+        // User store absent or empty: dev/test compatibility fallback.
+        if let Some(label) = raw_id.strip_prefix(LABEL_CREATOR_PREFIX) {
+            let username = label.trim();
+            if username.is_empty() {
+                return None;
+            }
+            let groups = Self::fallback_groups(us.as_ref(), username);
+            return Some(CreatorResolution {
+                username: username.to_string(),
+                display_name: username.to_string(),
+                groups,
+                user_id: None,
+                legacy_bind: false,
+            });
+        }
+        if raw_id.is_empty() {
+            let username = link.created_by.trim();
+            if username.is_empty() {
+                return None;
+            }
+            let groups = Self::fallback_groups(us.as_ref(), username);
+            return Some(CreatorResolution {
+                username: username.to_string(),
+                display_name: username.to_string(),
+                groups,
+                user_id: None,
+                legacy_bind: false,
+            });
+        }
+        // A stable UUID cannot be resolved without a populated user store.
+        None
+    }
+
+    /// Stable-ID-aware creator match for actions keyed by a caller username.
+    pub(crate) fn link_creator_matches_username(&self, link: &PublicLink, username: &str) -> bool {
+        let raw_id = link.created_user_id.trim();
+        if let Some(label) = raw_id.strip_prefix(LABEL_CREATOR_PREFIX) {
+            let label_user = label.trim();
+            if label_user.is_empty() || label_user != username {
+                return false;
+            }
+            // Once a real user with the label's username (or created_by
+            // username) exists, the label link is invalid and no longer owned
+            // by that user.
+            if let Some(store) = self.auth_service_snapshot() {
+                if store.has_users()
+                    && (store.user_id_for_username(label_user).is_some()
+                        || store
+                            .user_id_for_username(link.created_by.trim())
+                            .is_some())
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if !raw_id.is_empty() {
+            let Some(store) = self.auth_service_snapshot() else {
+                return false;
+            };
+            if !store.has_users() {
+                return false;
+            }
+            return store.user_id_for_username(username).as_deref() == Some(raw_id);
+        }
+        link.created_by.trim() == username
+    }
+
+    fn reconcile_links_with_users(&self) {
+        let Some(store) = self.auth_service_snapshot() else {
+            return;
+        };
+        if !store.has_users() {
+            return;
+        }
+        let snapshot = self.shares.read().clone();
+        let mut tokens: Vec<String> = snapshot.keys().cloned().collect();
+        tokens.sort();
+        let mut next: HashMap<String, PublicLink> = HashMap::with_capacity(snapshot.len());
+        let mut changed = false;
+        for token in tokens {
+            let Some(mut link) = snapshot.get(&token).cloned() else {
+                continue;
+            };
+            let tp = crate::share::token_prefix(&token);
+            let raw_id = link.created_user_id.trim().to_string();
+            if raw_id.is_empty() {
+                let username = link.created_by.trim();
+                match store.user_id_for_username(username) {
+                    Some(uid) => {
+                        link.created_user_id = uid;
+                        changed = true;
+                        log::info!(
+                            "filebrowser: startup link reconcile bound legacy creator token_prefix={} username={}",
+                            tp,
+                            username
+                        );
+                        next.insert(token, link);
+                    }
+                    None => {
+                        changed = true;
+                        log::info!(
+                            "filebrowser: startup link reconcile removed link with unknown legacy creator token_prefix={} username={}",
+                            tp,
+                            username
+                        );
+                    }
+                }
+            } else if let Some(label_user) = raw_id.strip_prefix(LABEL_CREATOR_PREFIX) {
+                let label_user = label_user.trim();
+                let creator = link.created_by.trim();
+                let shadowed = label_user.is_empty()
+                    || store.user_id_for_username(label_user).is_some()
+                    || (!creator.is_empty() && store.user_id_for_username(creator).is_some());
+                if shadowed {
+                    changed = true;
+                    log::info!(
+                        "filebrowser: startup link reconcile removed label link shadowed by real user token_prefix={} username={}",
+                        tp,
+                        label_user
+                    );
+                } else {
+                    if link.created_user_id != raw_id {
+                        link.created_user_id = raw_id;
+                        changed = true;
+                    }
+                    next.insert(token, link);
+                }
+            } else if store.find_user_by_id(&raw_id).is_some() {
+                if link.created_user_id != raw_id {
+                    link.created_user_id = raw_id;
+                    changed = true;
+                }
+                next.insert(token, link);
+            } else {
+                changed = true;
+                log::info!(
+                    "filebrowser: startup link reconcile removed link with missing creator id token_prefix={}",
+                    tp
                 );
             }
         }
+        if !changed {
+            return;
+        }
+        *self.shares.write() = next;
+        let snapshot = self.shares.read().clone();
+        if let Err(e) = self.persist_links(&snapshot) {
+            log::error!(
+                "filebrowser: failed to persist reconciled public links: {}",
+                e
+            );
+            // Keep the reconciled in-memory state even when persistence fails.
+        }
     }
 
-    pub fn clear_password_failures(&self, token: &str) {
-        self.password_attempts.write().remove(token);
+    fn handle_core_user_deleted(&self, msg: &Arc<BusMessage>) {
+        let user_id = msg
+            .payload
+            .get("user_id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let username = msg
+            .payload
+            .get("username")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if user_id.is_none() && username.is_none() {
+            return;
+        }
+        let current = self.shares.read().clone();
+        let mut next = HashMap::with_capacity(current.len());
+        let mut removed: Vec<(String, PublicLink)> = Vec::new();
+        for (token, link) in current {
+            let raw_id = link.created_user_id.trim();
+            let matches_id = user_id
+                .as_deref()
+                .map(|uid| !raw_id.is_empty() && raw_id == uid)
+                .unwrap_or(false);
+            let matches_legacy = raw_id.is_empty()
+                && username
+                    .as_deref()
+                    .map(|uname| link.created_by.trim() == uname)
+                    .unwrap_or(false);
+            // Label identities for the deleted username are revoked too so a
+            // later recreate cannot revive an old label link (or let it
+            // reappear once the real user is gone).
+            let matches_label = username
+                .as_deref()
+                .map(|uname| {
+                    raw_id
+                        .strip_prefix(LABEL_CREATOR_PREFIX)
+                        .map(|label_user| label_user.trim() == uname)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if matches_id || matches_legacy || matches_label {
+                removed.push((token, link));
+            } else {
+                next.insert(token, link);
+            }
+        }
+        if removed.is_empty() {
+            return;
+        }
+        *self.shares.write() = next;
+        for (token, link) in &removed {
+            let tp = crate::share::token_prefix(token);
+            self.audit(
+                "security.share.revoked",
+                json!({
+                    "actor": "system",
+                    "reason": "creator_deleted",
+                    "token_prefix": tp,
+                    "share_id": link.share_id,
+                    "prefix": link.prefix,
+                    "path": link.path,
+                }),
+                &format!(
+                    "security.share.revoked actor=system reason=creator_deleted token_prefix={} share_id={} prefix={} path={}",
+                    tp, link.share_id, link.prefix, link.path
+                ),
+            );
+        }
+        let snapshot = self.shares.read().clone();
+        if let Err(e) = self.persist_links(&snapshot) {
+            log::error!(
+                "filebrowser: failed to persist public links after user deletion: {}",
+                e
+            );
+        }
+    }
+
+    fn handle_core_user_created(&self, msg: &Arc<BusMessage>) {
+        let username = msg
+            .payload
+            .get("username")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let Some(username) = username else {
+            return;
+        };
+        let label_id = format!("{LABEL_CREATOR_PREFIX}{username}");
+        let current = self.shares.read().clone();
+        let mut next = HashMap::with_capacity(current.len());
+        let mut removed: Vec<(String, PublicLink)> = Vec::new();
+        for (token, link) in current {
+            if link.created_user_id.trim() == label_id {
+                removed.push((token, link));
+            } else {
+                next.insert(token, link);
+            }
+        }
+        if removed.is_empty() {
+            return;
+        }
+        *self.shares.write() = next;
+        for (token, link) in &removed {
+            let tp = crate::share::token_prefix(token);
+            self.audit(
+                "security.share.revoked",
+                json!({
+                    "actor": "system",
+                    "reason": "label_creator_shadowed",
+                    "token_prefix": tp,
+                    "share_id": link.share_id,
+                    "prefix": link.prefix,
+                    "path": link.path,
+                }),
+                &format!(
+                    "security.share.revoked actor=system reason=label_creator_shadowed token_prefix={} share_id={} prefix={} path={}",
+                    tp, link.share_id, link.prefix, link.path
+                ),
+            );
+        }
+        let snapshot = self.shares.read().clone();
+        if let Err(e) = self.persist_links(&snapshot) {
+            log::error!(
+                "filebrowser: failed to persist public links after user creation: {}",
+                e
+            );
+        }
+    }
+
+    fn external_event_share_id(&self, payload: &Value) -> Option<String> {
+        let share_id = payload
+            .get("share_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "local")?
+            .to_string();
+        let store = self.share_store.read().clone();
+        if store.get_share(&share_id).is_some() {
+            Some(share_id)
+        } else {
+            None
+        }
+    }
+
+    fn normalize_event_rel_path(raw: &str) -> Option<String> {
+        let trimmed = raw.trim().trim_start_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let trimmed = trimmed.trim_end_matches('/');
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    fn handle_external_delete_event(&self, msg: &Arc<BusMessage>) {
+        let Some(share_id) = self.external_event_share_id(&msg.payload) else {
+            return;
+        };
+        let mut raw_paths: Vec<String> = Vec::new();
+        match msg.topic.as_str() {
+            "filesync.file_deleted" => {
+                if let Some(arr) = msg.payload.get("paths").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            raw_paths.push(s.to_string());
+                        }
+                    }
+                } else if let Some(s) = msg.payload.get("path").and_then(|v| v.as_str()) {
+                    raw_paths.push(s.to_string());
+                }
+            }
+            "notes.deleted" => {
+                if let Some(s) = msg.payload.get("share_path").and_then(|v| v.as_str()) {
+                    raw_paths.push(s.to_string());
+                } else if let Some(s) = msg.payload.get("path").and_then(|v| v.as_str()) {
+                    raw_paths.push(s.to_string());
+                }
+            }
+            _ => return,
+        }
+        let paths: Vec<String> = raw_paths
+            .iter()
+            .filter_map(|p| Self::normalize_event_rel_path(p))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let (removed, snapshot) = {
+            let mut guard = self.shares.write();
+            let removed = revoke_links_under(&mut guard, &share_id, &paths);
+            let snapshot = if removed.is_empty() {
+                None
+            } else {
+                Some(guard.clone())
+            };
+            (removed, snapshot)
+        };
+        if removed.is_empty() {
+            return;
+        }
+        if let Some(snapshot) = snapshot {
+            if let Err(e) = self.persist_links(&snapshot) {
+                log::error!(
+                    "filebrowser: failed to persist public links after {} share_id={} paths={:?}: {}",
+                    msg.topic,
+                    share_id,
+                    paths,
+                    e
+                );
+            }
+        }
+        let prefixes: Vec<String> = removed
+            .iter()
+            .map(|link| token_prefix(&link.token))
+            .collect();
+        log::info!(
+            target: "audit",
+            "{} share_id={} paths={:?} revoked_links={} token_prefixes={:?}",
+            msg.topic,
+            share_id,
+            paths,
+            removed.len(),
+            prefixes
+        );
+    }
+
+    fn handle_external_rename_event(&self, msg: &Arc<BusMessage>) {
+        let Some(share_id) = self.external_event_share_id(&msg.payload) else {
+            return;
+        };
+        let (from_raw, to_raw) = match msg.topic.as_str() {
+            "filesync.file_renamed" => (
+                msg.payload.get("from").and_then(|v| v.as_str()),
+                msg.payload.get("to").and_then(|v| v.as_str()),
+            ),
+            "notes.renamed" => (
+                msg.payload
+                    .get("old_share_path")
+                    .and_then(|v| v.as_str()),
+                msg.payload.get("share_path").and_then(|v| v.as_str()),
+            ),
+            _ => return,
+        };
+        let (Some(from_raw), Some(to_raw)) = (from_raw, to_raw) else {
+            return;
+        };
+        let (Some(from), Some(to)) = (
+            Self::normalize_event_rel_path(from_raw),
+            Self::normalize_event_rel_path(to_raw),
+        ) else {
+            return;
+        };
+        let (changed, snapshot) = {
+            let mut guard = self.shares.write();
+            let changed = transform_links_for_rename(&mut guard, &share_id, &from, &to);
+            let snapshot = if changed.is_empty() {
+                None
+            } else {
+                Some(guard.clone())
+            };
+            (changed, snapshot)
+        };
+        if changed.is_empty() {
+            return;
+        }
+        if let Some(snapshot) = snapshot {
+            if let Err(e) = self.persist_links(&snapshot) {
+                log::error!(
+                    "filebrowser: failed to persist public links after {} share_id={} from={} to={}: {}",
+                    msg.topic,
+                    share_id,
+                    from,
+                    to,
+                    e
+                );
+            }
+        }
+        let prefixes: Vec<String> = changed
+            .iter()
+            .map(|link| token_prefix(&link.token))
+            .collect();
+        log::info!(
+            target: "audit",
+            "{} share_id={} from={} to={} moved_links={} token_prefixes={:?}",
+            msg.topic,
+            share_id,
+            from,
+            to,
+            changed.len(),
+            prefixes
+        );
+    }
+
+    /// Legacy links may have `prefix` empty or different from `path` (which
+    /// is the path actually served). When `path` is a safe relative path,
+    /// canonicalize both to the same normalized value. Unsafe paths are left
+    /// untouched and fail closed at access/list time.
+    fn canonicalize_legacy_link_paths(link: &mut PublicLink) -> bool {
+        let raw_path = link.path.trim();
+        if raw_path.is_empty() {
+            return false;
+        }
+        let Ok(Some(rp)) = crate::fs_util::parse_rel(raw_path) else {
+            return false;
+        };
+        let canonical = rp.to_string_lossy();
+        let mut changed = false;
+        if link.path != canonical {
+            link.path = canonical.clone();
+            changed = true;
+        }
+        if link.prefix != canonical {
+            link.prefix = canonical;
+            changed = true;
+        }
+        changed
     }
 
     fn load_links(&self, path: Option<&Path>) {
@@ -464,19 +1027,28 @@ impl FileBrowserApp {
         let now = now_ms();
         let before = loaded.len();
         let mut map = HashMap::new();
-        for link in loaded {
+        let mut canonicalized = false;
+        for mut link in loaded {
             if link.is_expired_at(now) || link.share_id.trim().is_empty() {
                 continue;
             }
+            if Self::canonicalize_legacy_link_paths(&mut link) {
+                canonicalized = true;
+                log::info!(
+                    "filebrowser: canonicalized legacy public link path/prefix token_prefix={} path={}",
+                    token_prefix(&link.token),
+                    link.path
+                );
+            }
             map.insert(link.token.clone(), link);
         }
-        let pruned = map.len() != before;
+        let changed = map.len() != before || canonicalized;
         *self.shares.write() = map;
-        if pruned {
+        if changed {
             let guard = self.shares.read();
             if let Err(e) = persist_links_to(Some(some_path), &guard) {
                 log::warn!(
-                    "filebrowser: failed to persist pruned public links to {}: {}",
+                    "filebrowser: failed to persist migrated public links to {}: {}",
                     some_path.display(),
                     e
                 );
@@ -496,7 +1068,14 @@ impl App for FileBrowserApp {
             nav_label: "Files",
             nav_icon: "\u{1F5C2}",
             show_in_nav: true,
-            subscriptions: &[],
+            subscriptions: &[
+                "core.user.created",
+                "core.user.deleted",
+                "filesync.file_deleted",
+                "filesync.file_renamed",
+                "notes.deleted",
+                "notes.renamed",
+            ],
             publishes: &[
                 "security.share.created",
                 "security.share.revoked",
@@ -531,6 +1110,7 @@ impl App for FileBrowserApp {
         let links_path = config_dir.join("filebrowser_links.json");
         *self.links_path.write() = Some(links_path.clone());
         self.load_links(Some(&links_path));
+        self.reconcile_links_with_users();
 
         let mut managers: HashMap<String, (PathBuf, Arc<TrashManager>)> = HashMap::new();
         let mut scan_roots: Vec<PathBuf> = Vec::new();
@@ -683,6 +1263,7 @@ impl App for FileBrowserApp {
                     content_type: "text/plain; charset=utf-8".into(),
                     headers,
                     body: Vec::new(),
+                    stream: None,
                 });
             }
             return None;
@@ -786,7 +1367,7 @@ impl App for FileBrowserApp {
                 }
                 Some(self.handle_batch_share(req, &user))
             }
-            ("GET", "/shares") => Some(self.handle_list_shares(&role)),
+            ("GET", "/shares") => Some(self.handle_list_shares(req)),
             ("DELETE", "/share") => {
                 if is_readonly {
                     return Some(HttpResponse::unauthorized());
@@ -849,7 +1430,19 @@ impl App for FileBrowserApp {
         }
     }
 
-    fn on_message(&self, _msg: &Arc<BusMessage>) {}
+    fn on_message(&self, msg: &Arc<BusMessage>) {
+        match msg.topic.as_str() {
+            "core.user.created" => self.handle_core_user_created(msg),
+            "core.user.deleted" => self.handle_core_user_deleted(msg),
+            "filesync.file_deleted" | "notes.deleted" => {
+                self.handle_external_delete_event(msg)
+            }
+            "filesync.file_renamed" | "notes.renamed" => {
+                self.handle_external_rename_event(msg)
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

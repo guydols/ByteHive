@@ -120,7 +120,7 @@ fn save_load_roundtrip() {
         Some(100),
     );
     l.save_atomic(dir.path()).unwrap();
-    let loaded = DeletionLedger::load(dir.path());
+    let loaded = DeletionLedger::load(dir.path()).unwrap();
     let t = loaded.get(Path::new("a.txt")).unwrap();
     assert_eq!(t.deleted_at_ms, 123);
     assert_eq!(t.deleter_node, "node-x");
@@ -131,18 +131,24 @@ fn save_load_roundtrip() {
 #[test]
 fn load_missing_is_empty() {
     let dir = tempfile::tempdir().unwrap();
-    let l = DeletionLedger::load(dir.path());
+    let l = DeletionLedger::load(dir.path()).unwrap();
     assert!(l.is_empty());
 }
 
 #[test]
-fn load_corrupt_backs_up_and_returns_empty() {
+fn load_corrupt_returns_err_preserves_primary_and_backs_up() {
     let dir = tempfile::tempdir().unwrap();
     let bh = dir.path().join(LEDGER_DIR_NAME);
     std::fs::create_dir_all(&bh).unwrap();
-    std::fs::write(bh.join(LEDGER_FILE_NAME), "{ not json").unwrap();
-    let l = DeletionLedger::load(dir.path());
-    assert!(l.is_empty());
+    let corrupt = "{ not json";
+    std::fs::write(bh.join(LEDGER_FILE_NAME), corrupt).unwrap();
+    let err = DeletionLedger::load(dir.path()).unwrap_err();
+    assert!(matches!(err, LedgerLoadError::Parse(_)));
+    assert_eq!(
+        std::fs::read_to_string(bh.join(LEDGER_FILE_NAME)).unwrap(),
+        corrupt,
+        "primary ledger must be left untouched"
+    );
     let backups: Vec<_> = std::fs::read_dir(&bh)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -248,7 +254,7 @@ fn alive_roundtrips_through_save_and_load() {
     l.record_alive(Path::new("live.txt"), 777);
     l.record(p("gone.txt"), 500, "n".into(), None, None);
     l.save_atomic(dir.path()).unwrap();
-    let loaded = DeletionLedger::load(dir.path());
+    let loaded = DeletionLedger::load(dir.path()).unwrap();
     assert_eq!(loaded.alive_since(Path::new("live.txt")), 777);
     assert_eq!(loaded.get(Path::new("gone.txt")).unwrap().deleted_at_ms, 500);
 }
@@ -263,7 +269,7 @@ fn ledger_file_without_alive_key_loads() {
         r#"{"entries":{"old.txt":{"path":"old.txt","deleted_at_ms":42,"deleter_node":"n","prev_hash":null,"prev_mtime_ms":null}}}"#,
     )
     .unwrap();
-    let loaded = DeletionLedger::load(dir.path());
+    let loaded = DeletionLedger::load(dir.path()).unwrap();
     assert_eq!(loaded.get(Path::new("old.txt")).unwrap().deleted_at_ms, 42);
     assert_eq!(loaded.alive_since(Path::new("old.txt")), 0);
 }
@@ -290,7 +296,9 @@ fn ledger_load_non_notfound_read_error_and_bare_map_fallback() {
     let bh = d.path().join(LEDGER_DIR_NAME);
     std::fs::create_dir_all(&bh).unwrap();
     std::fs::write(bh.join(LEDGER_FILE_NAME), [0xffu8, 0xfe]).unwrap();
-    assert!(DeletionLedger::load(d.path()).is_empty());
+    let err = DeletionLedger::load(d.path()).unwrap_err();
+    assert!(matches!(err, LedgerLoadError::Io(_)));
+    assert_eq!(std::fs::read(bh.join(LEDGER_FILE_NAME)).unwrap(), [0xffu8, 0xfe]);
 
     // Bare map format (legacy/forward-compat) loads entries with empty alive.
     let d2 = tempfile::tempdir().unwrap();
@@ -308,7 +316,7 @@ fn ledger_load_non_notfound_read_error_and_bare_map_fallback() {
         }
     }"#;
     std::fs::write(bh2.join(LEDGER_FILE_NAME), raw).unwrap();
-    let l = DeletionLedger::load(d2.path());
+    let l = DeletionLedger::load(d2.path()).unwrap();
     let t = l
         .get(Path::new("entries"))
         .expect("bare-map entry loaded");
@@ -333,12 +341,18 @@ fn ledger_record_alive_zero_future_prune_and_prune_expired() {
         None,
         None,
     );
-    // now=500, ttl=100: old entries removed (400 > 100), future alive kept.
+    // now=500, ttl=100: old entries removed (400 > 100); a stamp still in
+    // the future is kept while now.saturating_sub(stamp) <= ttl.
     let removed = l.prune(500, 100);
     assert_eq!(removed, 2);
     assert_eq!(l.alive_since(Path::new("future.txt")), 1_000);
     assert_eq!(l.alive_since(Path::new("old-live.txt")), 0);
     assert!(!l.contains(Path::new("old-tomb.txt")));
+    // Future stamps are no longer immortal: once now passes stamp+ttl the
+    // entry is pruned.
+    let removed_future = l.prune(1_200, 100);
+    assert_eq!(removed_future, 1);
+    assert_eq!(l.alive_since(Path::new("future.txt")), 0);
 
     // prune_expired uses the 90-day default TTL.
     let mut l2 = DeletionLedger::new();
@@ -381,4 +395,119 @@ fn ledger_origin_helpers_still_work_after_fallback() {
         1
     );
     assert!(l.paths_with_origin(TombstoneOrigin::Held).is_empty());
+}
+
+// ---- held visibility, merge/record protection, future clamp, load errors ----
+
+#[test]
+fn held_tombstones_are_hidden_by_default_and_visible_for_admin_paths() {
+    let mut l = DeletionLedger::new();
+    let path = p("held.txt");
+    l.record_with_origin(
+        path.clone(),
+        100,
+        "n".into(),
+        Some("prev".into()),
+        Some(50),
+        TombstoneOrigin::Held,
+    );
+    assert!(l.get(&path).is_none());
+    assert!(!l.contains(&path));
+    assert_eq!(l.len(), 0);
+    assert!(l.is_empty());
+    assert!(l.iter().next().is_none());
+    assert!(l.covering_tombstone(&p("held.txt/child")).is_none());
+    assert!(!l.has_newer_than(&path, 0));
+    assert!(!l.has_newer_than_prefix(&p("held.txt/child"), 0));
+
+    assert!(l.get_including_held(&path).is_some());
+    assert!(l.contains_including_held(&path));
+    assert_eq!(l.len_including_held(), 1);
+    assert_eq!(l.iter_including_held().count(), 1);
+    assert_eq!(l.paths_with_origin(TombstoneOrigin::Held), vec![path.clone()]);
+
+    // Acting remove/recreate clear must not drop Held.
+    assert!(l.remove(&path).is_none());
+    assert!(l.contains_including_held(&path));
+    // Live action does not lift Held.
+    assert!(l.record_alive(&path, 200));
+    assert!(l.contains_including_held(&path));
+
+    // Prune never drops Held (old live record may be pruned independently).
+    let _ = l.prune(100_000_000, 1);
+    assert!(l.contains_including_held(&path));
+
+    // Non-held record/merge must not replace Held.
+    l.record(path.clone(), 500, "n2".into(), None, None);
+    let mut remote = HashMap::new();
+    remote.insert(path.clone(), Tombstone::new(path.clone(), 600, "peer".into(), None, None));
+    l.merge_remote(remote);
+    let held = l.get_including_held(&path).unwrap();
+    assert_eq!(held.origin, TombstoneOrigin::Held);
+    assert_eq!(held.deleted_at_ms, 100);
+
+    // Hold release mutation methods still see and change Held.
+    assert_eq!(l.set_origin(&[path.clone()], TombstoneOrigin::Other), 1);
+    assert_eq!(l.get(&path).unwrap().deleted_at_ms, 100);
+    assert_eq!(l.paths_with_origin(TombstoneOrigin::Held), Vec::<PathBuf>::new());
+
+    // Held forgotten via forget_paths (Discard) releases/removes it.
+    let mut l2 = DeletionLedger::new();
+    l2.record_with_origin(
+        path.clone(),
+        100,
+        "n".into(),
+        None,
+        None,
+        TombstoneOrigin::Held,
+    );
+    assert_eq!(l2.forget_paths(&[path.clone()]), 1);
+    assert!(l2.get_including_held(&path).is_none());
+}
+
+#[test]
+fn load_clamps_u64_max_tombstone_and_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let bh = dir.path().join(LEDGER_DIR_NAME);
+    std::fs::create_dir_all(&bh).unwrap();
+    let before = now_ms();
+    std::fs::write(
+        bh.join(LEDGER_FILE_NAME),
+        format!(
+            "{{\"entries\":{{\"huge.txt\":{{\"path\":\"huge.txt\",\"deleted_at_ms\":{},\"deleter_node\":\"n\",\"prev_hash\":null,\"prev_mtime_ms\":null}}}},\"alive\":{{\"live.txt\":{}}}}}",
+            u64::MAX,
+            u64::MAX
+        ),
+    )
+    .unwrap();
+    let loaded = DeletionLedger::load(dir.path()).unwrap();
+    let after = now_ms();
+    let tomb = loaded.get(Path::new("huge.txt")).unwrap();
+    assert!(tomb.deleted_at_ms <= after.saturating_add(crate::common::MAX_FUTURE_SKEW_MS));
+    assert!(tomb.deleted_at_ms >= before);
+    assert_ne!(tomb.deleted_at_ms, u64::MAX);
+    let alive = loaded.alive_since(Path::new("live.txt"));
+    assert!(alive <= after.saturating_add(crate::common::MAX_FUTURE_SKEW_MS));
+    assert_ne!(alive, u64::MAX);
+
+    // Clamped values expire after the TTL instead of staying immortal.
+    let mut expiring = loaded;
+    let removed = expiring.prune(
+        after.saturating_add(crate::common::MAX_FUTURE_SKEW_MS + DELETION_LEDGER_TTL_MS + 1),
+        DELETION_LEDGER_TTL_MS,
+    );
+    assert_eq!(removed, 2);
+    assert!(expiring.is_empty());
+    assert_eq!(expiring.alive_since(Path::new("live.txt")), 0);
+}
+
+#[test]
+fn load_missing_root_errors_but_missing_file_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_root = dir.path().join("does-not-exist");
+    assert!(matches!(
+        DeletionLedger::load(&missing_root).unwrap_err(),
+        LedgerLoadError::Io(_)
+    ));
+    assert!(DeletionLedger::load(dir.path()).unwrap().is_empty());
 }

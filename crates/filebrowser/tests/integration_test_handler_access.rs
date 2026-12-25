@@ -119,6 +119,15 @@ fn body_json(resp: &HttpResponse) -> Value {
     serde_json::from_slice(&resp.body).unwrap_or(Value::Null)
 }
 
+fn body_bytes(resp: HttpResponse) -> Vec<u8> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(resp.collect_body(256 * 1024 * 1024))
+        .unwrap()
+}
+
 fn write_file(path: &Path, contents: &[u8]) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
@@ -191,6 +200,7 @@ fn insert_link(
             password_hash: None,
             expires_ms: None,
             created_by: created_by.into(),
+            created_user_id: String::new(),
             created_ms: bytehive_filebrowser::now_ms(),
             download_count: 0,
         },
@@ -1064,9 +1074,9 @@ fn upload_mkdir_delete_download_edge_cases() {
         None,
     ));
     assert_eq!(resp.status, 400);
-    // Upload name collides with an existing directory -> write_atomic error 500.
+    // Upload name collides with an existing directory -> 409.
     let resp = app.handle_upload(&direct_raw("POST", "name=adir", b"data".to_vec(), None));
-    assert_eq!(resp.status, 500);
+    assert_eq!(resp.status, 409);
 
     // mkdir root path returns ok without creating anything.
     let resp = app.handle_mkdir(&direct("POST", "", Some(json!({"path": "/"})), None));
@@ -1087,7 +1097,7 @@ fn upload_mkdir_delete_download_edge_cases() {
     let resp = app.handle_download(&direct("GET", "path=/", None, None));
     assert_eq!(resp.status, 200);
     assert_eq!(resp.content_type, "application/zip");
-    assert!(zip_names(&resp.body).iter().any(|n| n == "file.txt"));
+    assert!(zip_names(&body_bytes(resp)).iter().any(|n| n == "file.txt"));
     // Download missing middle path returns 500 not found.
     let resp = app.handle_download(&direct("GET", "path=ghost.txt", None, None));
     assert_eq!(resp.status, 500);
@@ -1253,7 +1263,10 @@ fn preview_and_read_error_and_content_branches() {
     write_file(&root.join("latin.txt"), &[0xff, 0xfe, b'a']);
     let resp = app.handle_read(&direct("GET", "path=latin.txt", None, None));
     assert_eq!(resp.status, 200);
-    assert!(body_json(&resp)["content"].as_str().unwrap().contains('\u{fffd}'));
+    let j = body_json(&resp);
+    assert_eq!(j["is_binary"], true);
+    assert!(j["content"].is_null());
+    assert_eq!(j["hash"], bytehive_filebrowser::crypto::content_hash(&[0xff, 0xfe, b'a']));
     if !running_as_root() {
         let unreadable = root.join("blob.xyz");
         write_file(&unreadable, b"data");
@@ -1295,11 +1308,19 @@ fn write_root_traversal_and_existing_sniffed() {
     let resp = app.handle_write(&direct(
         "POST",
         "",
-        Some(json!({"path": "existing.xyz", "content": "updated"})),
+        Some(json!({
+            "path": "existing.xyz",
+            "content": "updated",
+            "base_hash": bytehive_filebrowser::crypto::content_hash(b"plain text")
+        })),
         None,
     ));
     assert_eq!(resp.status, 200);
     assert_eq!(std::fs::read_to_string(root.join("existing.xyz")).unwrap(), "updated");
+    assert_eq!(
+        body_json(&resp)["hash"],
+        bytehive_filebrowser::crypto::content_hash(b"updated")
+    );
 }
 
 #[test]
@@ -1564,7 +1585,7 @@ fn share_access_links_paths_and_directories() {
         .handle_http(&http_req("GET", "/s/dirtok/", "", None, None))
         .unwrap();
     assert_eq!(resp.status, 200);
-    let names = zip_names(&resp.body);
+    let names = zip_names(&body_bytes(resp));
     assert!(names.iter().any(|n| n == "inner.txt"));
     assert!(names.iter().any(|n| n == "sub/deep.txt"));
 
@@ -1619,7 +1640,7 @@ fn share_access_shares_mode_revalidation_and_filters() {
     insert_link(&app, "admintok", "s1", "a.txt", "a.txt", false, "admin");
     let resp = app.handle_share_access(&direct("GET", "", None, None), "admintok");
     assert_eq!(resp.status, 200);
-    assert_eq!(resp.body, b"content");
+    assert_eq!(body_bytes(resp), b"content");
     // Empty prefix targets share.path (absolute) -> role none -> 404.
     insert_link(&app, "noprefix", "s1", "", "a.txt", false, "carol");
     assert_eq!(
@@ -1630,7 +1651,7 @@ fn share_access_shares_mode_revalidation_and_filters() {
     insert_link(&app, "rootpref", "s1", "/", "a.txt", false, "bob");
     let resp = app.handle_share_access(&direct("GET", "", None, None), "rootpref");
     assert_eq!(resp.status, 200);
-    assert_eq!(resp.body, b"content");
+    assert_eq!(body_bytes(resp), b"content");
     // Invalid prefix -> Role::None -> 404.
     insert_link(&app, "badpref", "s1", "../bad", "a.txt", false, "bob");
     assert_eq!(
@@ -1641,7 +1662,7 @@ fn share_access_shares_mode_revalidation_and_filters() {
     insert_link(&app, "bobdir", "s1", "dir", "dir", true, "bob");
     let resp = app.handle_share_access(&direct("GET", "", None, None), "bobdir");
     assert_eq!(resp.status, 200);
-    let names = zip_names(&resp.body);
+    let names = zip_names(&body_bytes(resp));
     assert!(names.iter().any(|n| n.ends_with("visible.txt")), "names: {names:?}");
     assert!(
         !names.iter().any(|n| n.contains("secret") || n.contains("hidden")),
@@ -2042,7 +2063,7 @@ fn shares_mode_download_and_read_acl_and_filtering() {
         Some(fx.bob.clone()),
     ));
     assert_eq!(resp.status, 200);
-    let names = zip_names(&resp.body);
+    let names = zip_names(&body_bytes(resp));
     assert!(names.iter().any(|n| n == "a.txt"));
     assert!(!names.iter().any(|n| n.contains("secret")));
 
@@ -2216,4 +2237,109 @@ fn shares_mode_download_zip_symlink_root_open_failure() {
         Some(admin()),
     ));
     assert_eq!(resp.status, 400);
+}
+
+#[test]
+fn trash_restore_requires_write_access_to_original_and_destination() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    write_file(&root.join("secret/pay.txt"), b"pay");
+    write_file(&root.join("b/keep.txt"), b"keep");
+    let cfg = cfg_one_share(
+        &root,
+        vec![grant("s1", "user", "eve", "editor", "b")],
+    );
+    let app = make_app(&root, cfg);
+    let owner = user_ctx("owner", &["user"]);
+    let eve = user_ctx("eve", &["user"]);
+    let admin = user_ctx("admin", &["admin", "user"]);
+
+    let delete_as_owner = |path: &str| -> HttpResponse {
+        app.handle_delete(&direct(
+            "DELETE",
+            &format!("share=s1&path={path}"),
+            None,
+            Some(owner.clone()),
+        ))
+    };
+    let trash_id = |auth: &AuthContext| -> String {
+        let list = app.handle_trash_list(&direct(
+            "GET",
+            "share=s1",
+            None,
+            Some(auth.clone()),
+        ));
+        assert_eq!(list.status, 200);
+        body_json(&list)["entries"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // Owner deletes secret/pay.txt.
+    assert_eq!(delete_as_owner("secret/pay.txt").status, 200);
+    let id = trash_id(&owner);
+
+    // Editor with a grant only under b/ cannot restore from secret/ into
+    // b/, with or without an explicit destination.
+    let resp = app.handle_trash_restore(
+        &id,
+        &direct(
+            "POST",
+            "share=s1",
+            Some(json!({"dest": "b/stolen.txt"})),
+            Some(eve.clone()),
+        ),
+    );
+    assert_eq!(resp.status, 403);
+    assert!(!root.join("b/stolen.txt").exists());
+    assert!(!root.join("secret/pay.txt").exists());
+    let resp = app.handle_trash_restore(
+        &id,
+        &direct("POST", "share=s1", None, Some(eve.clone())),
+    );
+    assert_eq!(resp.status, 403);
+    assert!(!root.join("secret/pay.txt").exists());
+
+    // Granting write access under secret/ lets the editor restore to b/.
+    app.share_store()
+        .add_grant("s1", "user", "eve", bytehive_core::shares::Role::Editor, "secret")
+        .unwrap();
+    let resp = app.handle_trash_restore(
+        &id,
+        &direct(
+            "POST",
+            "share=s1",
+            Some(json!({"dest": "b/stolen.txt"})),
+            Some(eve.clone()),
+        ),
+    );
+    assert_eq!(resp.status, 200);
+    assert_eq!(std::fs::read(root.join("b/stolen.txt")).unwrap(), b"pay");
+
+    // Admin and share owner pass via their normal Editor role.
+    write_file(&root.join("secret/pay2.txt"), b"pay2");
+    assert_eq!(delete_as_owner("secret/pay2.txt").status, 200);
+    let id2 = trash_id(&owner);
+    let resp = app.handle_trash_restore(
+        &id2,
+        &direct(
+            "POST",
+            "share=s1",
+            Some(json!({"dest": "b/admin.txt"})),
+            Some(admin.clone()),
+        ),
+    );
+    assert_eq!(resp.status, 200);
+    assert_eq!(std::fs::read(root.join("b/admin.txt")).unwrap(), b"pay2");
+
+    write_file(&root.join("secret/pay3.txt"), b"pay3");
+    assert_eq!(delete_as_owner("secret/pay3.txt").status, 200);
+    let id3 = trash_id(&owner);
+    let resp = app.handle_trash_restore(
+        &id3,
+        &direct("POST", "share=s1", None, Some(owner.clone())),
+    );
+    assert_eq!(resp.status, 200);
+    assert_eq!(std::fs::read(root.join("secret/pay3.txt")).unwrap(), b"pay3");
 }

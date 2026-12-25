@@ -42,6 +42,9 @@ pub struct JournalEntry {
     pub path: PathBuf,
     /// Wall-clock time of the user action (event receipt), in ms.
     pub action_ms: u64,
+    /// Hash the edit was based on (lowercase hex on disk); `None` when no
+    /// baseline is known or for entries that carry no content (delete/rename).
+    pub base_hash: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,6 +60,9 @@ enum Line {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<PathBuf>,
         action_ms: u64,
+        /// Lowercase hex of the 32-byte base hash (absent for legacy entries).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_hash: Option<String>,
     },
 }
 
@@ -73,6 +79,7 @@ impl JournalEntry {
             path: self.path.clone(),
             to,
             action_ms: self.action_ms,
+            base_hash: self.base_hash.map(|h| crate::hex(&h)),
         }
     }
 }
@@ -158,7 +165,18 @@ impl State {
     fn apply(&mut self, new: JournalEntry) {
         match &new.op {
             JournalOp::Upsert => {
-                let drop: Vec<u64> = exact(&self.by_path, &new.path)
+                let same_path = exact(&self.by_path, &new.path);
+                let first_base = same_path
+                    .iter()
+                    .filter(|s| {
+                        matches!(
+                            self.entries.get(s).map(|e| &e.op),
+                            Some(JournalOp::Upsert)
+                        )
+                    })
+                    .find_map(|s| self.entries.get(s).and_then(|e| e.base_hash))
+                    .or(new.base_hash);
+                let drop: Vec<u64> = same_path
                     .into_iter()
                     .filter(|s| {
                         matches!(
@@ -170,7 +188,9 @@ impl State {
                 for s in drop {
                     self.remove(s);
                 }
-                self.insert(new);
+                let mut merged = new;
+                merged.base_hash = first_base;
+                self.insert(merged);
             }
             JournalOp::Delete => {
                 let mut victims: BTreeSet<u64> = under(&self.by_path, &new.path)
@@ -201,6 +221,7 @@ impl State {
                                         op: JournalOp::Upsert,
                                         path: to,
                                         action_ms: v.action_ms,
+                                        base_hash: None,
                                     });
                                 }
                                 (false, true) => {
@@ -211,6 +232,7 @@ impl State {
                                         op: JournalOp::Delete,
                                         path: v.path.clone(),
                                         action_ms: v.action_ms,
+                                        base_hash: None,
                                     });
                                 }
                                 (false, false) => {}
@@ -265,6 +287,7 @@ impl State {
                 path,
                 to,
                 action_ms,
+                base_hash,
             } => {
                 let op = match (op.as_str(), to) {
                     ("upsert", _) => JournalOp::Upsert,
@@ -272,11 +295,19 @@ impl State {
                     ("rename", Some(to)) => JournalOp::Rename { to },
                     _ => return false,
                 };
+                let base_hash = match base_hash {
+                    Some(h) => match crate::parse_hex_hash(&h) {
+                        Some(b) => Some(b),
+                        None => return false,
+                    },
+                    None => None,
+                };
                 self.apply(JournalEntry {
                     seq,
                     op,
                     path,
                     action_ms,
+                    base_hash,
                 });
                 true
             }
@@ -392,14 +423,15 @@ impl ActionJournal {
         self.state.lock().entries.values().cloned().collect()
     }
 
-    /// Record a create/modify of `path` at `action_ms`.
-    pub fn upsert(&self, path: PathBuf, action_ms: u64) -> io::Result<()> {
-        self.append(JournalOp::Upsert, path, action_ms)
+    /// Record a create/modify of `path` at `action_ms` with the optional
+    /// content hash it was based on.
+    pub fn upsert(&self, path: PathBuf, action_ms: u64, base_hash: Option<[u8; 32]>) -> io::Result<()> {
+        self.append(JournalOp::Upsert, path, action_ms, base_hash)
     }
 
     /// Record a removal of `path` (and, implicitly, its subtree) at `action_ms`.
     pub fn delete(&self, path: PathBuf, action_ms: u64) -> io::Result<()> {
-        self.append(JournalOp::Delete, path, action_ms)
+        self.append(JournalOp::Delete, path, action_ms, None)
     }
 
     /// Record `from` renamed to `to` at `action_ms`. When `from` had a pending
@@ -418,6 +450,7 @@ impl ActionJournal {
             op: JournalOp::Rename { to: to.clone() },
             path: from,
             action_ms,
+            base_hash: None,
         };
         append_line(self, &mut st, &entry.to_line())?;
         st.apply(entry);
@@ -428,6 +461,7 @@ impl ActionJournal {
                 op: JournalOp::Upsert,
                 path: to,
                 action_ms,
+                base_hash: None,
             };
             append_line(self, &mut st, &entry.to_line())?;
             st.apply(entry);
@@ -499,13 +533,20 @@ impl ActionJournal {
         Ok(())
     }
 
-    fn append(&self, op: JournalOp, path: PathBuf, action_ms: u64) -> io::Result<()> {
+    fn append(
+        &self,
+        op: JournalOp,
+        path: PathBuf,
+        action_ms: u64,
+        base_hash: Option<[u8; 32]>,
+    ) -> io::Result<()> {
         let mut st = self.state.lock();
         let entry = JournalEntry {
             seq: st.next_seq,
             op,
             path,
             action_ms,
+            base_hash,
         };
         append_line(self, &mut st, &entry.to_line())?;
         st.apply(entry);

@@ -86,6 +86,8 @@ fn bundle_of(rel: &str, body: &[u8], mtime_ms: u64, action_ms: Option<u64>) -> F
             metadata: meta(rel, body, mtime_ms),
             content: body.to_vec(),
             action_ms,
+
+            base_hash: None,
         }],
         bundle_id: 1,
     }
@@ -442,6 +444,7 @@ fn large_file_start_error_and_chunk_retransmit_outcomes() {
         meta("link.bin", data, OLD_MTIME),
         1,
         None,
+        None,
         PEER,
         "test",
     )
@@ -459,6 +462,7 @@ fn large_file_start_error_and_chunk_retransmit_outcomes() {
         meta("small.bin", data, OLD_MTIME),
         1,
         Some(now_ms()),
+        None,
         PEER,
         "test",
     )
@@ -485,6 +489,7 @@ fn large_file_start_error_and_chunk_retransmit_outcomes() {
         meta("retry.bin", data2, OLD_MTIME),
         1,
         None,
+        None,
         PEER,
         "test",
     )
@@ -507,6 +512,7 @@ fn large_file_start_error_and_chunk_retransmit_outcomes() {
         &e2,
         meta("c.bin", incoming, OLD_MTIME),
         1,
+        None,
         None,
         PEER,
         "test",
@@ -538,6 +544,7 @@ fn large_file_end_committed_and_conflict_publish_bus_events() {
         &e,
         meta("lf.bin", body, OLD_MTIME),
         1,
+        None,
         None,
         PEER,
         "test",
@@ -581,6 +588,7 @@ fn large_file_end_committed_and_conflict_publish_bus_events() {
         &e2,
         meta("cf.bin", incoming, OLD_MTIME),
         1,
+        None,
         None,
         PEER,
         "test",
@@ -674,6 +682,7 @@ fn legacy_delete_and_rename_publish_bus_events() {
         PEER,
         &Some(bus2),
         "test",
+        Some("s1"),
     )
     .unwrap();
     assert!(dir.path().join("new.txt").is_file());
@@ -723,4 +732,36 @@ fn request_retransmit_sends_request_chunks_frame() {
         }
         other => panic!("expected RequestChunks, got {other:?}"),
     }
+}
+
+#[test]
+fn rescan_required_event_and_engine_flag_force_immediate_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_with_interval(dir.path(), "node", 3600);
+    std::fs::write(dir.path().join("new.txt"), b"x").unwrap();
+    let mut pending = PendingChanges::new();
+    pending.collect_event(&engine, FsEvent::RescanRequired);
+    pending.periodic_rescan(&engine, "test");
+    assert!(
+        engine
+            .get_manifest()
+            .files
+            .contains_key(&PathBuf::from("new.txt")),
+        "RescanRequired must force a scan before the hourly interval"
+    );
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let engine2 = engine_with_interval(dir2.path(), "node", 3600);
+    std::fs::write(dir2.path().join("flagged.txt"), b"y").unwrap();
+    engine2.request_rescan();
+    let mut pending2 = PendingChanges::new();
+    pending2.periodic_rescan(&engine2, "test");
+    assert!(
+        engine2
+            .get_manifest()
+            .files
+            .contains_key(&PathBuf::from("flagged.txt")),
+        "engine rescan flag must force a scan"
+    );
+    assert!(!engine2.take_rescan_requested());
 }

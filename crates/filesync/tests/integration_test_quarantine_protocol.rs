@@ -98,6 +98,11 @@ fn reject_code_display_strings() {
     assert_eq!(RejectCode::Offline.to_string(), "offline");
     assert_eq!(RejectCode::VersionMismatch.to_string(), "version_mismatch");
     assert_eq!(RejectCode::Other.to_string(), "other");
+    assert_eq!(RejectCode::ResyncRequired.to_string(), "resync_required");
+    assert_eq!(
+        RejectCode::parse("resync_required"),
+        Some(RejectCode::ResyncRequired)
+    );
 }
 
 #[test]

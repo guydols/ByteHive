@@ -74,15 +74,15 @@ fn scope_helper_edge_branches() {
 
     // publish_bus is a no-op without a bus.
     app.publish_bus("test.topic", serde_json::json!({"ok": true}));
-    // Password failure window reset branch via direct map access.
-    app.password_attempts.write().insert(
-        "t".into(),
-        PasswordAttempt {
-            count: 5,
-            window_start_ms: 0,
-        },
-    );
-    assert!(app.password_attempt_allowed("t"));
+    // Password limiter allows the configured attempts per key, then blocks
+    // until cleared after a success.
+    let key = "t|unknown";
+    for _ in 0..SHARE_PASSWORD_MAX_ATTEMPTS {
+        assert!(app.password_limiter.check_and_record(key).is_ok());
+    }
+    assert!(app.password_limiter.check_and_record(key).is_err());
+    app.password_limiter.clear(key);
+    assert!(app.password_limiter.check_and_record(key).is_ok());
     // on_message is a no-op.
     let msg = Arc::new(BusMessage {
         id: 1,
@@ -92,4 +92,24 @@ fn scope_helper_edge_branches() {
         timestamp_ms: 0,
     });
     app.on_message(&msg);
+}
+
+#[test]
+fn with_path_locks_dedups_sorts_and_cleans_up_entries() {
+    let app = FileBrowserApp::new(&FrameworkConfig::default());
+    let key_a = FileBrowserApp::path_lock_key("s1", &RelPath::parse("a").unwrap());
+    let key_b = FileBrowserApp::path_lock_key("s1", &RelPath::parse("b").unwrap());
+    assert_ne!(key_a, key_b);
+    let resp = app.with_path_locks(
+        &[key_b.clone(), key_a.clone(), key_b.clone()],
+        || HttpResponse::ok_json(json!({"ok": true})),
+    );
+    assert_eq!(resp.status, 200);
+    assert!(
+        app.write_locks.lock().is_empty(),
+        "lock entries must be cleaned up after release"
+    );
+    let resp = app.with_path_locks(&[], || HttpResponse::ok_json(json!({"ok": true})));
+    assert_eq!(resp.status, 200);
+    assert!(app.write_locks.lock().is_empty());
 }

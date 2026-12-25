@@ -55,6 +55,8 @@ fn file_bundle(rel: &str, content: &[u8], modified_ms: u64, action_ms: Option<u6
             metadata: meta(rel, content, modified_ms, hash_of(content)),
             content: content.to_vec(),
             action_ms,
+
+            base_hash: None,
         }],
         bundle_id: 1,
     }
@@ -73,6 +75,8 @@ fn dir_bundle(rel: &str) -> FileBundle {
             },
             content: vec![],
             action_ms: None,
+
+            base_hash: None,
         }],
         bundle_id: 2,
     }
@@ -961,4 +965,24 @@ fn apply_deletes_symlink_and_live_protected_subtree() {
     assert!(trash.iter().any(|e| e.original_path == Path::new("d/a.txt")));
     assert!(!trash.iter().any(|e| e.original_path == Path::new("d/keep.txt")));
     assert!(engine.is_delete_suppressed(Path::new("d/a.txt")));
+}
+
+#[test]
+fn capture_fs_event_records_synced_base_and_rescan_request() {
+    let dir = tempdir().unwrap();
+    let engine = make_engine(dir.path(), "node");
+    let rel = PathBuf::from("a.txt");
+    std::fs::write(dir.path().join(&rel), b"v1").unwrap();
+    let base: [u8; 32] = blake3::hash(b"v0").into();
+    engine.note_synced(&rel, base);
+    engine.capture_fs_event(FsEvent::Changed(rel.clone()));
+    let entries = engine.journal().snapshot();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path, rel);
+    assert_eq!(entries[0].base_hash, Some(base));
+
+    // Watcher failure/overflow signal sets the engine rescan request.
+    engine.capture_fs_event(FsEvent::RescanRequired);
+    assert!(engine.take_rescan_requested());
+    assert!(!engine.take_rescan_requested());
 }
