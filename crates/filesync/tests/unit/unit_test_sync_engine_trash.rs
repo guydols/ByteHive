@@ -39,7 +39,7 @@ fn restore_to_new_place_with_overwrite_guard() {
     assert!(!dir.path().join("a.txt").exists());
     // Original-prefix tombstone lifted on restore.
     assert!(!eng.ledger.read().contains(Path::new("a.txt")));
-    assert!(crate::ledger::DeletionLedger::load(dir.path()).is_empty());
+    assert!(crate::ledger::DeletionLedger::load(dir.path()).unwrap().is_empty());
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn purge_clears_tombstone_exact_and_children() {
     eng.purge_trash_entry(&id).unwrap();
     assert!(eng.list_trash().is_empty());
     assert!(eng.ledger.read().is_empty());
-    assert!(crate::ledger::DeletionLedger::load(dir.path()).is_empty());
+    assert!(crate::ledger::DeletionLedger::load(dir.path()).unwrap().is_empty());
 }
 
 #[test]
@@ -106,5 +106,5 @@ fn empty_trash_clears_all_covering_tombstones() {
     let n = eng.empty_trash();
     assert_eq!(n, 2);
     assert!(eng.ledger.read().is_empty());
-    assert!(crate::ledger::DeletionLedger::load(dir.path()).is_empty());
+    assert!(crate::ledger::DeletionLedger::load(dir.path()).unwrap().is_empty());
 }

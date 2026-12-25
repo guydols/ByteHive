@@ -1,13 +1,28 @@
 use crate::safefs::{reject_bh_component, EntryKind, RelPath, SafeRoot};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 pub const TRASH_DIR: &str = ".bh_filesync/trash";
 pub const TRASH_INDEX_FILE: &str = "index.json";
+
+/// Shared per-root index lock so separate TrashManager instances in the same
+/// process (filebrowser, filesync, notes) cannot lose each other's index
+/// updates.
+static ROOT_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn shared_lock_for(root: &Path) -> Arc<Mutex<()>> {
+    let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let map = ROOT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock()
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
 
 #[derive(Debug, Clone)]
 pub enum TrashRestoreError {
@@ -73,6 +88,45 @@ fn index_rel() -> RelPath {
     RelPath::parse(&format!("{TRASH_DIR}/{TRASH_INDEX_FILE}")).expect("static index path")
 }
 
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn corrupt_index_rel(ms: u64, seq: u32) -> RelPath {
+    let name = if seq == 0 {
+        format!("index.corrupt-{ms}.json")
+    } else {
+        format!("index.corrupt-{ms}-{seq}.json")
+    };
+    RelPath::parse(&format!("{TRASH_DIR}/{name}")).expect("static corrupt index backup path")
+}
+
+/// Best-effort copy of an unparseable index to `index.corrupt-<unix_ms>.json`
+/// without ever overwriting an existing backup.
+fn backup_corrupt_index(safe: &SafeRoot, raw: &[u8]) {
+    let ms = now_unix_ms();
+    for seq in 0..1000u32 {
+        let rel = corrupt_index_rel(ms, seq);
+        match safe.metadata(&rel) {
+            Ok(None) => {
+                if let Err(e) = safe.write_atomic(&rel, raw) {
+                    log::warn!("trash: failed to back up corrupt index: {e}");
+                }
+                return;
+            }
+            Ok(Some(_)) => continue,
+            Err(e) => {
+                log::warn!("trash: failed to stat corrupt index backup path: {e}");
+                return;
+            }
+        }
+    }
+    log::warn!("trash: no unique corrupt index backup name available");
+}
+
 /// Trash ids must be a single safe path component (no separators/dots).
 fn validate_id(id: &str) -> Result<(), &'static str> {
     if id.is_empty()
@@ -97,15 +151,16 @@ pub struct TrashEntry {
 
 pub struct TrashManager {
     root: PathBuf,
-    lock: Mutex<()>,
+    lock: Arc<Mutex<()>>,
     pub expiry_days: Option<u64>,
 }
 
 impl TrashManager {
     pub fn new(root: PathBuf, expiry_days: Option<u64>) -> Arc<Self> {
+        let lock = shared_lock_for(&root);
         Arc::new(Self {
             root,
-            lock: Mutex::new(()),
+            lock,
             expiry_days,
         })
     }
@@ -118,13 +173,17 @@ impl TrashManager {
         let Ok(safe) = self.safe_root() else {
             return Vec::new();
         };
-        let Ok(data) = safe.read_to_string(&index_rel()) else {
+        let Ok(data) = safe.read(&index_rel()) else {
             return Vec::new();
         };
-        let mut entries = serde_json::from_str::<Vec<TrashEntry>>(&data).unwrap_or_else(|e| {
-            log::warn!("trash: failed to parse index: {e}; treating as empty");
-            Vec::new()
-        });
+        let mut entries = match serde_json::from_slice::<Vec<TrashEntry>>(&data) {
+            Ok(entries) => entries,
+            Err(e) => {
+                log::warn!("trash: failed to parse index: {e}; treating as empty");
+                backup_corrupt_index(&safe, &data);
+                Vec::new()
+            }
+        };
         // Skip entries with forged/unsafe ids or trash paths; never touch
         // anything outside the trash directory.
         entries.retain(|e| {
@@ -174,72 +233,72 @@ impl TrashManager {
     /// error, so a file is never left silently orphaned in the trash (or
     /// silently missing from its original path) without an index record.
     pub fn move_to_trash_rel(&self, rel: &Path, deleted_by: &str) -> Result<(), String> {
-        if validate_rel(rel).is_err() {
-            log::warn!("trash: refusing unsafe path {rel:?}");
-            return Ok(());
+        if let Err(e) = validate_rel(rel) {
+            log::warn!("trash: refusing unsafe path {rel:?}: {e}");
+            return Err(format!("unsafe path {rel:?}: {e}"));
         }
-        let Ok(rel_rp) = RelPath::new(rel) else {
-            log::warn!("trash: refusing unsafe path {rel:?}");
-            return Ok(());
-        };
-        let Ok(safe) = self.safe_root() else {
-            log::warn!("trash: cannot open root for {rel:?}");
-            return Ok(());
-        };
+        let rel_rp = RelPath::new(rel).map_err(|e| {
+            log::warn!("trash: refusing unsafe path {rel:?}: {e}");
+            format!("unsafe path {rel:?}: {e}")
+        })?;
+        let safe = self.safe_root().map_err(|e| {
+            log::error!("trash: cannot open root for {rel:?}: {e}");
+            format!("open root for {rel:?}: {e}")
+        })?;
         let meta = match safe.metadata(&rel_rp) {
             Ok(Some(m)) => m,
             Ok(None) => return Ok(()),
             Err(e) => {
-                log::warn!("trash: stat failed for {rel:?}: {e}");
-                return Ok(());
+                log::error!("trash: stat failed for {rel:?}: {e}");
+                return Err(format!("stat {rel:?}: {e}"));
             }
         };
         if meta.is_symlink() {
             // Never follow or store symlinks; just remove the link itself.
-            let _ = safe.remove_file(&rel_rp);
-            return Ok(());
+            return safe.remove_file(&rel_rp).map_err(|e| {
+                log::error!("trash: failed to remove symlink {rel:?}: {e}");
+                format!("remove symlink {rel:?}: {e}")
+            });
         }
         let id = trash_id();
-        let Ok(dest_rel) = trash_rel_for(&id, &rel_rp.to_string_lossy()) else {
-            log::warn!("trash: invalid destination for {rel:?}");
-            return Ok(());
-        };
-        let Some(dest_parent) = dest_rel.parent() else {
-            log::warn!("trash: missing destination parent for {rel:?}");
-            return Ok(());
-        };
-        let Ok(entry_dir_rel) = entry_dir_rel(&id) else {
-            return Ok(());
-        };
+        let dest_rel = trash_rel_for(&id, &rel_rp.to_string_lossy()).map_err(|e| {
+            log::error!("trash: invalid destination for {rel:?}: {e}");
+            format!("invalid trash destination for {rel:?}: {e}")
+        })?;
+        let dest_parent = dest_rel.parent().ok_or_else(|| {
+            log::error!("trash: missing destination parent for {rel:?}");
+            format!("missing destination parent for {rel:?}")
+        })?;
+        let entry_dir_rel = entry_dir_rel(&id).map_err(|e| {
+            log::error!("trash: invalid entry dir for {rel:?}: {e}");
+            format!("invalid trash entry dir for {rel:?}: {e}")
+        })?;
 
         if let Err(e) = safe.create_dir_all(&dest_parent) {
-            log::warn!("trash: cannot create entry dir for {rel:?}: {e}; hard-deleting");
-            remove_path(&safe, &rel_rp, meta.kind);
-            return Ok(());
+            log::error!("trash: cannot create entry dir for {rel:?}: {e}");
+            return Err(format!("create trash entry dir for {rel:?}: {e}"));
         }
 
         let size = if meta.is_dir() { 0u64 } else { meta.size };
         let is_dir = meta.is_dir();
 
-        let moved = if safe.rename(&rel_rp, &dest_rel).is_ok() {
-            true
-        } else if is_dir {
-            copy_tree_safe(&safe, &rel_rp, &dest_rel, meta.kind).ok().is_some() && {
-                let _ = safe.remove_dir_all(&rel_rp);
-                true
+        if safe.rename(&rel_rp, &dest_rel).is_err() {
+            // Cross-device fallback: copy, verify the copy, and only then
+            // remove the source. Never hard-delete the source on failure.
+            if let Err(e) = copy_verified(&safe, &rel_rp, &dest_rel, meta.kind) {
+                log::error!("trash: copy fallback failed for {rel:?}: {e}");
+                // Source is untouched; remove any partial destination.
+                let _ = safe.remove_dir_all(&entry_dir_rel);
+                return Err(format!("copy to trash failed for {rel:?}: {e}"));
             }
-        } else {
-            copy_file_safe(&safe, &rel_rp, &dest_rel).ok().is_some() && {
-                let _ = safe.remove_file(&rel_rp);
-                true
+            if let Err(e) = remove_source(&safe, &rel_rp, meta.kind) {
+                log::error!(
+                    "trash: copied {rel:?} to trash but failed to remove source: {e}"
+                );
+                // The verified copy stays in the trash entry directory so
+                // data is not lost even if source removal partially failed.
+                return Err(format!("remove source after trash copy {rel:?}: {e}"));
             }
-        };
-
-        if !moved {
-            log::warn!("trash: move failed for {rel:?}; hard-deleting");
-            remove_path(&safe, &rel_rp, meta.kind);
-            let _ = safe.remove_dir_all(&entry_dir_rel);
-            return Ok(());
         }
 
         let unix_ms = SystemTime::now()
@@ -400,12 +459,11 @@ impl TrashManager {
         }
 
         if safe.rename(&trash_full_rel, &dest_rp).is_err() {
-            // Cross-device fallback: copy then remove source.
-            let copied = copy_tree_safe(&safe, &trash_full_rel, &dest_rp, trash_meta.kind).is_ok();
-            if !copied {
-                return Err(TrashRestoreError::Io("restore failed".into()));
-            }
-            remove_path(&safe, &trash_full_rel, trash_meta.kind);
+            // Cross-device fallback: copy then remove source, reporting errors.
+            copy_verified(&safe, &trash_full_rel, &dest_rp, trash_meta.kind)
+                .map_err(|e| TrashRestoreError::Io(format!("restore copy failed: {e}")))?;
+            remove_path(&safe, &trash_full_rel, trash_meta.kind)
+                .map_err(|e| TrashRestoreError::Io(format!("remove trash payload: {e}")))?;
         }
 
         index.remove(pos);
@@ -573,8 +631,9 @@ fn copy_file_safe(safe: &SafeRoot, from: &RelPath, to: &RelPath) -> io::Result<(
     if let Some(parent) = to.parent() {
         safe.create_dir_all(&parent)?;
     }
-    let bytes = safe.read(from)?;
-    safe.write_atomic(to, &bytes)
+    // Stream through a temp file + atomic rename instead of buffering the
+    // whole file in memory.
+    safe.copy_file_atomic(from, to).map(|_| ())
 }
 
 fn copy_tree_safe(
@@ -601,15 +660,176 @@ fn copy_tree_safe(
     }
 }
 
-fn remove_path(safe: &SafeRoot, rel: &RelPath, kind: EntryKind) {
+fn copy_verified(
+    safe: &SafeRoot,
+    from: &RelPath,
+    to: &RelPath,
+    kind: EntryKind,
+) -> io::Result<()> {
+    if let Some(parent) = to.parent() {
+        safe.create_dir_all(&parent)?;
+    }
+    copy_tree_safe(safe, from, to, kind)?;
+    verify_copy(safe, from, to, kind)
+}
+
+/// Verify a copied payload matches its source: kind + size + chunked
+/// byte-for-byte content for files and a full recursive name/kind/size/content
+/// check for directories.
+fn verify_copy(safe: &SafeRoot, from: &RelPath, to: &RelPath, kind: EntryKind) -> io::Result<()> {
     match kind {
-        EntryKind::Dir => {
-            let _ = safe.remove_dir_all(rel);
+        EntryKind::File | EntryKind::Other => {
+            let src = safe.metadata(from)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "source missing after copy")
+            })?;
+            let dst = safe.metadata(to)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "destination missing after copy")
+            })?;
+            if dst.kind != src.kind {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "copied file kind mismatch",
+                ));
+            }
+            if src.kind == EntryKind::File && dst.size != src.size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "copied file size mismatch: source {} bytes, destination {} bytes",
+                        src.size, dst.size
+                    ),
+                ));
+            }
+            if src.kind == EntryKind::File {
+                verify_file_contents(safe, from, to)?;
+            }
+            Ok(())
         }
-        _ => {
-            let _ = safe.remove_file(rel);
+        EntryKind::Dir => verify_tree_copy(safe, from, to),
+        EntryKind::Symlink => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to verify symlink copy",
+        )),
+    }
+}
+
+fn verify_tree_copy(safe: &SafeRoot, from: &RelPath, to: &RelPath) -> io::Result<()> {
+    let src_meta = safe
+        .metadata(from)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "source dir missing"))?;
+    let dst_meta = safe
+        .metadata(to)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "destination dir missing"))?;
+    if src_meta.kind != EntryKind::Dir || dst_meta.kind != EntryKind::Dir {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "copied directory kind mismatch",
+        ));
+    }
+    let mut src_entries = safe.read_dir(from)?;
+    let mut dst_entries = safe.read_dir(to)?;
+    src_entries.sort_by(|a, b| a.name.cmp(&b.name));
+    dst_entries.sort_by(|a, b| a.name.cmp(&b.name));
+    if src_entries.len() != dst_entries.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "copied directory entry count mismatch",
+        ));
+    }
+    for (src_entry, dst_entry) in src_entries.iter().zip(dst_entries.iter()) {
+        if src_entry.name != dst_entry.name {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "copied directory entry name mismatch",
+            ));
+        }
+        if src_entry.kind != dst_entry.kind {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "copied directory entry kind mismatch",
+            ));
+        }
+        let child_from = child_rel(from, &src_entry.name)?;
+        let child_to = child_rel(to, &dst_entry.name)?;
+        match src_entry.kind {
+            EntryKind::Dir => verify_tree_copy(safe, &child_from, &child_to)?,
+            EntryKind::File => {
+                let sm = safe.metadata(&child_from)?.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "source child missing")
+                })?;
+                let dm = safe.metadata(&child_to)?.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "destination child missing")
+                })?;
+                if dm.kind != EntryKind::File || dm.size != sm.size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "copied directory file mismatch",
+                    ));
+                }
+                verify_file_contents(safe, &child_from, &child_to)?;
+            }
+            EntryKind::Other => {}
+            EntryKind::Symlink => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing to verify symlink copy",
+                ))
+            }
         }
     }
+    Ok(())
+}
+
+const VERIFY_CHUNK_SIZE: usize = 64 * 1024;
+
+fn read_chunk(file: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    use std::io::Read;
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// Compare two regular files byte-for-byte in fixed-size chunks (constant
+/// memory), returning `InvalidData` on any mismatch.
+fn verify_file_contents(safe: &SafeRoot, from: &RelPath, to: &RelPath) -> io::Result<()> {
+    let mut src = safe.open_read(from)?;
+    let mut dst = safe.open_read(to)?;
+    let mut src_buf = vec![0u8; VERIFY_CHUNK_SIZE];
+    let mut dst_buf = vec![0u8; VERIFY_CHUNK_SIZE];
+    loop {
+        let sn = read_chunk(&mut src, &mut src_buf)?;
+        let dn = read_chunk(&mut dst, &mut dst_buf)?;
+        if sn != dn || src_buf[..sn] != dst_buf[..dn] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "copied file content mismatch (source chunk {sn} bytes vs destination chunk {dn} bytes)"
+                ),
+            ));
+        }
+        if sn == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn remove_source(safe: &SafeRoot, rel: &RelPath, kind: EntryKind) -> io::Result<()> {
+    match kind {
+        EntryKind::Dir => safe.remove_dir_all(rel),
+        _ => safe.remove_file(rel),
+    }
+}
+
+fn remove_path(safe: &SafeRoot, rel: &RelPath, kind: EntryKind) -> io::Result<()> {
+    remove_source(safe, rel, kind)
 }
 
 /// Move a payload from `from` back to `to` (rename, with cross-device copy
@@ -626,9 +846,8 @@ fn move_payload_back(
     if let Some(parent) = to.parent() {
         safe.create_dir_all(&parent)?;
     }
-    copy_tree_safe(safe, from, to, kind)?;
-    remove_path(safe, from, kind);
-    Ok(())
+    copy_verified(safe, from, to, kind)?;
+    remove_path(safe, from, kind)
 }
 
 /// Path of the filesync deletion ledger for a given sync root.
@@ -711,3 +930,7 @@ pub fn clear_ledger_covering(root: &Path, prefixes: &[PathBuf]) -> usize {
     log::info!("trash: cleared {count} covering tombstone(s)");
     count
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_trash.rs"]
+mod tests;

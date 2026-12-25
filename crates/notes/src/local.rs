@@ -550,6 +550,8 @@ pub(crate) fn handle_delete(
     if store.folders.contains_key(&key) {
         return HttpResponse::bad_request("is a directory");
     }
+    // Local JSON notes live in `<config_dir>/notes.json` with no share root or
+    // trash, so deletion here remains permanent.
     if store.notes.remove(&key).is_none() {
         return HttpResponse::not_found("note not found");
     }

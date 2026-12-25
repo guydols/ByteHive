@@ -3,36 +3,48 @@ use bytehive_core::{
     HttpResponse,
 };
 
+pub use bytehive_core::http::percent_decode;
+
+/// Decode a query-string component with form-style `+` -> space semantics
+/// while percent-decoding UTF-8 bytes through the shared core helper.
+fn decode_query_component(raw: &str) -> String {
+    raw.split('+')
+        .map(percent_decode)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn query_param(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|p| {
         let mut parts = p.splitn(2, '=');
         let k = parts.next()?;
         if k == key {
-            Some(percent_decode(parts.next().unwrap_or("")))
+            Some(decode_query_component(parts.next().unwrap_or("")))
         } else {
             None
         }
     })
 }
 
-pub fn percent_decode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let h1 = chars.next().unwrap_or('0');
-            let h2 = chars.next().unwrap_or('0');
-            let hex = format!("{h1}{h2}");
-            if let Ok(b) = u8::from_str_radix(&hex, 16) {
-                out.push(b as char);
-            }
-        } else if c == '+' {
-            out.push(' ');
-        } else {
-            out.push(c);
-        }
+/// Extract a field from an `application/x-www-form-urlencoded` body using
+/// form-style `+` -> space and percent decoding.
+pub fn form_param(body: &[u8], key: &str) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    query_param(text, key)
+}
+
+/// Case-insensitive header lookup over the framework's header map.
+pub fn header_value<'a>(
+    headers: &'a std::collections::HashMap<String, String>,
+    name: &str,
+) -> Option<&'a str> {
+    if let Some(v) = headers.get(name) {
+        return Some(v.as_str());
     }
-    out
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
 }
 
 pub fn share_error_page(msg: &str) -> HttpResponse {
@@ -46,6 +58,7 @@ pub fn share_error_page_status(status: u16, msg: &str) -> HttpResponse {
         content_type: "text/html; charset=utf-8".into(),
         headers: std::collections::HashMap::new(),
         body: html.into_bytes(),
+        stream: None,
     }
 }
 

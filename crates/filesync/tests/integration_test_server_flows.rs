@@ -109,6 +109,7 @@ fn file_data(
         metadata: meta,
         content: content.to_vec(),
         action_ms,
+        base_hash: None,
     }
 }
 
@@ -134,20 +135,22 @@ fn resolve_hold_errors_and_scan_report_without_removed_entries() {
         .server
         .resolve_hold("s1", "missing", HoldDecision::Confirm)
         .is_err());
-    let (hid, _) = {
+    let hid = {
         let holds_handle = srv.server.holds_handle();
         let mut reg = holds_handle.lock();
-        let rec = reg.register(
-            "s1",
-            HoldOrigin::ClientRescan,
-            vec![PathBuf::from("x.txt")],
-            1,
-            sample_of(&[PathBuf::from("x.txt")]),
-            None,
-            None,
-            None,
-        );
-        (rec.hold_id.clone(), ())
+        let rec = reg
+            .register_client_report(
+                "s1",
+                "fp-x",
+                None,
+                None,
+                "cref-x",
+                vec![PathBuf::from("x.txt")],
+                1,
+                now_ms(),
+            )
+            .unwrap();
+        rec.hold_id
     };
     assert!(srv
         .server
@@ -157,6 +160,15 @@ fn resolve_hold_errors_and_scan_report_without_removed_entries() {
         .server
         .resolve_hold("s1", &hid, HoldDecision::Confirm)
         .is_ok());
+    // Target device is not connected: the resolved hold is kept undelivered
+    // for one replay, and resolving again is idempotent.
+    assert!(srv
+        .server
+        .holds_handle()
+        .lock()
+        .get(&hid)
+        .map(|h| h.is_resolved_undelivered())
+        .unwrap_or(false));
     assert!(srv
         .server
         .resolve_hold("s1", &hid, HoldDecision::Confirm)
@@ -189,7 +201,7 @@ fn resolve_hold_errors_and_scan_report_without_removed_entries() {
 }
 
 #[test]
-fn tripwire_report_empty_id_and_resolved_replay() {
+fn tripwire_report_ack_rejection_delivery_once_and_fresh_incident() {
     let dir = tmp_dir("report_replay");
     let root = make_share_root(&dir, "root", "s1", MarkerState::Bound);
     let (id_dir, fp) = make_identity(&dir, "id");
@@ -201,61 +213,164 @@ fn tripwire_report_empty_id_and_resolved_replay() {
         None,
     );
 
-    // Pre-resolve a hold so a re-report replays TripwireResolved directly.
-    let resolved_id = {
-        let holds_handle2 = srv.server.holds_handle();
-        let mut reg = holds_handle2.lock();
-        let rec = reg.register_with_id(
-            "resolved-hold",
-            "s1",
-            HoldOrigin::ClientRescan,
-            vec![PathBuf::from("a.txt")],
-            1,
-            sample_of(&[PathBuf::from("a.txt")]),
-            Some(fp.clone()),
-            Some("node".into()),
-            Some("alice".into()),
-        );
-        let id = rec.hold_id.clone();
-        reg.set_resolution(&id, HoldDecision::Confirm);
-        id
-    };
-
     let conn = connect(&srv.addr, &id_dir);
     hello_ok(&conn, "alice");
     bind(&conn, "Docs", None).unwrap();
     let ledger = recv(&conn);
     assert!(matches!(ledger, Message::LedgerExchange { .. }));
 
-    // Empty hold id is ignored; resolved hold id replays its resolution.
+    // Bad reports are rejected with ack reason and create no hold.
+    let too_many: Vec<PathBuf> = (0..21)
+        .map(|i| PathBuf::from(format!("p{i}.txt")))
+        .collect();
+    let bad_cases = vec![
+        ("   ".to_string(), 5u64, vec![PathBuf::from("a.txt")], "empty"),
+        ("x".repeat(129), 5, vec![], "client_ref"),
+        ("ok".to_string(), 0, vec![], "count"),
+        ("ok".to_string(), 25, too_many, "sample"),
+    ];
+    for (client_ref, count, sample, needle) in bad_cases {
+        conn.send(&Message::TripwireReport {
+            client_ref: client_ref.clone(),
+            count,
+            sample,
+        })
+        .unwrap();
+        let ack = recv_matching(&conn, Duration::from_secs(4), |m| {
+            matches!(m, Message::TripwireReportAck { client_ref: r, .. } if *r == client_ref)
+        })
+        .expect("rejected ack");
+        match ack {
+            Message::TripwireReportAck {
+                hold_id, reason, ..
+            } => {
+                assert!(hold_id.is_none());
+                assert!(reason.unwrap_or_default().to_ascii_lowercase().contains(needle));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(srv.server.list_holds("s1").is_empty());
+
+    // Accepted report: server generates the hold id and returns it in ack.
     conn.send(&Message::TripwireReport {
-        hold_id: "   ".into(),
-        count: 5,
-        sample: vec![PathBuf::from("ignored.txt")],
-    })
-    .ok();
-    conn.send(&Message::TripwireReport {
-        hold_id: resolved_id.clone(),
+        client_ref: "cref-a".into(),
         count: 1,
         sample: vec![PathBuf::from("a.txt")],
     })
     .unwrap();
-    conn.send(&Message::LedgerExchange { entries: vec![] }).unwrap();
-    let replay = recv_matching(&conn, Duration::from_secs(4), |m| {
+    let ack1 = recv_matching(&conn, Duration::from_secs(4), |m| {
+        matches!(m, Message::TripwireReportAck { .. })
+    })
+    .expect("ack for accepted report");
+    let id1 = match ack1 {
+        Message::TripwireReportAck {
+            client_ref,
+            hold_id: Some(id),
+            count,
+            reason: None,
+        } => {
+            assert_eq!(client_ref, "cref-a");
+            assert_eq!(count, 1);
+            assert!(id.starts_with("client-rescan-"));
+            id
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(srv.server.list_holds("s1").len(), 1);
+    // Re-report while active reuses the active server id.
+    conn.send(&Message::TripwireReport {
+        client_ref: "cref-a".into(),
+        count: 1,
+        sample: vec![PathBuf::from("a.txt")],
+    })
+    .unwrap();
+    match recv_matching(&conn, Duration::from_secs(4), |m| {
+        matches!(m, Message::TripwireReportAck { .. })
+    })
+    .expect("reuse ack")
+    {
+        Message::TripwireReportAck {
+            hold_id: Some(id), ..
+        } => assert_eq!(id, id1),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Resolve while the connection is still handshaking (not yet a live
+    // peer): keep the resolved hold persisted for one delivery.
+    srv.server
+        .resolve_hold("s1", &id1, HoldDecision::Confirm)
+        .unwrap();
+    assert!(srv.server.list_holds("s1").is_empty());
+    assert_eq!(
+        srv.server
+            .holds_handle()
+            .lock()
+            .resolved_undelivered("s1", &fp)
+            .len(),
+        1
+    );
+
+    // Re-report delivers the ack (server id) and the resolution once, then
+    // expires the record.
+    conn.send(&Message::TripwireReport {
+        client_ref: "cref-a".into(),
+        count: 1,
+        sample: vec![PathBuf::from("a.txt")],
+    })
+    .unwrap();
+    match recv(&conn) {
+        Message::TripwireReportAck {
+            client_ref,
+            hold_id: Some(id),
+            ..
+        } => {
+            assert_eq!(client_ref, "cref-a");
+            assert_eq!(id, id1);
+        }
+        other => panic!("expected ack, got {other:?}"),
+    }
+    match recv_matching(&conn, Duration::from_secs(4), |m| {
         matches!(m, Message::TripwireResolved { .. })
     })
-    .expect("TripwireResolved replay");
-    match replay {
+    .expect("one-time TripwireResolved")
+    {
         Message::TripwireResolved {
             hold_id,
             discard,
             done,
             ..
         } => {
-            assert_eq!(hold_id, resolved_id);
+            assert_eq!(hold_id, id1);
             assert!(!discard);
             assert!(done);
         }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(srv
+        .server
+        .holds_handle()
+        .lock()
+        .resolved_undelivered("s1", &fp)
+        .is_empty());
+
+    // Once delivered/expired, a later report of the same paths is a fresh
+    // incident with a new server-generated hold id.
+    conn.send(&Message::TripwireReport {
+        client_ref: "cref-a".into(),
+        count: 1,
+        sample: vec![PathBuf::from("a.txt")],
+    })
+    .unwrap();
+    match recv_matching(&conn, Duration::from_secs(4), |m| {
+        matches!(m, Message::TripwireReportAck { .. })
+    })
+    .expect("fresh hold ack")
+    {
+        Message::TripwireReportAck {
+            hold_id: Some(id2),
+            ..
+        } => assert_ne!(id2, id1),
         other => panic!("unexpected {other:?}"),
     }
     conn.shutdown();
@@ -337,26 +452,45 @@ fn inbound_hold_absorbs_delete_and_confirm_rules_and_replay() {
     assert_eq!(held.len(), 1);
 
     // Confirm applies held deletes plus remaining paths and clears held data.
-    srv.server
+    // The live peer receives the resolution once; the record expires.
+    let resolved = srv
+        .server
         .resolve_hold("s1", &hold_id, HoldDecision::Confirm)
         .unwrap();
     wait_until("held deletes applied", Duration::from_secs(5), || {
         !root.join("f0000.txt").exists() && !root.join("f0099.txt").exists()
     });
-    let rec = srv
+    assert!(resolved.ledger_entries.is_empty());
+    assert!(resolved.held_deletes.is_empty());
+    assert!(srv
         .server
         .holds_handle()
         .lock()
         .get(&hold_id)
-        .cloned()
-        .unwrap();
-    assert!(rec.ledger_entries.is_empty());
-    assert!(rec.held_deletes.is_empty());
+        .is_none());
+    let resolved_frame = recv_matching(&conn, Duration::from_secs(4), |m| {
+        matches!(m, Message::TripwireResolved { .. })
+    })
+    .expect("confirm delivered TripwireResolved");
+    match resolved_frame {
+        Message::TripwireResolved {
+            hold_id: hid,
+            discard,
+            done,
+            ..
+        } => {
+            assert_eq!(hid, hold_id);
+            assert!(!discard);
+            assert!(done);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
     assert!(srv.server.list_holds("s1").is_empty());
     conn.shutdown();
 
-    // Reconnects with the same paths (newer stamps) replay the Confirm
-    // resolution direct without creating an active hold.
+    // Once the old resolution was delivered/removed, reconnecting with the
+    // same paths is a new incident: a fresh server-generated hold is opened
+    // instead of replaying the old Confirm forever.
     let newer: Vec<TombstoneDto> = entries
         .iter()
         .map(|e| TombstoneDto {
@@ -368,20 +502,14 @@ fn inbound_hold_absorbs_delete_and_confirm_rules_and_replay() {
     hello_ok(&conn2, "alice2");
     bind(&conn2, "Docs", None).unwrap();
     let _ = exchange_ledger(&conn2, newer);
-    let replay = recv_matching(&conn2, Duration::from_secs(4), |m| {
-        matches!(m, Message::TripwireResolved { .. })
+    match recv_matching(&conn2, Duration::from_secs(4), |m| {
+        matches!(m, Message::TripwireHold { .. })
     })
-    .expect("confirm replay");
-    match replay {
-        Message::TripwireResolved {
-            hold_id: hid,
-            discard,
-            done,
-            ..
-        } => {
-            assert_eq!(hid, hold_id);
-            assert!(!discard);
-            assert!(done);
+    .expect("fresh hold after old resolution expired")
+    {
+        Message::TripwireHold { hold_id: hid2, count } => {
+            assert_ne!(hid2, hold_id);
+            assert_eq!(count, 100);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -405,25 +533,23 @@ fn server_rescan_confirm_broadcast_without_engine_and_resolved_replay_to_live() 
     let hid = {
         let holds_handle3 = srv.server.holds_handle();
         let mut reg = holds_handle3.lock();
-        reg.register(
+        reg.register_server_hold(
             "s1",
-            HoldOrigin::ServerRescan,
             vec![PathBuf::from("gone.txt")],
             1,
             sample_of(&[PathBuf::from("gone.txt")]),
-            None,
-            None,
-            None,
+            now_ms(),
         )
         .hold_id
-        .clone()
     };
     srv.server.registry().write().remove("s1");
     srv.server
         .resolve_hold("s1", &hid, HoldDecision::Confirm)
         .unwrap();
+    assert!(srv.server.list_holds("s1").is_empty());
 
-    // Fresh server: a resolved hold is replayed when a peer becomes live.
+    // Fresh server: a resolved-undelivered hold is delivered once when its
+    // matching device becomes live, then expires.
     let dir2 = tmp_dir("resolved_live_replay");
     let root2 = make_share_root(&dir2, "root", "s1", MarkerState::Bound);
     let (id_dir, fp) = make_identity(&dir2, "id");
@@ -437,24 +563,25 @@ fn server_rescan_confirm_broadcast_without_engine_and_resolved_replay_to_live() 
     let replay_id = {
         let holds_handle4 = srv2.server.holds_handle();
         let mut reg = holds_handle4.lock();
-        let rec = reg.register(
-            "s1",
-            HoldOrigin::ClientRescan,
-            vec![PathBuf::from("z.txt")],
-            1,
-            sample_of(&[PathBuf::from("z.txt")]),
-            Some(fp.clone()),
-            Some("node".into()),
-            Some("alice".into()),
-        );
-        let rec = rec.clone();
-        reg.set_resolution(&rec.hold_id, HoldDecision::Confirm);
-        let id = rec.hold_id.clone();
-        id
+        let rec = reg
+            .register_client_report(
+                "s1",
+                &fp,
+                Some("node".into()),
+                Some("alice".into()),
+                "cref-replay",
+                vec![PathBuf::from("z.txt")],
+                1,
+                now_ms(),
+            )
+            .unwrap();
+        rec.hold_id
     };
+    // No peer connected yet: resolution stays pending for one delivery.
     srv2.server
         .resolve_hold("s1", &replay_id, HoldDecision::Confirm)
         .unwrap();
+    assert!(srv2.server.list_holds("s1").is_empty());
 
     let conn = connect(&srv2.addr, &id_dir);
     hello_ok(&conn, "alice");
@@ -469,7 +596,23 @@ fn server_rescan_confirm_broadcast_without_engine_and_resolved_replay_to_live() 
         Message::TripwireResolved { hold_id, .. } => assert_eq!(hold_id, replay_id),
         other => panic!("unexpected {other:?}"),
     }
+    assert!(srv2
+        .server
+        .holds_handle()
+        .lock()
+        .resolved_undelivered("s1", &fp)
+        .is_empty());
+    // A second connection does not receive the already-delivered resolution.
+    let conn2 = connect(&srv2.addr, &id_dir);
+    hello_ok(&conn2, "alice2");
+    bind(&conn2, "Docs", None).unwrap();
+    exchange_ledger(&conn2, vec![]);
+    let seen = finish_to_live(&conn2, "alice2");
+    assert!(!seen
+        .iter()
+        .any(|m| matches!(m, Message::TripwireResolved { .. })));
     conn.shutdown();
+    conn2.shutdown();
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,7 +1216,7 @@ fn action_drain_partial_ack_tripwire_ignored_and_unexpected() {
 
     // Tripwire report and ignored frames during drain.
     conn.send(&Message::TripwireReport {
-        hold_id: "drain-hold".into(),
+        client_ref: "drain-hold".into(),
         count: 1,
         sample: vec![PathBuf::from("x")],
     })
@@ -1105,7 +1248,8 @@ fn action_drain_partial_ack_tripwire_ignored_and_unexpected() {
             | Message::Bundle(_)
             | Message::PermissionDenied { .. }
             | Message::TripwireResolved { .. }
-            | Message::TripwireHold { .. } => {}
+            | Message::TripwireHold { .. }
+            | Message::TripwireReportAck { .. } => {}
             other => panic!("unexpected initial sync frame: {other:?}"),
         }
     }
@@ -1114,7 +1258,7 @@ fn action_drain_partial_ack_tripwire_ignored_and_unexpected() {
         .server
         .list_holds("s1")
         .iter()
-        .any(|h| h.hold_id == "drain-hold"));
+        .any(|h| h.client_ref.as_deref() == Some("drain-hold")));
     conn.shutdown();
 }
 
@@ -1328,6 +1472,8 @@ fn live_editor_large_file_success_and_live_request_chunks() {
             metadata: file_meta("big.bin", big_content, now),
             total_chunks: 1,
             action_ms: Some(now),
+
+            base_hash: None,
         })
         .unwrap();
     fx.conn
@@ -1383,11 +1529,14 @@ fn live_editor_large_file_missing_chunks_requests_retransmit() {
     fx.conn.send(&Message::ActionBatchEnd { upto_seq: 11 }).unwrap();
     expect_ack(&fx.conn, 11);
 
+    let mut partial_meta = file_meta("partial.bin", partial_content, now);
+    partial_meta.size = FILE_CHUNK_SIZE as u64 + 1;
     fx.conn
         .send(&Message::LargeFileStart {
-            metadata: file_meta("partial.bin", partial_content, now),
+            metadata: partial_meta,
             total_chunks: 2,
             action_ms: Some(now),
+            base_hash: None,
         })
         .unwrap();
     fx.conn
@@ -1440,6 +1589,8 @@ fn live_editor_large_file_hash_mismatch_rejects_commit() {
             metadata: file_meta("badhash.bin", bad_content, now),
             total_chunks: 1,
             action_ms: Some(now),
+
+            base_hash: None,
         })
         .unwrap();
     fx.conn
@@ -1476,6 +1627,8 @@ fn live_editor_large_file_start_on_symlink_ignored() {
             metadata: file_meta("symlink.txt", b"bad", now),
             total_chunks: 1,
             action_ms: Some(now),
+
+            base_hash: None,
         })
         .unwrap();
     fx.conn.send(&Message::ActionBatchEnd { upto_seq: 14 }).unwrap();
@@ -1498,6 +1651,8 @@ fn live_editor_large_file_chunk_failure_after_staging_removed() {
             metadata: file_meta("chunkfail.bin", cf_content, now),
             total_chunks: 1,
             action_ms: Some(now),
+
+            base_hash: None,
         })
         .unwrap();
     fx.conn.send(&Message::ActionBatchEnd { upto_seq: 15 }).unwrap();
@@ -1557,7 +1712,7 @@ fn live_editor_ignores_misc_messages_and_registers_tripwire_report() {
         .unwrap();
     fx.conn
         .send(&Message::TripwireReport {
-            hold_id: "live-hold".into(),
+            client_ref: "live-hold".into(),
             count: 2,
             sample: vec![PathBuf::from("p")],
         })
@@ -1570,13 +1725,25 @@ fn live_editor_ignores_misc_messages_and_registers_tripwire_report() {
         })
         .unwrap();
     fx.conn.send(&Message::ActionBatchEnd { upto_seq: 17 }).unwrap();
+    match recv(&fx.conn) {
+        Message::TripwireReportAck {
+            client_ref,
+            hold_id: Some(_),
+            count,
+            reason: None,
+        } => {
+            assert_eq!(client_ref, "live-hold");
+            assert_eq!(count, 2);
+        }
+        other => panic!("expected TripwireReportAck, got {other:?}"),
+    }
     expect_ack(&fx.conn, 17);
     wait_until("live tripwire report registered", Duration::from_secs(4), || {
         fx.srv
             .server
             .list_holds("s1")
             .iter()
-            .any(|h| h.hold_id == "live-hold")
+            .any(|h| h.client_ref.as_deref() == Some("live-hold"))
     });
 }
 
@@ -1639,6 +1806,8 @@ fn live_viewer_action_denials() {
         metadata: meta.clone(),
         total_chunks: 1,
         action_ms: Some(now),
+
+        base_hash: None,
     })
     .unwrap();
     expect_denied(&conn, "editor role");

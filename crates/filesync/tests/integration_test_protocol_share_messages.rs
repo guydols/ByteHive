@@ -22,6 +22,7 @@ fn rejected_carries_code_and_reason() {
         RejectCode::Offline,
         RejectCode::VersionMismatch,
         RejectCode::Other,
+        RejectCode::ResyncRequired,
     ] {
         let msg = Message::Rejected {
             code,
@@ -121,14 +122,36 @@ fn share_list_and_permission_denied_roundtrip() {
 #[test]
 fn tripwire_variants_roundtrip() {
     let report = Message::TripwireReport {
-        hold_id: "h1".into(),
+        client_ref: "cref-1".into(),
         count: 42,
         sample: vec![PathBuf::from("x")],
     };
     assert!(matches!(
         roundtrip(&report),
-        Message::TripwireReport { hold_id, count: 42, sample }
-            if hold_id == "h1" && sample == vec![PathBuf::from("x")]
+        Message::TripwireReport { client_ref, count: 42, sample }
+            if client_ref == "cref-1" && sample == vec![PathBuf::from("x")]
+    ));
+    let ack = Message::TripwireReportAck {
+        client_ref: "cref-1".into(),
+        hold_id: Some("srv-hold-1".into()),
+        count: 42,
+        reason: None,
+    };
+    assert!(matches!(
+        roundtrip(&ack),
+        Message::TripwireReportAck { client_ref, hold_id: Some(hold_id), count: 42, reason: None }
+            if client_ref == "cref-1" && hold_id == "srv-hold-1"
+    ));
+    let rejected = Message::TripwireReportAck {
+        client_ref: "cref-2".into(),
+        hold_id: None,
+        count: 0,
+        reason: Some("bad count".into()),
+    };
+    assert!(matches!(
+        roundtrip(&rejected),
+        Message::TripwireReportAck { client_ref, hold_id: None, reason: Some(reason), .. }
+            if client_ref == "cref-2" && reason == "bad count"
     ));
     let hold = Message::TripwireHold {
         hold_id: "h1".into(),

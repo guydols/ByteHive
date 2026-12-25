@@ -101,23 +101,33 @@ impl MessageBus {
             timestamp_ms: crate::timestamp_now(),
         });
 
-        let subs = self.subs.read();
-        for (pattern, txs) in subs.iter() {
-            if topic_matches(pattern, &topic) {
-                for sub in txs {
-                    match sub.tx.try_send(Arc::clone(&msg)) {
-                        Ok(_) => {}
-                        Err(TrySendError::Full(_)) => {
-                            sub.dropped.fetch_add(1, Ordering::Relaxed);
-                            log::warn!(
-                                "bus: subscriber queue full for topic '{}' — message dropped",
-                                topic
-                            );
+        let mut disconnected = false;
+        {
+            let subs = self.subs.read();
+            for (pattern, txs) in subs.iter() {
+                if topic_matches(pattern, &topic) {
+                    for sub in txs {
+                        match sub.tx.try_send(Arc::clone(&msg)) {
+                            Ok(_) => {}
+                            Err(TrySendError::Full(_)) => {
+                                sub.dropped.fetch_add(1, Ordering::Relaxed);
+                                log::warn!(
+                                    "bus: subscriber queue full for topic '{}' — message dropped",
+                                    topic
+                                );
+                            }
+                            Err(TrySendError::Disconnected(_)) => {
+                                disconnected = true;
+                            }
                         }
-                        Err(TrySendError::Disconnected(_)) => {}
                     }
                 }
             }
+        }
+        // Prune dead subscribers after releasing the read lock so publish
+        // never leaks subscription entries and gc cannot deadlock.
+        if disconnected {
+            self.gc();
         }
     }
 

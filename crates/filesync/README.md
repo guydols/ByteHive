@@ -124,6 +124,7 @@ Excluded paths are silently skipped and never sent, received, or deleted.
 - Certificates are **persisted to disk** for stable identity across restarts:
   - Server: `{config_dir}/filesync/server.der`, `server.key.der`
   - Client: `{config_dir}/filesync/client.der`, `client.key.der`
+  - Private keys are written `0600` and identity directories `0700`.
   - Identity loading is fail-closed: if exactly one half of a cert/key pair is
     missing, startup errors instead of regenerating or overwriting the partial
     identity. If neither exists, a fresh pair is generated and installed
@@ -161,6 +162,9 @@ Each entry stores:
 | `last_seen_ms` | Timestamp of most recent connection |
 | `bound_user` | Optional framework username the client acts as |
 | `requested_user` | Optional username requested by `POST /client-requests` |
+| `last_sync_ms` | Timestamp of last completed initial sync (legacy fallback: `last_seen_ms`) |
+| `resync_required` | Sticky flag: device is stale/flagged and needs admin resync approval |
+| `resync_approved_ms` | One-shot approval timestamp, consumed only on successful initial sync |
 
 **Workflow:**
 
@@ -169,10 +173,13 @@ Each entry stores:
 2. A `security.known_client.pending` bus event is published (and an audit log
    line written) when the client is first seen.
 3. Server sends the client an `ApprovalPending` message; the client retries
-   every **30 seconds** until approved or rejected.
+   every **30 seconds** until approved or rejected. Pending entries are capped
+   at `MAX_PENDING_CLIENTS` (oldest evicted) and expire after
+   `PENDING_CLIENT_TTL_MS` (7 days since last seen).
 4. An operator approves or rejects via the admin API/UI.
    - **Reject**: client receives `Rejected { code: Forbidden }` and retries
-     after **300 seconds**.
+     after **300 seconds**; any active connection with that fingerprint is
+     sent `AccessRevoked` and disconnected promptly (DELETE likewise).
    - **Approve**: status becomes **allowed**. The optional `bound_user` is set
      from the approval body; if omitted it defaults to the stored
      `requested_user` (if any); an explicit JSON `null` clears it. A client
@@ -183,14 +190,28 @@ Each entry stores:
    current group membership and grants (see ByteHive's ShareStore ACL). The
    server re-evaluates access on grant/share/user changes and pushes
    `AccessChanged` or `AccessRevoked`.
+6. **Stale-device resync gate:** an existing allowed device whose effective
+   last successful sync is older than `DELETION_LEDGER_TTL_MS` (90 days; using
+   `last_seen_ms` when `last_sync_ms` is 0) — or already flagged
+   `resync_required` — is rejected at handshake with
+   `Rejected { code: ResyncRequired }` and a clear admin-approval reason. The
+   flag is persisted so later handshakes stay blocked even after `last_seen_ms`
+   updates. An admin approves via `POST /known-clients/:fp/approve-resync`
+   (one-shot `resync_approved_ms`); a successful initial sync records
+   `last_sync_ms` and clears both the flag and approval. Failed/aborted
+   handshakes keep the approval. Pending/new clients and permissive
+   auto-approve test stores are never gated. Legacy allowed clients with
+   `last_sync_ms = 0` migrate `last_sync_ms = last_seen_ms` at load.
 
 **Client-requested approval:** Any authenticated framework user can call
 `POST /api/filesync/client-requests` (server mode only) with
 `{"fingerprint", "node_id"}` (the client fingerprint from its own
 `client.der`). This inserts/updates a **pending** record with
 `requested_user = caller's username` (an allowed/rejected record is returned
-unchanged). An admin still approves it, and approval defaults `bound_user` to
-`requested_user`. The standalone GUI wizard uses this flow.
+unchanged). Only the original requester or an admin may update
+`requested_user` on an existing pending record. An admin still approves it,
+and approval defaults `bound_user` to `requested_user`. The standalone GUI
+wizard uses this flow.
 
 ### Client → Server: TOFU Pinning
 
@@ -208,8 +229,10 @@ Each entry stores: `addr`, `fingerprint`, `first_seen_ms`.
 
 ## Wire Protocol
 
-**Protocol version: 11.** The version must match exactly between peers;
+**Protocol version: 12.** The version must match exactly between peers;
 mismatches are rejected with `Rejected { code: VersionMismatch }`.
+`TripwireReportAck` and the `client_ref` field are appended/renamed without
+changing existing wire positions (bincode positional layout).
 
 ### Framing
 
@@ -225,25 +248,27 @@ decompressed payload size is capped at **256 MiB** (`MAX_DECOMPRESSED_BYTES`)
 before allocation/decompression. The decompressed cap is intentionally larger
 than the wire frame cap because bincode manifests expand significantly when
 decompressed (for example, ~195k entries compress to ~20 MiB on the wire but
-expand to ~55 MiB raw).
+expand to ~55 MiB raw). Connections start with the smaller pre-approval limits
+(**16 KiB** wire / **64 KiB** decompressed); clients switch to the full limits
+immediately after the server's `Hello` is accepted.
 
 ### Message Variants
 
-The `Message` enum has **30 variants**:
+The `Message` enum has **31 variants**:
 
 | Variant | Direction | Purpose |
 |---------|-----------|---------|
 | `Hello` | both | Handshake — `node_id`, `protocol_version`, legacy `credential` (ignored) |
 | `ApprovalPending` | S → C | Client is pending operator approval |
-| `Rejected` | S → C | Client refused (`Forbidden`/`Unknown`/`Offline`/`VersionMismatch`/`Other`) |
+| `Rejected` | S → C | Client refused (`Forbidden`/`Unknown`/`Offline`/`VersionMismatch`/`Other`/`ResyncRequired`) |
 | `ManifestExchange` | both | Full file manifest for diff computation |
-| `Bundle` | both | Batch of small files with per-file metadata/content |
+| `Bundle` | both | Batch of small files with per-file metadata/content/base hash |
 | `ChangeAcknowledgment` | both | Ack a bundle's sequence numbers |
 | `Delete` | both | File deletion batch with timestamp and deleter |
 | `LedgerExchange` | both | Deletion-ledger tombstones (`TombstoneDto`) |
 | `LedgerAck` | both | Acknowledge received ledger count |
 | `SyncComplete` | both | Signals end of initial sync phase |
-| `LargeFileStart` | both | Begin streaming a large file (metadata, chunks, action stamp) |
+| `LargeFileStart` | both | Begin streaming a large file (metadata, chunks, action stamp, base hash) |
 | `LargeFileChunk` | both | One chunk of a large file |
 | `LargeFileEnd` | both | Finish streaming; verifies final BLAKE3 hash |
 | `RequestChunks` | both | Request retransmission of missing chunks |
@@ -260,9 +285,10 @@ The `Message` enum has **30 variants**:
 | `PermissionDenied` | S → C | Write paths denied by ACL with reason |
 | `ShareListRequest` | C → S | Ask which shares the bound user can see |
 | `ShareList` | S → C | Visible shares with the user's top role |
-| `TripwireReport` | C → S | Client-rescan large-delete hold request |
-| `TripwireHold` | S → C | Delete batch held for admin review |
-| `TripwireResolved` | S → C | Hold resolved (confirm/discard, optional path chunks) |
+| `TripwireReport` | C → S | Client-rescan large-delete report with correlation `client_ref` (blake3 of share + sorted paths), count and sample (server assigns the incident hold id) |
+| `TripwireHold` | S → C | Delete batch held for admin review (`hold_id`, `count`) |
+| `TripwireResolved` | S → C | Hold resolved (confirm/discard, optional path chunks, `done`) |
+| `TripwireReportAck` | S → C | Tripwire report acknowledgement: echoes `client_ref`/`count`; `hold_id` is the server-generated incident id on accept, or `None` with a rejection `reason` |
 
 ### Handshake Flow
 
@@ -270,8 +296,8 @@ The `Message` enum has **30 variants**:
 Client                                      Server
   │                                            │
   │──── TLS 1.3 mutual handshake ─────────────▶│  (cert fingerprint = BLAKE3(DER))
-  │──── Hello(node_id, v11) ──────────────────▶│  (credential ignored)
-  │◀─── Hello(node_id, v11) ───────────────────│
+  │──── Hello(node_id, v12) ──────────────────▶│  (credential ignored)
+  │◀─── Hello(node_id, v12) ───────────────────│
   │                                            │  unknown → Pending / Rejected
   │  ┌─ if Pending ─────────────────────────┐  │
   │◀─┤ ApprovalPending                      │  │  reconnect every 30 s
@@ -295,7 +321,7 @@ Client                                      Server
   │◀═══ live incremental sync + Ping/Pong ═════▶│  heartbeat every 15 s / timeout 30 s
 ```
 
-- The first message after TLS must be `Hello`; the version must equal 11.
+- The first message after TLS must be `Hello`; the version must equal 12.
 - Until `ShareBind` succeeds the server accepts only `ShareListRequest` and
   `ShareBind` (with a 15 s timeout, `PRE_BIND_TIMEOUT_SECS`). After binding,
   bind/list messages are rejected.
@@ -360,7 +386,15 @@ filename (conflict <unix_secs> <node_id>).ext
 ```
 
 There is no automatic merge — the conflict copy is preserved for manual
-resolution and a `filesync.conflict_copy` event is emitted.
+resolution and a `filesync.conflict_copy` event is emitted. Each `FileData`
+and `LargeFileStart` carries an optional `base_hash` (protocol v12): when it
+differs from both the receiver's manifest hash and the incoming hash the edit
+was made from a stale base, so a conflict copy is kept even if the on-disk
+file matches the manifest. When `base_hash` equals the manifest hash (or is
+absent), the receiver still checks on-disk divergence (an unsynced local edit)
+before treating the write as clean. The synced/base baseline is persisted in
+`<root>/.bh_filesync/synced-hashes.json` with serialized snapshot+write updates
+(falling back to the manifest cache when absent).
 
 ### Deletion Ledger, Journal & Quarantine
 
@@ -368,7 +402,17 @@ resolution and a `filesync.conflict_copy` event is emitted.
   tombstones (path, `deleted_at_ms`, deleter, previous hash/mtime, origin)
   with a **90-day** TTL (`DELETION_LEDGER_TTL_MS`). Tombstones are exchanged via
   `LedgerExchange`/`LedgerAck` and prevent deleted files from being
-  resurrected by a stale peer; live actions win when newer.
+  resurrected by a stale peer; live actions win when newer. Held tripwire
+  tombstones (`origin = held`) are hidden from normal sync/veto/export paths
+  and only visible to hold/admin bookkeeping; prune never drops them until
+  resolved. Loaded far-future stamps are clamped to `now` (`MAX_FUTURE_SKEW_MS`).
+  An unreadable/corrupt ledger returns a load error and suspends the share
+  (bind rejected `Offline`, `/rescan` 503 with `sync_suspended`, `/status`
+  exposes `sync_suspended`/`ledger_error`, client shows Offline/retry); the
+  primary file is left untouched until repaired and a scan retry succeeds. A
+  missing or unopenable share root is also an error/suspension (so an absent
+  mount cannot replace the ledger with an empty one); only a missing ledger
+  file under an existing root loads as empty.
 - **Action journal** — clients persist pending local upsert/delete/rename
   actions to `<root>/.bh_filesync/action-journal.jsonl` while offline/in
   flight; entries drain to the server over `ActionBatchEnd`/
@@ -383,10 +427,45 @@ resolution and a `filesync.conflict_copy` event is emitted.
   startup resumes the cleanup.
 - **Tripwire delete holds** — large delete bursts can be held for admin
   review instead of applied: server-rescan/client-rescan (floor 20 or 10% of
-  the pre-scan manifest) and inbound-ledger (floor 100 or 20% of the server
-  manifest). Holds are in-memory with deterministic `hold_id`s (BLAKE3 of
-  share/origin/paths), surfaced via the admin API/delete-holds UI, and
-  resolved with `confirm`/`discard`.
+  the pre-scan manifest), inbound-ledger (floor 100 or 20% of the server
+  manifest), and live/action-drain deletes (transient per-device sliding
+  window of distinct **effective deleted manifest entries**: directory paths
+  expand their subtree, `LIVE_DELETE_FLOOR` 20 or 10% of the current manifest,
+  kept 60 s, globally pruned of expired entries, capped at
+  `MAX_WINDOW_PATHS_PER_DEVICE` 10,000 with oldest eviction). Ledger-exchange
+  new deletes feed the same window. Incoming deletes on paths covered by any
+  active hold are absorbed into the matching hold (persisted/notified) and
+  stop journal-ack advancement. A `live-delete` hold absorbs subsequent
+  deletes from that device while active, persists its held batches in
+  `holds.json`, and blocks apply/broadcast until resolved; its `paths`/`count`
+  describe only the currently held batch. Ledger merges absorb newer deletes
+  for Held paths. Held deletes keep journal acks from advancing so clients
+  retain them for resend. Each incident gets a **server-generated** `hold_id`
+  (share, origin, device, timestamp + sequence); clients only supply a
+  deterministic `client_ref` (BLAKE3 of share + sorted paths) for
+  dedup/re-report matching and learn the server id from `TripwireReportAck`.
+  Reports from clients require editor access on the share/sample paths, are
+  validated (non-empty `client_ref` ≤ 128 chars without control characters,
+  `count` 1..= `MAX_REPORT_COUNT`, `count >= sample.len()`, sample ≤
+  `SAMPLE_MAX`), are deduplicated by `(share, fingerprint, client_ref)`, and
+  are capped at `MAX_OPEN_HOLDS_PER_DEVICE` (8) active holds per device across
+  shares.
+  Active and resolved-but-undelivered holds are persisted atomically to
+  `<root>/.bh_filesync/holds.json` with serialized snapshot+write updates and
+  restored at server startup (with legacy `Held` tombstones reconciled into a
+  synthetic server-rescan hold if no active hold exists; corrupt files are
+  backed up as `holds.json.corrupt-*`, logged, and never silently overwritten). A
+  resolution is delivered to the target device (`fingerprint`) once, then
+  marked delivered/removed and persisted; an offline target keeps it for one
+  replay on its next connection. Previously delivered resolutions never
+  replay, and a later deletion of the same paths is a new incident with a
+  fresh hold id. Holds are surfaced via the admin API/delete-holds UI and
+  resolved with `confirm`/`discard` (blocked while the ledger is suspended).
+  Confirm applies/broadcasts the held deletes (revoking grants under them);
+  discard drops them and tells the client to forget them. Server-rescan
+  Confirm applies local deletes (removing recreated files) and broadcasts
+  them; unknown-client discard paths are cleared from client state across
+  restarts.
 
 ### ACL Enforcement
 
@@ -421,6 +500,8 @@ component to prevent directory-traversal attacks; all sync I/O goes through
   rename halves time out after **2 seconds** and become a delete.
 - A `CREATE` event without `CLOSE_WRITE` waits for write completion before
   emitting a change.
+- A failed watch, inotify read error, or kernel queue overflow (`Q_OVERFLOW`)
+  schedules an **immediate rescan** rather than waiting for the periodic scan.
 - Poll interval: **50 ms**; event buffer: **64 KiB**.
 
 ### Debouncing & Suppression
@@ -448,7 +529,7 @@ channel-based send/receive over TLS:
 - App-level heartbeat: `Ping` after 15 s without outbound traffic
   (`HEARTBEAT_INTERVAL_SECS`), peer considered dead after 30 s without any
   inbound traffic (`HEARTBEAT_TIMEOUT_SECS`); recv loops poll at 2 s and
-  `SEND_PROGRESS_GRACE_SECS = 5` suppresses timeouts while outbound progress
+  `SEND_PROGRESS_GRACE_SECS = 30` suppresses timeouts while outbound progress
   is recent. Heartbeat timeout triggers an immediate reconnect.
 - Queue pressure warnings are logged at **>50% full** and **near-full**.
 
@@ -463,15 +544,34 @@ channel-based send/receive over TLS:
   own broadcast channel (capacity **512**, `CLIENT_BROADCAST_DEPTH`).
 - Changes received from one client are **broadcast to all other clients** bound
   to the same share as pre-serialised frames, filtered by that peer's ACL.
-- Non-blocking accept loop with **20 ms** poll interval.
+- Applied server/client/watcher **renames move ShareStore grant prefixes**
+  (`rename_prefixes`) and every server delete-commit path (normal client
+  delete, hold Confirm for server-rescan/inbound-ledger/live-delete,
+  converged tombstone-wins, local watcher) revokes grants under deleted paths
+  and publishes `filesync.file_deleted` with `share_id`/paths; failures are
+  logged without failing the sync. Normal client delete relies on its existing
+  event and emits no duplicate. Server-rescan Confirm applies local deletes
+  (removing recreated files) as well as broadcasting. Published
+  `filesync.file_renamed` / `filesync.file_deleted` events include `share_id`
+  for cross-app (filebrowser public-link/ACL) maintenance.
+- Non-blocking accept loop with **20 ms** poll interval; at most **32**
+  connections per client IP (`MAX_CONNECTIONS_PER_IP`), with a **10 s**
+  handshake/connect timeout (`HANDSHAKE_TIMEOUT_SECS`).
 - A separate **local change broadcaster** thread per share watches the
   filesystem and pushes changes to all connected peers.
 - **Periodic full rescan** every **1 hour** by default
   (`FULL_SCAN_INTERVAL_SECS`, overridable via `full_scan_interval_secs`).
 - **Preemptive disk-space checks** before receiving files; sends
   `InsufficientDiskSpace` if the volume is too full.
-- **Delete holds** trap large delete bursts from server rescans and inbound
-  ledgers; admins resolve them via `/api/filesync/spaces/:id/holds`.
+- **Delete holds** trap large delete bursts from server rescans, inbound
+  ledgers, validated client reports and live action-drain deletes (sliding
+  per-device window counting effective manifest entries); live-delete holds
+  absorb further deletes from the same device (and any delete on paths covered
+  by an active hold is absorbed into that hold, stopping journal-ack
+  advancement) until resolved. Holds persist in `.bh_filesync/holds.json` with
+  serialized writes across restarts, resolutions are delivered once to the
+  matching device fingerprint, and admins resolve them via
+  `/api/filesync/spaces/:id/holds`.
 - **Known-client events** publish `security.known_client.pending/approved/
   rejected/revoked/updated` (replacing the old `filesync.client_*` approval
   topics); `filesync.client_joined` still signals a successful session join.
@@ -495,6 +595,8 @@ channel-based send/receive over TLS:
 - Shutdown check granularity: **100 ms**.
 - **Initial sync order:** receive server files first, then send local files;
   initial state reconciles with the server ledger.
+- Connections start with pre-approval frame limits and raise them to the full
+  limits right after the server accepts `Hello` (before `ShareBind`).
 - A dedicated **`recv-srv` thread** handles incoming messages during live sync.
 - Pending changes accumulate for debouncing/batching; backlog warnings logged
   at **>100 pending items**.
@@ -502,7 +604,13 @@ channel-based send/receive over TLS:
   `AccessRevoked`, and `PermissionDenied`; read-only or denied paths are never
   uploaded and are reported in status.
 - Client-side rescan tripwires can hold locally; those wait for admin
-  resolution (`WaitingAdmin`) like server-side holds.
+  resolution (`WaitingAdmin`) like server-side holds. Reports carry
+  `client_ref`; the server's `TripwireReportAck` binds the authoritative
+  server `hold_id` to the local hold (`WaitingAdmin` status shows that id
+  once acknowledged). A rejected ack logs the reason and keeps local held
+  state/tombstones while backing off. Unknown-client `TripwireResolved`
+  discard paths are accumulated and cleared from client state across restarts
+  so a restarted client is not stuck on uncorrelatable resolutions.
 
 ---
 
@@ -590,8 +698,9 @@ share is used (otherwise 400 `share parameter required`).
 | `/api/filesync/status` | `GET` | Mode, node_id, per-share counts/status/roles/holds, client share status, TLS info, pending approvals, exclusions. `/` aliases it. |
 | `/api/filesync/manifest` | `GET` | ACL-filtered manifest (`?share=&prefix=&limit=&cursor=`) → `{share_id,files:[{path,size,modified_ms,is_dir,hash}],total,next_cursor}` |
 | `/api/filesync/rescan` | `POST` | Manual rescan of a share (requires `editor` at share root); returns counts and optional `hold_id` |
-| `/api/filesync/known-clients` | `GET` | List known clients *(admin, server mode)* — returns `clients[]` with `bound_user` and `requested_user` |
+| `/api/filesync/known-clients` | `GET` | List known clients *(admin, server mode)* — returns `clients[]` with `bound_user`, `requested_user`, `last_sync_ms`, `resync_required`, `resync_approved_ms` |
 | `/api/filesync/known-clients/:fp/approve` | `POST` | Approve a client *(admin, server mode)*; optional body `{"bound_user": "user"\|null}` (omitted defaults to `requested_user`, explicit null clears); returns `{ok,bound_user}` |
+| `/api/filesync/known-clients/:fp/approve-resync` | `POST` | One-shot approve resync for a stale/flagged client *(admin, server mode)*; returns `{ok,fingerprint,resync_approved_ms,resync_required:false}` |
 | `/api/filesync/known-clients/:fp/reject` | `POST` | Reject a client *(admin, server mode)* |
 | `/api/filesync/known-clients/:fp/label` | `POST` | Set label *(admin, server mode)* — body `{"label": "..."}` |
 | `/api/filesync/known-clients/:fp` | `DELETE` | Remove a known client *(admin, server mode)* |
@@ -620,8 +729,8 @@ topics are no longer emitted.
 | Topic | Key Fields | Trigger |
 |-------|-----------|---------|
 | `filesync.file_changed` | `path`, `node`, `share_id?` | File/dir created or modified |
-| `filesync.file_deleted` | `paths[]`, `node`, `deleter?`, `share_id?`, `deleted_at_ms?` | One or more paths removed |
-| `filesync.file_renamed` | `from`, `to`, `node`, `share_id?` | Path renamed |
+| `filesync.file_deleted` | `paths[]`, `node`, `share_id?`, `deleter?`, `deleted_at_ms?` | One or more paths removed (server delete-commit paths include `share_id`; normal client delete emits once) |
+| `filesync.file_renamed` | `from`, `to`, `node`, `share_id?` | Path renamed (sync-applied events include `share_id`) |
 | `filesync.conflict_copy` | `original`, `conflict_copy`, `peer`, `node` | Conflict side-copy created |
 | `filesync.permission_denied` | `paths[]`, `reason` | Server denies write paths by ACL (client) |
 | `filesync.local_only` | `paths[]` | Local files kept untouched in read-only regions |
@@ -632,12 +741,15 @@ topics are no longer emitted.
 | `filesync.client_joined` | `client_id`, `share_id`, `connected_peers`, `files_exchanged`, `bytes_exchanged` | Client completed initial sync (server) |
 | `security.known_client.pending` | `fingerprint`, `node_id`, `label`, `addr`, `requested_user`, `actor` (null on first connect) | Unknown client connected or pending client request updated |
 | `security.known_client.approved` | `fingerprint`, `node_id`, `bound_user`, `requested_user`, `actor` | Client approved via API |
+| `security.known_client.resync_approved` | `fingerprint`, `node_id`, `resync_approved_ms`, `actor` | Resync approved via API |
 | `security.known_client.rejected` | `fingerprint`, `node_id`, `actor` | Client rejected via API |
 | `security.known_client.revoked` | `fingerprint`, `node_id`, `actor` | Client entry deleted via API |
 | `security.known_client.updated` | `fingerprint`, `node_id`, `label`, `actor` | Label updated via API |
 
 The app also subscribes to framework events: `core.user.deleted` (clears
-`bound_user` on clients and recomputes server access), `share.created` /
+`bound_user` on clients and recomputes server access), `core.group.created` /
+`core.group.deleted` / `core.group.member_added` / `core.group.member_removed`
+(reloads the bound user's groups and recomputes live access), `share.created` /
 `share.deleted` (starts/stops per-share engines and watchers), and
 `grant_added` / `grant_revoked` (recomputes live access and pushes ACL
 updates).
@@ -648,13 +760,20 @@ updates).
 
 | Constant | Value | Description |
 |----------|-------|-------------|
-| `PROTOCOL_VERSION` | 11 | Must match exactly between peers |
+| `PROTOCOL_VERSION` | 12 | Must match exactly between peers |
 | `BUNDLE_MAX_BYTES` | 8 MiB | Max total size of a small-file bundle |
 | `BUNDLE_MAX_FILES` | 500 | Max file count per bundle |
 | `LARGE_FILE_THRESHOLD` | 8 MiB | Files ≥ this size use chunked transfer |
 | `FILE_CHUNK_SIZE` | 8 MiB | Size of each large-file chunk |
 | `MAX_FRAME_BYTES` | 64 MiB | Maximum wire frame size |
 | `MAX_DECOMPRESSED_BYTES` | 256 MiB | Maximum decompressed payload size |
+| `PRE_APPROVAL_MAX_FRAME_BYTES` | 16 KiB | Pre-approval/pre-bind wire frame cap |
+| `PRE_APPROVAL_MAX_DECOMPRESSED_BYTES` | 64 KiB | Pre-approval/pre-bind decompressed cap |
+| `MAX_CONNECTIONS_PER_IP` | 32 | Concurrent accepted connections per client IP |
+| `HANDSHAKE_TIMEOUT_SECS` | 10 | Connect/handshake read/write timeout (s) |
+| `MAX_LARGE_FILE_BYTES` | 1 TiB | Maximum declared large-file size |
+| `MAX_PENDING_CLIENTS` | 100 | Cap on pending known clients (oldest evicted) |
+| `PENDING_CLIENT_TTL_MS` | 7 days | Pending known-client expiry |
 | `PRE_BIND_TIMEOUT_SECS` | 15 | Pre-ShareBind phase timeout |
 | `DEBOUNCE_MS` | 200 | Watcher debounce window (ms) |
 | `FILE_STABILITY_MS` | 500 | File must be idle this long before sync (ms) |
@@ -673,6 +792,10 @@ updates).
 | `HEARTBEAT_POLL_SECS` | 2 | Blocking recv poll for heartbeat maintenance |
 | `SEND_PROGRESS_GRACE_SECS` | 30 | Suppress timeout while recent sends/writes make progress |
 | `DELETION_LEDGER_TTL_MS` | 90 days | Tombstone retention |
+| `LIVE_DELETE_WINDOW_MS` | 60000 | Sliding live-delete window (ms) |
+| `LIVE_DELETE_FLOOR` | 20 | Minimum distinct deletes to hold a live burst |
+| `MAX_WINDOW_PATHS_PER_DEVICE` | 10000 | Cap on transient window entries per device/share |
+| `MAX_OPEN_HOLDS_PER_DEVICE` | 8 | Cap on active client-report holds per device |
 | `BH_DIR` | `.bh_filesync` | Internal ByteHive state folder |
 | `TMP_DIR` | `.bh_filesync/transfers` | Temp dir for large-file assembly |
 | `TRASH_DIR` | `.bh_filesync/trash` | Per-share trash folder |
@@ -708,7 +831,7 @@ updates).
 ## Limitations
 
 - **Linux only** — filesystem watching relies on `inotify`.
-- **No conflict resolution** — last write wins; conflicts are saved as
+- **No automatic merge** — last write wins; conflicts are saved as
   side-copies for manual inspection.
 - **No partial-file transfer** — files are always transferred in their
   entirety (no rsync-style delta sync).
@@ -717,7 +840,7 @@ updates).
 - **Self-signed certificates** — no CA chain validation; no protection against
   active MITM (acceptable for trusted LANs).
 - **Exact protocol version match** — peers on different versions cannot
-  communicate (currently v11).
+  communicate (currently v12).
 - **No file encryption at rest** — data is only encrypted in transit.
 - **No bandwidth throttling** — transfers use as much bandwidth as available.
 - **No selective sync** — the entire share directory is synced (exclusion

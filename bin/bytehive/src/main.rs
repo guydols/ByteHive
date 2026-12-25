@@ -1,4 +1,3 @@
-use bytehive_core::auth::Auth;
 use bytehive_core::config::FrameworkConfig;
 use bytehive_core::config_store::ConfigStore;
 use bytehive_core::logging;
@@ -102,12 +101,9 @@ fn main() {
         cfg.users.clone(),
         cfg.groups.clone(),
         cfg.api_keys.clone(),
-        cfg.framework.http_token.clone(),
         persist_path,
         raw_toml,
     );
-
-    let auth = Arc::new(Auth::new(cfg.framework.http_token.clone()));
 
     // ShareStore is constructed once here from FrameworkConfig and shared with
     // core HTTP, filebrowser, filesync and notes via AppContext.shares.
@@ -130,10 +126,8 @@ fn main() {
         cfg.framework.http_addr.clone(),
         Arc::clone(&registry),
         Arc::clone(&bus),
-        auth,
         Arc::clone(&user_store),
         Arc::clone(&shares),
-        cfg.framework.web_root.clone(),
     );
 
     // Bind synchronously so an occupied/invalid address fails closed instead

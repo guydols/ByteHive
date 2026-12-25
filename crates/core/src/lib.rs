@@ -1,6 +1,5 @@
 pub mod app;
 pub mod audit;
-pub mod auth;
 pub mod bus;
 pub mod config;
 pub mod config_store;
@@ -10,6 +9,7 @@ pub mod html;
 pub mod http;
 pub mod log_query;
 pub mod logging;
+pub mod ratelimit;
 pub mod registry;
 pub mod safefs;
 pub mod settings;
@@ -19,18 +19,22 @@ pub mod user_events;
 pub mod users;
 
 pub use app::{App, AppContext, AppManifest};
-pub use auth::Auth;
 pub use bus::{BusMessage, MessageBus};
 pub use config::{
     AppConfig, FrameworkConfig, GrantDef, ShareDef, SpacesConfig,
 };
 pub use config_store::ConfigStore;
 pub use error::CoreError;
-pub use http::{ApiServer, HttpRequest, HttpResponse};
+pub use http::{
+    content_disposition, percent_decode, ApiServer, DispositionKind, HttpRequest, HttpResponse,
+    HttpStream,
+};
+pub use ratelimit::AttemptLimiter;
 pub use registry::{AppFactory, AppInfo, AppRegistry, AppStatus};
 pub use settings::{SettingsError, SettingsStore, UserSettings, UserSettingsPatch};
 pub use shares::{
-    normalize_prefix, role_at, CascadeReport, Role, ShareError, ShareId, ShareStore,
+    normalize_prefix, role_at, CascadeReport, GrantChangeReport, Role, ShareError, ShareId,
+    ShareStore,
 };
 pub use trash::{TrashEntry, TrashManager, TrashRestoreError, clear_ledger_covering};
 pub use users::{

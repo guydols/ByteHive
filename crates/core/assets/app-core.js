@@ -1408,9 +1408,7 @@
       case 'core.framework.config_updated': {
         const fw = [];
         if (get('http_addr')) fw.push(get('http_addr'));
-        if (get('web_root')) fw.push('web ' + get('web_root'));
         if (get('log_level')) fw.push('log ' + get('log_level'));
-        if (p.http_token_changed === true) fw.push('token changed');
         if (fw.length) return fw.join(' · ');
         break;
       }

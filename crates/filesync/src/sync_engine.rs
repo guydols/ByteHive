@@ -14,6 +14,7 @@ use bytehive_core::TrashManager;
 use crossbeam_channel::bounded;
 use log::warn;
 use parking_lot::{Condvar, Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -23,6 +24,62 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 const PIPELINE_DEPTH: usize = 128;
+
+/// Upper bound on an incoming large file (`metadata.size`), 1 TiB. Declared
+/// sizes above this are rejected before any staging file is created.
+pub const MAX_LARGE_FILE_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+/// File name of the persistent per-path synced/base hash map.
+pub const SYNCED_HASHES_FILE_NAME: &str = "synced-hashes.json";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SyncedHashesFile {
+    #[serde(default)]
+    hashes: HashMap<PathBuf, String>,
+}
+
+fn synced_hashes_rel() -> RelPath {
+    RelPath::parse(&format!("{BH_DIR}/{SYNCED_HASHES_FILE_NAME}")).expect("static synced hashes path")
+}
+
+fn bh_dir_rel() -> RelPath {
+    RelPath::parse(BH_DIR).expect("static bh dir")
+}
+
+fn manifest_cache_hashes(root: &Path) -> HashMap<PathBuf, [u8; 32]> {
+    let cache = ManifestCache::load(root);
+    cache
+        .entries
+        .into_iter()
+        .filter_map(|(p, e)| crate::parse_hex_hash(&e.hash).map(|h| (p, h)))
+        .collect()
+}
+
+/// Load the persistent synced/base hash map. If the file is missing (or
+/// unreadable/corrupt), fall back to the manifest cache's hashes so the first
+/// edit after an upgrade still has a base.
+fn load_synced_hashes(root: &Path) -> HashMap<PathBuf, [u8; 32]> {
+    let Ok(safe) = SafeRoot::open(root) else {
+        return HashMap::new();
+    };
+    match safe.read_to_string(&synced_hashes_rel()) {
+        Ok(raw) => match serde_json::from_str::<SyncedHashesFile>(&raw) {
+            Ok(f) => f
+                .hashes
+                .into_iter()
+                .filter_map(|(p, h)| crate::parse_hex_hash(&h).map(|b| (p, b)))
+                .collect(),
+            Err(e) => {
+                warn!("synced-hashes: parse error ({e}); falling back to manifest cache hashes");
+                manifest_cache_hashes(root)
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => manifest_cache_hashes(root),
+        Err(e) => {
+            warn!("synced-hashes: read error ({e}); falling back to manifest cache hashes");
+            manifest_cache_hashes(root)
+        }
+    }
+}
 
 /// Global cap on concurrent full scans across all share engines (§3.4/§3.7).
 const MAX_CONCURRENT_SCANS: usize = 2;
@@ -119,6 +176,7 @@ struct LargeFileAssembly {
     file_size: u64,
     modified_ms: u64,
     action_ms: Option<u64>,
+    base_hash: Option<[u8; 32]>,
 
     final_hash_pending: Option<[u8; 32]>,
 }
@@ -164,6 +222,15 @@ pub struct SyncEngine {
     policy: RwLock<PathPolicy>,
     live_delete_tags: RwLock<HashSet<PathBuf>>,
     scan_report: Mutex<Option<ScanTripwireReport>>,
+    synced_hashes: RwLock<HashMap<PathBuf, [u8; 32]>>,
+    /// Serializes baseline-map snapshot + `synced-hashes.json` writes in
+    /// mutation order so concurrent updates cannot persist a stale snapshot.
+    synced_persist_lock: Mutex<()>,
+    rescan_requested: AtomicBool,
+    /// Non-None when the persisted deletion ledger could not be loaded
+    /// (unreadable/corrupt). While set, sync is suspended and regular ledger
+    /// mutations/flushes are no-ops.
+    ledger_error: RwLock<Option<String>>,
 }
 
 /// Validate a share-relative path for engine use: normal components only,
@@ -317,6 +384,33 @@ fn staging_rel(rel: &RelPath) -> Option<RelPath> {
     .ok()
 }
 
+/// Decide whether an incoming write is a conflict copy candidate.
+///
+/// * same content as the manifest: clean no-op;
+/// * stale base (`base != manifest && base != incoming`): concurrent edit
+///   -> conflict immediately;
+/// * `base == manifest`, `base == incoming` or `None`: run the on-disk
+///   divergence check, so an unsynced local edit still triggers a conflict.
+fn conflict_needed(
+    manifest_hash: [u8; 32],
+    incoming_hash: [u8; 32],
+    base_hash: Option<[u8; 32]>,
+    on_disk_hash: Option<[u8; 32]>,
+) -> bool {
+    if incoming_hash == manifest_hash {
+        return false;
+    }
+    if let Some(base) = base_hash {
+        if base != manifest_hash && base != incoming_hash {
+            return true;
+        }
+    }
+    match on_disk_hash {
+        Some(disk) => disk != manifest_hash && disk != incoming_hash,
+        None => false,
+    }
+}
+
 impl SyncEngine {
     pub fn new(root: PathBuf, node_id: String, exclusions: Arc<Exclusions>) -> Self {
         Self::new_configured(root, node_id, exclusions, SyncEngineConfig::default())
@@ -350,8 +444,19 @@ impl SyncEngine {
             }
         );
         let trash_manager = TrashManager::new(root.clone(), config.trash_expiry_days);
-        let ledger = DeletionLedger::load(&root);
+        let (ledger, ledger_error) = match DeletionLedger::load(&root) {
+            Ok(l) => (l, None),
+            Err(e) => {
+                let msg = e.to_string();
+                log::error!(
+                    "filesync: deletion ledger load failed for {:?}: {msg} — sync suspended until the ledger is repaired",
+                    root
+                );
+                (DeletionLedger::new(), Some(msg))
+            }
+        };
         let journal = Arc::new(ActionJournal::open(&root));
+        let synced_hashes = load_synced_hashes(&root);
         let engine = Self {
             manifest: RwLock::new(Manifest {
                 files: HashMap::new(),
@@ -376,6 +481,10 @@ impl SyncEngine {
             policy: RwLock::new(PathPolicy::default()),
             live_delete_tags: RwLock::new(HashSet::new()),
             scan_report: Mutex::new(None),
+            synced_hashes: RwLock::new(synced_hashes),
+            synced_persist_lock: Mutex::new(()),
+            rescan_requested: AtomicBool::new(false),
+            ledger_error: RwLock::new(ledger_error),
         };
         // Fresh engine => no live in-progress transfers. Any `.part` staging
         // file left in `transfers/` is debris from a previous process that
@@ -466,6 +575,12 @@ impl SyncEngine {
         self.live_delete_tags.read().clone()
     }
 
+    /// Clear live-watcher delete tags (manual admin rescan asks for a fresh
+    /// full picture rather than excluding watcher-observed deletes).
+    pub fn clear_live_delete_tags(&self) {
+        self.live_delete_tags.write().clear();
+    }
+
     /// Take the report produced by the most recent scan, if any.
     pub fn take_scan_report(&self) -> Option<ScanTripwireReport> {
         self.scan_report.lock().take()
@@ -474,6 +589,76 @@ impl SyncEngine {
     /// True when the last scan saw unreadable subdirectories (carried over).
     pub fn scan_incomplete(&self) -> bool {
         self.scan_incomplete.load(Ordering::Relaxed)
+    }
+
+    /// Current ledger load/suspension error, if the persisted deletion
+    /// ledger could not be loaded. Sync stays suspended until a scan retry (or
+    /// explicit [`SyncEngine::retry_ledger_load`]) succeeds.
+    pub fn ledger_error(&self) -> Option<String> {
+        self.ledger_error.read().clone()
+    }
+
+    /// True when the engine is suspended because the ledger is unreadable or
+    /// corrupt.
+    pub fn ledger_suspended(&self) -> bool {
+        self.ledger_error.read().is_some()
+    }
+
+    fn suspended_io_error(&self) -> Option<io::Error> {
+        self.ledger_error.read().as_ref().map(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("sync_suspended: ledger unreadable or corrupt: {err}"),
+            )
+        })
+    }
+
+    /// Retry loading a previously unreadable/corrupt ledger once. On success
+    /// replaces the in-memory ledger and clears the suspension error; on
+    /// failure keeps the suspension and returns an error mentioning
+    /// `sync_suspended`.
+    pub fn retry_ledger_load(&self) -> io::Result<()> {
+        if self.ledger_error.read().is_none() {
+            return Ok(());
+        }
+        match DeletionLedger::load(&self.root) {
+            Ok(loaded) => {
+                *self.ledger.write() = loaded;
+                *self.ledger_error.write() = None;
+                self.ledger_dirty.store(false, Ordering::SeqCst);
+                log::info!("ledger: recovered from load failure for {:?}", self.root);
+                Ok(())
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let changed = {
+                    let mut err = self.ledger_error.write();
+                    if err.as_deref() != Some(msg.as_str()) {
+                        *err = Some(msg.clone());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    log::warn!("ledger: load retry failed for {:?}: {msg}", self.root);
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("sync_suspended: ledger unreadable or corrupt: {msg}"),
+                ))
+            }
+        }
+    }
+
+    /// Request an immediate rescan (watcher overflow or watch failure).
+    pub fn request_rescan(&self) {
+        self.rescan_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Take (clear) a pending rescan request.
+    pub fn take_rescan_requested(&self) -> bool {
+        self.rescan_requested.swap(false, Ordering::SeqCst)
     }
 
     /// Strict marker check: missing, `binding`, corrupt or mismatched (when an
@@ -676,6 +861,10 @@ impl SyncEngine {
             policy: RwLock::new(self.policy.read().clone()),
             live_delete_tags: RwLock::new(self.live_delete_tags.read().clone()),
             scan_report: Mutex::new(None),
+            synced_hashes: RwLock::new(self.synced_hashes.read().clone()),
+            synced_persist_lock: Mutex::new(()),
+            rescan_requested: AtomicBool::new(self.rescan_requested.load(Ordering::Relaxed)),
+            ledger_error: RwLock::new(self.ledger_error.read().clone()),
         }
     }
 
@@ -807,6 +996,20 @@ impl SyncEngine {
     /// (e.g. watcher-pending paths). Drains nothing; defaults to empty via
     /// [`SyncEngine::scan`].
     pub fn scan_with_dirty(&self, dirty: &HashSet<PathBuf>) -> std::io::Result<Manifest> {
+        self.scan_with_dirty_opts(dirty, false)
+    }
+
+    /// Manual/admin full scan that ignores live-watcher delete tags, so every
+    /// missing manifest entry counts toward the rescan tripwire report.
+    pub fn scan_ignoring_live_delete_tags(&self) -> std::io::Result<Manifest> {
+        self.scan_with_dirty_opts(&HashSet::new(), true)
+    }
+
+    fn scan_with_dirty_opts(
+        &self,
+        dirty: &HashSet<PathBuf>,
+        ignore_live_delete_tags: bool,
+    ) -> std::io::Result<Manifest> {
         let _scan_permit = acquire_scan_permit();
         let total = std::time::Instant::now();
         // Offline guard: marker must be valid (binding/mismatch/corrupt, and
@@ -818,6 +1021,9 @@ impl SyncEngine {
         // manifest. Never let an empty result diff into mass deletions.
         let safe = SafeRoot::open(&self.root)?;
         safe.read_dir_root()?;
+        // A suspended ledger retries loading once per scan; failure returns
+        // before touching manifests or the manifest cache.
+        self.retry_ledger_load()?;
         // Reclaim crash leftovers in `transfers/` without touching staging
         // files owned by in-progress transfers of this live engine.
         let _ = self.cleanup_stale_staging();
@@ -905,7 +1111,11 @@ impl SyncEngine {
                 );
             }
         }
-        let live_tags = self.live_delete_tags.read().clone();
+        let live_tags = if ignore_live_delete_tags {
+            HashSet::new()
+        } else {
+            self.live_delete_tags.read().clone()
+        };
         let mut deleted_paths: Vec<PathBuf> = Vec::new();
         let mut removed_entries: Vec<(PathBuf, FileMetadata)> = Vec::new();
         for (p, meta) in baseline.files.iter() {
@@ -953,14 +1163,29 @@ impl SyncEngine {
 
     /// Mutate the deletion ledger. Marks it dirty when `f` reports a change;
     /// persist with [`SyncEngine::flush_ledger`] at the end of a batch.
-    fn ledger_mut(&self, f: impl FnOnce(&mut DeletionLedger) -> bool) {
+    /// While the ledger is suspended (load error) mutations are skipped.
+    fn ledger_mut(&self, f: impl FnOnce(&mut DeletionLedger) -> bool) -> bool {
+        if self.ledger_error.read().is_some() {
+            log::warn!("ledger: mutation skipped — sync suspended by ledger load error");
+            return false;
+        }
         if f(&mut self.ledger.write()) {
             self.ledger_dirty.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
         }
     }
 
     /// Persist the deletion ledger when it changed since the last save.
+    /// Never writes while suspended (the corrupt/unreadable primary file must
+    /// stay untouched for repair).
     pub fn flush_ledger(&self) {
+        if self.ledger_error.read().is_some() {
+            self.ledger_dirty.store(false, Ordering::SeqCst);
+            log::warn!("ledger: save skipped — sync suspended by ledger load error");
+            return;
+        }
         if !self.ledger_dirty.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -978,6 +1203,121 @@ impl SyncEngine {
     /// Action journal of this sync root (client-side captured user actions).
     pub fn journal(&self) -> &Arc<ActionJournal> {
         &self.journal
+    }
+
+    /// Baseline (last synced) content hash for `path`, used as `base_hash` on
+    /// outgoing edits and captured into the action journal.
+    pub fn synced_hash(&self, path: &Path) -> Option<[u8; 32]> {
+        self.synced_hashes.read().get(path).copied()
+    }
+
+    /// Base hash for a new local edit: the synced baseline, falling back to
+    /// the current manifest hash when no baseline exists yet.
+    pub fn current_base_hash(&self, path: &Path) -> Option<[u8; 32]> {
+        self.synced_hash(path)
+            .or_else(|| self.manifest.read().files.get(path).map(|m| m.hash))
+    }
+
+    fn save_synced_hashes(&self, map: &HashMap<PathBuf, [u8; 32]>) {
+        let result = (|| -> io::Result<()> {
+            let safe = SafeRoot::open(&self.root)?;
+            safe.create_dir_all(&bh_dir_rel())?;
+            let file = SyncedHashesFile {
+                hashes: map
+                    .iter()
+                    .map(|(p, h)| (p.clone(), crate::hex(h)))
+                    .collect(),
+            };
+            let raw = serde_json::to_string_pretty(&file)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            safe.write_atomic(&synced_hashes_rel(), raw.as_bytes())
+        })();
+        if let Err(e) = result {
+            warn!("synced-hashes: save failed: {e}");
+        }
+    }
+
+    /// Record `hash` as the synced baseline for `path` (after applying a
+    /// remote write or successfully sending the content to a peer).
+    pub fn note_synced(&self, path: &Path, hash: [u8; 32]) {
+        self.note_synced_batch(vec![(path.to_path_buf(), hash)]);
+    }
+
+    /// Alias for [`SyncEngine::note_synced`] for outgoing sends/broadcasts.
+    pub fn note_sent(&self, path: &Path, hash: [u8; 32]) {
+        self.note_synced(path, hash);
+    }
+
+    /// Alias for [`SyncEngine::note_synced`] for applied incoming writes.
+    pub fn note_received(&self, path: &Path, hash: [u8; 32]) {
+        self.note_synced(path, hash);
+    }
+
+    /// Batch form of [`SyncEngine::note_synced`]: one atomic persist.
+    pub fn note_synced_batch(&self, updates: Vec<(PathBuf, [u8; 32])>) {
+        if updates.is_empty() {
+            return;
+        }
+        let _persist_guard = self.synced_persist_lock.lock();
+        let snapshot = {
+            let mut map = self.synced_hashes.write();
+            let mut changed = false;
+            for (path, hash) in updates {
+                if map.get(&path) != Some(&hash) {
+                    map.insert(path, hash);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
+            }
+            map.clone()
+        };
+        self.save_synced_hashes(&snapshot);
+    }
+
+    pub fn clear_synced_hash(&self, path: &Path) {
+        self.clear_synced_prefixes(&[path.to_path_buf()]);
+    }
+
+    pub fn clear_synced_prefix(&self, prefix: &Path) {
+        self.clear_synced_prefixes(&[prefix.to_path_buf()]);
+    }
+
+    /// Remove baselines at or under each prefix (delete/rename/forget) and
+    /// persist once.
+    pub fn clear_synced_prefixes(&self, prefixes: &[PathBuf]) {
+        if prefixes.is_empty() {
+            return;
+        }
+        let _persist_guard = self.synced_persist_lock.lock();
+        let snapshot = {
+            let mut map = self.synced_hashes.write();
+            let before = map.len();
+            map.retain(|p, _| {
+                !prefixes
+                    .iter()
+                    .any(|prefix| p == prefix || p.starts_with(prefix))
+            });
+            if map.len() == before {
+                return;
+            }
+            map.clone()
+        };
+        self.save_synced_hashes(&snapshot);
+    }
+
+    fn clear_all_synced_hashes(&self) {
+        let _persist_guard = self.synced_persist_lock.lock();
+        let snapshot = {
+            let mut map = self.synced_hashes.write();
+            if map.is_empty() {
+                return;
+            }
+            map.clear();
+            map.clone()
+        };
+        self.save_synced_hashes(&snapshot);
     }
 
     /// Stamp for an outgoing file: the newest of the local live-action record
@@ -1023,7 +1363,8 @@ impl SyncEngine {
                 if self.is_suppressed(&p) || self.is_excluded(&p) || !policy.can_write(&p) {
                     return;
                 }
-                self.journal.upsert(p, now)
+                let base = self.current_base_hash(&p);
+                self.journal.upsert(p, now, base)
             }
             FsEvent::Deleted(p) => {
                 if self.is_delete_suppressed(&p) || self.is_excluded(&p) {
@@ -1033,7 +1374,12 @@ impl SyncEngine {
                 if !policy.can_write(&p) {
                     return;
                 }
+                self.clear_synced_prefix(&p);
                 self.journal.delete(p, now)
+            }
+            FsEvent::RescanRequired => {
+                self.request_rescan();
+                return;
             }
             FsEvent::Renamed(from, to) => {
                 if self.is_suppressed(&from)
@@ -1045,6 +1391,7 @@ impl SyncEngine {
                 {
                     return;
                 }
+                self.clear_synced_prefixes(&[from.clone(), to.clone()]);
                 self.journal.rename(from, to, now)
             }
         };
@@ -1098,6 +1445,7 @@ impl SyncEngine {
         prev_mtime_ms: Option<u64>,
         origin: TombstoneOrigin,
     ) {
+        self.clear_synced_prefix(&path);
         self.ledger_mut(|l| {
             l.record_with_origin(
                 path,
@@ -1148,7 +1496,7 @@ impl SyncEngine {
     pub fn held_tombstone_infos(&self) -> Vec<(PathBuf, Option<String>, Option<u64>)> {
         let l = self.ledger.read();
         let mut out: Vec<(PathBuf, Option<String>, Option<u64>)> = l
-            .iter()
+            .iter_including_held()
             .filter(|(_, t)| t.origin == TombstoneOrigin::Held)
             .map(|(p, t)| (p.clone(), t.prev_hash.clone(), t.prev_mtime_ms))
             .collect();
@@ -1159,7 +1507,7 @@ impl SyncEngine {
     /// True when `path` is covered by a held tripwire tombstone.
     pub fn is_path_held(&self, path: &Path) -> bool {
         let l = self.ledger.read();
-        let held = l.iter().any(|(p, t)| {
+        let held = l.iter_including_held().any(|(p, t)| {
             t.origin == TombstoneOrigin::Held
                 && (path == p.as_path()
                     || path.starts_with(p)
@@ -1184,6 +1532,10 @@ impl SyncEngine {
 
     /// Change origin of held tombstones to `origin` (release on confirm).
     pub fn set_tombstone_origin(&self, paths: &[PathBuf], origin: TombstoneOrigin) -> usize {
+        if self.ledger_error.read().is_some() {
+            log::warn!("ledger: origin change skipped — sync suspended by ledger load error");
+            return 0;
+        }
         let n = self.ledger.write().set_origin(paths, origin);
         if n > 0 {
             self.ledger_dirty.store(true, Ordering::SeqCst);
@@ -1194,6 +1546,10 @@ impl SyncEngine {
 
     /// Remove tombstones/live records at/under `paths` with no tombstones.
     pub fn forget_ledger_paths(&self, paths: &[PathBuf]) -> usize {
+        if self.ledger_error.read().is_some() {
+            log::warn!("ledger: forget skipped — sync suspended by ledger load error");
+            return 0;
+        }
         let n = self.ledger.write().forget_paths(paths);
         if n > 0 {
             self.ledger_dirty.store(true, Ordering::SeqCst);
@@ -1206,6 +1562,7 @@ impl SyncEngine {
     /// cache, ledger, action journal) without deleting local files and
     /// without recording any tombstones (AccessChanged narrowing / Discard).
     pub fn forget_prefix(&self, prefix: &Path) -> usize {
+        self.clear_synced_prefix(prefix);
         let mut removed = 0usize;
         {
             let mut m = self.manifest.write();
@@ -1243,18 +1600,25 @@ impl SyncEngine {
             node_id: self.node_id.clone(),
         };
         *self.ledger.write() = DeletionLedger::new();
+        *self.ledger_error.write() = None;
         self.ledger_dirty.store(false, Ordering::SeqCst);
         let _ = self.journal.clear_all();
         self.suppressed.write().clear();
         self.suppressed_deletes.write().clear();
         self.live_delete_tags.write().clear();
         *self.scan_report.lock() = None;
+        self.clear_all_synced_hashes();
+        self.rescan_requested.store(false, Ordering::SeqCst);
     }
 
     /// Merge remote ledger entries and persist. Live records (`alive`) are
     /// applied before tombstones, so a stale tombstone is never kept over a
     /// newer live action. Returns the number of DTOs received.
     pub fn merge_ledger(&self, dtos: Vec<TombstoneDto>) -> usize {
+        if self.ledger_error.read().is_some() {
+            log::warn!("ledger: merge skipped — sync suspended by ledger load error");
+            return 0;
+        }
         let n = dtos.len();
         if n == 0 {
             return 0;
@@ -1262,14 +1626,22 @@ impl SyncEngine {
         let mut alive: Vec<(PathBuf, u64)> = Vec::with_capacity(n);
         let mut remote: HashMap<PathBuf, Tombstone> = HashMap::with_capacity(n);
         for d in dtos {
+            // Incoming ledger stamps get the same future-skew clamp as live
+            // actions so a far-future tombstone cannot outlive/bury real edits.
+            let stamp = crate::common::clamp_future_stamp(
+                d.deleted_at_ms,
+                "peer",
+                if d.alive { "ledger alive" } else { "ledger tombstone" },
+                "filesync ledger",
+            );
             if d.alive {
-                alive.push((d.path, d.deleted_at_ms));
+                alive.push((d.path, stamp));
             } else {
                 remote.insert(
                     d.path.clone(),
                     Tombstone::new(
                         d.path,
-                        d.deleted_at_ms,
+                        stamp,
                         d.deleter_node,
                         d.prev_hash,
                         d.prev_mtime_ms,
@@ -1369,6 +1741,10 @@ impl SyncEngine {
     /// Drop tombstones and live records older than the 90-day TTL. Persists
     /// only when at least one entry was pruned. Returns the number removed.
     pub fn prune_ledger(&self) -> usize {
+        if self.ledger_error.read().is_some() {
+            log::warn!("ledger: prune skipped — sync suspended by ledger load error");
+            return 0;
+        }
         let pruned = self.ledger.write().prune(now_ms(), DELETION_LEDGER_TTL_MS);
         if pruned > 0 {
             self.ledger_dirty.store(true, Ordering::SeqCst);
@@ -1406,6 +1782,16 @@ impl SyncEngine {
             .cloned()
     }
 
+    /// True when the ledger already has a covering tombstone stamped at or
+    /// after `stamp` (an echo/retry of an already-applied delete).
+    pub fn has_tombstone_at_least(&self, path: &Path, stamp: u64) -> bool {
+        self.ledger
+            .read()
+            .covering_tombstone(path)
+            .map(|t| t.deleted_at_ms >= stamp)
+            .unwrap_or(false)
+    }
+
     /// Stage a tombstone for a user delete captured in the journal. The
     /// manifest supplies the previous content info. Persist with
     /// [`SyncEngine::flush_ledger`].
@@ -1427,6 +1813,9 @@ impl SyncEngine {
     /// Stage a live-action record for a journalled create/modify/rename
     /// target. Persist with [`SyncEngine::flush_ledger`].
     pub fn stage_live_action(&self, path: &Path, action_ms: u64) {
+        if self.ledger_error.read().is_some() {
+            return;
+        }
         if self.ledger.read().alive_record_needed(path, action_ms) {
             self.ledger_mut(|l| l.record_alive(path, action_ms));
         }
@@ -1447,12 +1836,13 @@ impl SyncEngine {
         let chunk_size = (paths.len() + READ_THREADS - 1) / READ_THREADS;
         let (msg_tx, msg_rx) = bounded::<Message>(PIPELINE_DEPTH);
 
-        thread::scope(|s| -> std::io::Result<()> {
+        let result = thread::scope(|s| -> std::io::Result<Vec<(PathBuf, [u8; 32])>> {
             for slice in paths.chunks(chunk_size) {
                 let tx = msg_tx.clone();
                 s.spawn(move || {
                     let stamp = |rel: &Path, mtime: u64| self.wire_action_stamp(rel, mtime);
-                    bundler::stream_messages(&self.root, slice, &tx, None, &stamp);
+                    let base = |rel: &Path| self.synced_hash(rel);
+                    bundler::stream_messages(&self.root, slice, &tx, None, &stamp, &base);
                 });
             }
             drop(msg_tx);
@@ -1461,16 +1851,34 @@ impl SyncEngine {
             // the bounded queue and pumps `heartbeat_maintenance` under
             // backpressure, and the periodic check below surfaces a truly
             // dead peer (suppressed while send progress is recent).
+            let mut synced: Vec<(PathBuf, [u8; 32])> = Vec::new();
             let mut n = 0usize;
             for msg in msg_rx {
                 conn.send_with_heartbeat(&msg)?;
+                match &msg {
+                    Message::Bundle(b) => {
+                        for fd in &b.files {
+                            if !fd.metadata.is_dir {
+                                synced.push((fd.metadata.rel_path.clone(), fd.metadata.hash));
+                            }
+                        }
+                    }
+                    Message::LargeFileStart { metadata, .. } => {
+                        synced.push((metadata.rel_path.clone(), metadata.hash));
+                    }
+                    _ => {}
+                }
                 n += 1;
                 if n % 100 == 0 {
                     conn.heartbeat_maintenance()?;
                 }
             }
-            Ok(())
-        })
+            Ok(synced)
+        });
+        if let Ok(ref synced) = result {
+            self.note_synced_batch(synced.clone());
+        }
+        result.map(|_| ())
     }
 
     pub fn create_bundles(&self, paths: &[PathBuf]) -> Vec<FileBundle> {
@@ -1486,7 +1894,9 @@ impl SyncEngine {
         thread::spawn(move || {
             let stamp_engine = engine.clone();
             let stamp = move |rel: &Path, mtime: u64| stamp_engine.wire_action_stamp(rel, mtime);
-            bundler::stream_messages(&root, &paths, &tx, Some(engine), &stamp)
+            let base_engine = engine.clone();
+            let base = move |rel: &Path| base_engine.synced_hash(rel);
+            bundler::stream_messages(&root, &paths, &tx, Some(engine), &stamp, &base)
         });
         rx.into_iter()
             .filter_map(|m| {
@@ -1505,27 +1915,38 @@ impl SyncEngine {
         rel_path: &Path,
         rp: &RelPath,
         incoming_hash: &[u8; 32],
+        base_hash: Option<[u8; 32]>,
     ) -> Option<[u8; 32]> {
         let manifest_hash = self.manifest.read().files.get(rel_path).map(|m| m.hash)?;
         if incoming_hash == &manifest_hash {
             return None;
         }
-        let on_disk_hash = hash_file_safe(safe, rp)?;
-        if on_disk_hash == manifest_hash {
-            return None;
+        let base_is_stale = matches!(
+            base_hash,
+            Some(base) if base != manifest_hash && base != *incoming_hash
+        );
+        let on_disk_hash = if base_is_stale {
+            None
+        } else {
+            hash_file_safe(safe, rp)
+        };
+        if conflict_needed(manifest_hash, *incoming_hash, base_hash, on_disk_hash) {
+            Some(manifest_hash)
+        } else {
+            None
         }
-        if &on_disk_hash == incoming_hash {
-            return None;
-        }
-        Some(manifest_hash)
     }
 
     pub fn apply_bundle(&self, bundle: &FileBundle) -> std::io::Result<ApplyResult> {
+        if let Some(e) = self.suspended_io_error() {
+            return Err(e);
+        }
         let safe = SafeRoot::open(&self.root)?;
         let mut written = Vec::new();
         let mut result = ApplyResult::default();
         let mut dir_mtimes: Vec<(RelPath, u64)> = Vec::new();
         let exclusions = self.exclusions_snapshot();
+        let mut synced_updates: Vec<(PathBuf, [u8; 32])> = Vec::new();
 
         let outcome = self.apply_bundle_files(
             &safe,
@@ -1534,7 +1955,9 @@ impl SyncEngine {
             &mut result,
             &mut dir_mtimes,
             &exclusions,
+            &mut synced_updates,
         );
+        self.note_synced_batch(synced_updates);
 
         // Even on a partial failure: persist admitted ledger records, stamp
         // the directories of entries that already landed, and schedule the
@@ -1568,6 +1991,7 @@ impl SyncEngine {
         result: &mut ApplyResult,
         dir_mtimes: &mut Vec<(RelPath, u64)>,
         exclusions: &Exclusions,
+        synced_updates: &mut Vec<(PathBuf, [u8; 32])>,
     ) -> std::io::Result<()> {
         for fd in &bundle.files {
             let Some(rp) = engine_rel(&fd.metadata.rel_path) else {
@@ -1637,9 +2061,13 @@ impl SyncEngine {
                 }
             }
             if !fd.metadata.is_dir && !read_only {
-                if let Some(_ancestor_hash) =
-                    self.detect_conflict(safe, &fd.metadata.rel_path, &rp, &fd.metadata.hash)
-                {
+                if let Some(_ancestor_hash) = self.detect_conflict(
+                    safe,
+                    &fd.metadata.rel_path,
+                    &rp,
+                    &fd.metadata.hash,
+                    fd.base_hash,
+                ) {
                     let unix_secs = SystemTime::now()
                         .duration_since(SystemTime::UNIX_EPOCH)
                         .unwrap_or_default()
@@ -1708,6 +2136,9 @@ impl SyncEngine {
                 .write()
                 .files
                 .insert(fd.metadata.rel_path.clone(), fd.metadata.clone());
+            if !fd.metadata.is_dir {
+                synced_updates.push((fd.metadata.rel_path.clone(), fd.metadata.hash));
+            }
             result.written += 1;
         }
         Ok(())
@@ -1728,6 +2159,20 @@ impl SyncEngine {
         total_chunks: u32,
         action_ms: Option<u64>,
     ) -> std::io::Result<()> {
+        self.begin_large_file_with_action_and_base(metadata, total_chunks, action_ms, None)
+    }
+
+    /// Large-file begin carrying the sender's `base_hash` (PROTOCOL_VERSION 12).
+    pub fn begin_large_file_with_action_and_base(
+        &self,
+        metadata: FileMetadata,
+        total_chunks: u32,
+        action_ms: Option<u64>,
+        base_hash: Option<[u8; 32]>,
+    ) -> std::io::Result<()> {
+        if let Some(e) = self.suspended_io_error() {
+            return Err(e);
+        }
         let Some(rp) = engine_rel(&metadata.rel_path) else {
             warn!("rejected unsafe large-file path: {:?}", metadata.rel_path);
             return Ok(());
@@ -1738,6 +2183,47 @@ impl SyncEngine {
                 metadata.rel_path
             );
             return Ok(());
+        }
+        // Validate untrusted transfer geometry BEFORE touching the disk or
+        // allocating per-chunk bookkeeping.
+        if metadata.size > MAX_LARGE_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "large file {:?} size {} B exceeds MAX_LARGE_FILE_BYTES {} B",
+                    metadata.rel_path, metadata.size, MAX_LARGE_FILE_BYTES
+                ),
+            ));
+        }
+        let expected_chunks = metadata
+            .size
+            .div_ceil(FILE_CHUNK_SIZE as u64);
+        if total_chunks as u64 != expected_chunks {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "large file {:?} total_chunks {} does not match size {} B (expected {})",
+                    metadata.rel_path, total_chunks, metadata.size, expected_chunks
+                ),
+            ));
+        }
+        let available = crate::common::available_disk_space(&self.root).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!(
+                    "large file {:?}: cannot determine free disk space: {e}",
+                    metadata.rel_path
+                ),
+            )
+        })?;
+        if available < metadata.size {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!(
+                    "insufficient disk space for large file {:?}: {} B available, {} B required",
+                    metadata.rel_path, available, metadata.size
+                ),
+            ));
         }
         let safe = SafeRoot::open(&self.root)?;
 
@@ -1803,12 +2289,15 @@ impl SyncEngine {
                 tmp_path: tmp_rel,
                 total_chunks,
                 // Chunk indices are 0..total_chunks; exact final size.
-                received: HashSet::with_capacity(total_chunks as usize),
+                // Bounded/new after validation: never trust the count for a
+                // large up-front allocation.
+                received: HashSet::new(),
                 expected_hash: metadata.hash,
                 dst: rp,
                 file_size: metadata.size,
                 modified_ms: metadata.modified_ms,
                 action_ms,
+                base_hash,
                 final_hash_pending: None,
             },
         );
@@ -1836,7 +2325,35 @@ impl SyncEngine {
             }
         };
 
+        if chunk_index >= asm.total_chunks {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "large file chunk_index {chunk_index} out of range (total_chunks={})",
+                    asm.total_chunks
+                ),
+            ));
+        }
+        if data.len() > FILE_CHUNK_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "large file chunk {chunk_index} is {} B, exceeds FILE_CHUNK_SIZE {FILE_CHUNK_SIZE} B",
+                    data.len()
+                ),
+            ));
+        }
         let offset = chunk_index as u64 * FILE_CHUNK_SIZE as u64;
+        let end = offset.saturating_add(data.len() as u64);
+        if offset >= asm.file_size || end > asm.file_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "large file chunk_index {chunk_index} (offset {offset}..{end}) exceeds declared size {} B",
+                    asm.file_size
+                ),
+            ));
+        }
         let safe = SafeRoot::open(&self.root)?;
         let mut f = safe.open_write_existing(&asm.tmp_path)?;
         f.seek(SeekFrom::Start(offset))?;
@@ -1890,6 +2407,9 @@ impl SyncEngine {
         path: &PathBuf,
         final_hash: [u8; 32],
     ) -> std::io::Result<FinishResult> {
+        if let Some(e) = self.suspended_io_error() {
+            return Err(e);
+        }
         if self.is_excluded(path) {
             log::debug!("commit_large_file: skipping excluded path {path:?}");
             self.abort_large_file(path);
@@ -1989,50 +2509,44 @@ impl SyncEngine {
             if !self.policy.read().can_write(path) {
                 None
             } else if let Some(manifest_hash) = manifest_hash {
-                if final_hash != manifest_hash {
-                    if let Some(on_disk_hash) = hash_file_safe(&safe, &asm.dst) {
-                        if on_disk_hash != manifest_hash && on_disk_hash != final_hash {
-                            let unix_secs = SystemTime::now()
-                                .duration_since(SystemTime::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs();
-                            let conflict_rel = conflict_copy_name(path, &self.node_id, unix_secs);
-                            match engine_rel(&conflict_rel) {
-                                Some(conflict_rp) => {
-                                    if let Some(p) = conflict_rp.parent() {
-                                        let _ = safe.create_dir_all(&p);
-                                    }
-                                    match safe.read(&asm.dst).and_then(|bytes| {
-                                        safe.write_atomic(&conflict_rp, &bytes)
-                                    }) {
-                                        Ok(_) => {
-                                            log::info!(
-                                                "conflict: large file {:?} diverged; \
-                                                local copy saved as {:?}",
-                                                path,
-                                                conflict_rel
-                                            );
-                                            Some(ConflictInfo {
-                                                original_path: path.clone(),
-                                                conflict_copy_path: conflict_rel,
-                                            })
-                                        }
-                                        Err(e) => {
-                                            warn!(
-                                                "conflict copy failed for large file {:?}: {e}",
-                                                path
-                                            );
-                                            None
-                                        }
-                                    }
-                                }
-                                None => None,
+                let on_disk_hash = hash_file_safe(&safe, &asm.dst);
+                if conflict_needed(manifest_hash, final_hash, asm.base_hash, on_disk_hash) {
+                    let unix_secs = SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let conflict_rel = conflict_copy_name(path, &self.node_id, unix_secs);
+                    match engine_rel(&conflict_rel) {
+                        Some(conflict_rp) => {
+                            if let Some(p) = conflict_rp.parent() {
+                                let _ = safe.create_dir_all(&p);
                             }
-                        } else {
-                            None
+                            match safe
+                                .read(&asm.dst)
+                                .and_then(|bytes| safe.write_atomic(&conflict_rp, &bytes))
+                            {
+                                Ok(_) => {
+                                    log::info!(
+                                        "conflict: large file {:?} diverged; \
+                                        local copy saved as {:?}",
+                                        path,
+                                        conflict_rel
+                                    );
+                                    Some(ConflictInfo {
+                                        original_path: path.clone(),
+                                        conflict_copy_path: conflict_rel,
+                                    })
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "conflict copy failed for large file {:?}: {e}",
+                                        path
+                                    );
+                                    None
+                                }
+                            }
                         }
-                    } else {
-                        None
+                        None => None,
                     }
                 } else {
                     None
@@ -2067,6 +2581,7 @@ impl SyncEngine {
             is_dir: false,
         };
         self.manifest.write().files.insert(path.clone(), file_meta);
+        self.note_synced(path, final_hash);
 
         if let Some(ci) = conflict {
             Ok(FinishResult::CommittedWithConflict(ci))
@@ -2141,6 +2656,9 @@ impl SyncEngine {
         action_ms: u64,
         deleter: &str,
     ) -> std::io::Result<()> {
+        if let Some(e) = self.suspended_io_error() {
+            return Err(e);
+        }
         if self.is_excluded(from) || self.is_excluded(to) {
             log::debug!("apply_rename: skipping excluded endpoint: {from:?} → {to:?}");
             return Ok(());
@@ -2163,6 +2681,7 @@ impl SyncEngine {
             warn!("apply_rename: ignoring {from:?} -> {to:?}: path contains a symlink");
             return Ok(());
         }
+        self.clear_synced_prefixes(&[from.clone(), to.clone()]);
 
         if let Some(tomb_path) = self.veto_for(to, Some(action_ms), 0) {
             log::warn!(
@@ -2321,6 +2840,9 @@ impl SyncEngine {
         deleted_at_ms: u64,
         deleter: &str,
     ) -> std::io::Result<usize> {
+        if let Some(e) = self.suspended_io_error() {
+            return Err(e);
+        }
         let safe = SafeRoot::open(&self.root)?;
         let mut removed = Vec::with_capacity(paths.len() * 2);
         let mut count = 0usize;
@@ -2358,6 +2880,7 @@ impl SyncEngine {
 
         removed.sort();
         removed.dedup();
+        self.clear_synced_prefixes(paths);
         self.schedule_unsuppress_deletes(removed);
         outcome.map(|()| count)
     }

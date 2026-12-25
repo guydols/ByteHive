@@ -6,7 +6,7 @@ use bytehive_core::error::CoreError;
 use bytehive_core::http::ApiServerHandle;
 use bytehive_core::users::{UserEntry, UserStore};
 use bytehive_core::{
-    ApiServer, AppRegistry, Auth, MessageBus, ShareStore,
+    ApiServer, AppRegistry, MessageBus, ShareStore,
 };
 use serde_json::{json, Value};
 use std::net::TcpListener;
@@ -66,8 +66,6 @@ const INITIAL_CONFIG: &str = r#"# top-level comment
 [framework]
 # framework comment
 http_addr = "127.0.0.1:9000"
-http_token = "existing-token"
-web_root = ""
 log_level = "info"
 
 # keep this app section
@@ -89,6 +87,7 @@ fn start_harness(initial_config: &str) -> Harness {
             username: "bob".into(),
             password_hash: UserStore::hash_password("bobpass123"),
             display_name: "Bob".into(),
+            id: String::new(),
         })
         .unwrap();
     users.add_member_to_group("user", "bob").unwrap();
@@ -156,10 +155,8 @@ fn start_harness(initial_config: &str) -> Harness {
         addr.clone(),
         registry,
         bus,
-        Arc::new(Auth::new("secret")),
         users,
         shares,
-        "",
     );
     let handle = server.start_with_listener_shutdown(listener).unwrap();
     Harness {
@@ -314,9 +311,7 @@ async fn framework_config_is_admin_only() {
         .header("cookie", &bob_cookie)
         .json(&json!({
             "http_addr": "0.0.0.0:9001",
-            "web_root": "",
-            "log_level": "info",
-            "http_token": null
+            "log_level": "info"
         }))
         .send()
         .await
@@ -329,7 +324,7 @@ async fn framework_config_is_admin_only() {
 }
 
 #[tokio::test]
-async fn framework_get_hides_token_and_reports_token_set() {
+async fn framework_get_returns_only_addr_and_log_level() {
     let h = start_harness(INITIAL_CONFIG);
     let c = h.client();
     let admin_cookie = login(&c, &h, "admin", "adminpass123").await;
@@ -342,30 +337,28 @@ async fn framework_get_hides_token_and_reports_token_set() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     let raw = resp.text().await.unwrap();
-    assert!(!raw.contains("existing-token"), "token leaked: {raw}");
     let body: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(body["config"]["http_addr"], "127.0.0.1:9000");
-    assert_eq!(body["config"]["web_root"], "");
     assert_eq!(body["config"]["log_level"], "info");
-    assert_eq!(body["config"]["http_token_set"], true);
+    assert!(body["config"].get("web_root").is_none(), "body={body}");
     assert!(body["config"].get("http_token").is_none());
+    assert!(body["config"].get("http_token_set").is_none());
 }
 
 #[tokio::test]
-async fn framework_put_saves_values_preserves_comments_and_token_semantics() {
+async fn framework_put_saves_values_preserves_comments_and_drops_legacy_token() {
     let h = start_harness(INITIAL_CONFIG);
     let c = h.client();
     let admin_cookie = login(&c, &h, "admin", "adminpass123").await;
 
-    // 1. token: null preserves existing token; whitespace trimmed.
+    // Whitespace is trimmed; legacy http_token input is ignored.
     let resp = c
         .put(h.url("/api/core/framework/config"))
         .header("cookie", &admin_cookie)
         .json(&json!({
             "http_addr": " 0.0.0.0:9100 ",
-            "web_root": " /srv/web ",
             "log_level": " debug ",
-            "http_token": null
+            "http_token": "ignored-token"
         }))
         .send()
         .await
@@ -385,11 +378,10 @@ async fn framework_put_saves_values_preserves_comments_and_token_semantics() {
     ] {
         assert!(raw.contains(keep), "lost {keep:?} in:\n{raw}");
     }
+    assert!(!raw.contains("http_token"), "legacy token persisted in:\n{raw}");
     let parsed = FrameworkConfig::from_toml(&raw).unwrap();
     assert_eq!(parsed.framework.http_addr, "0.0.0.0:9100");
-    assert_eq!(parsed.framework.web_root, "/srv/web");
     assert_eq!(parsed.framework.log_level, "debug");
-    assert_eq!(parsed.framework.http_token, "existing-token");
     assert_eq!(parsed.apps["mock"]["theme"].as_str(), Some("dark"));
 
     let resp = c
@@ -400,74 +392,7 @@ async fn framework_put_saves_values_preserves_comments_and_token_semantics() {
         .unwrap();
     let body = json_body(resp).await;
     assert_eq!(body["config"]["http_addr"], "0.0.0.0:9100");
-    assert_eq!(body["config"]["web_root"], "/srv/web");
     assert_eq!(body["config"]["log_level"], "debug");
-    assert_eq!(body["config"]["http_token_set"], true);
-
-    // 2. token omitted preserves existing token.
-    let resp = c
-        .put(h.url("/api/core/framework/config"))
-        .header("cookie", &admin_cookie)
-        .json(&json!({
-            "http_addr": "0.0.0.0:9100",
-            "web_root": "/srv/web",
-            "log_level": "debug"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let raw = std::fs::read_to_string(&h.config_path).unwrap();
-    let parsed = FrameworkConfig::from_toml(&raw).unwrap();
-    assert_eq!(parsed.framework.http_token, "existing-token");
-
-    // 3. token string sets a new token.
-    let resp = c
-        .put(h.url("/api/core/framework/config"))
-        .header("cookie", &admin_cookie)
-        .json(&json!({
-            "http_addr": "0.0.0.0:9100",
-            "web_root": "",
-            "log_level": "warn",
-            "http_token": "new-token"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let raw = std::fs::read_to_string(&h.config_path).unwrap();
-    let parsed = FrameworkConfig::from_toml(&raw).unwrap();
-    assert_eq!(parsed.framework.http_token, "new-token");
-    assert_eq!(parsed.framework.log_level, "warn");
-    assert!(raw.contains("# top-level comment"));
-    assert!(raw.contains("[apps.mock]"));
-
-    // 4. empty string clears the token.
-    let resp = c
-        .put(h.url("/api/core/framework/config"))
-        .header("cookie", &admin_cookie)
-        .json(&json!({
-            "http_addr": "0.0.0.0:9100",
-            "web_root": "",
-            "log_level": "warn",
-            "http_token": ""
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let raw = std::fs::read_to_string(&h.config_path).unwrap();
-    let parsed = FrameworkConfig::from_toml(&raw).unwrap();
-    assert_eq!(parsed.framework.http_token, "");
-
-    let resp = c
-        .get(h.url("/api/core/framework/config"))
-        .header("cookie", &admin_cookie)
-        .send()
-        .await
-        .unwrap();
-    let body = json_body(resp).await;
-    assert_eq!(body["config"]["http_token_set"], false);
 }
 
 #[tokio::test]
@@ -478,17 +403,15 @@ async fn framework_put_rejects_invalid_values_without_modifying_config() {
     let before = std::fs::read_to_string(&h.config_path).unwrap();
 
     let invalid_bodies = [
-        json!({"http_addr": "not-a-host-port", "web_root": "", "log_level": "info", "http_token": null}),
-        json!({"http_addr": "127.0.0.1:0", "web_root": "", "log_level": "info", "http_token": null}),
-        json!({"http_addr": "127.0.0.1:70000", "web_root": "", "log_level": "info", "http_token": null}),
-        json!({"http_addr": ":9000", "web_root": "", "log_level": "info", "http_token": null}),
-        json!({"http_addr": "bad host:9000", "web_root": "", "log_level": "info", "http_token": null}),
-        json!({"http_addr": "http://host:9000", "web_root": "", "log_level": "info", "http_token": null}),
-        json!({"http_addr": "[::1:9000", "web_root": "", "log_level": "info", "http_token": null}),
-        json!({"http_addr": "127.0.0.1:9000", "web_root": "", "log_level": "verbose", "http_token": null}),
-        json!({"http_addr": "127.0.0.1:9000", "web_root": "", "log_level": "INFO", "http_token": null}),
-        json!({"http_addr": "127.0.0.1:9000", "web_root": "/srv/\nbad", "log_level": "info", "http_token": null}),
-        json!({"http_addr": "127.0.0.1:9000", "web_root": "", "log_level": "info", "http_token": "bad\ntoken"}),
+        json!({"http_addr": "not-a-host-port", "log_level": "info"}),
+        json!({"http_addr": "127.0.0.1:0", "log_level": "info"}),
+        json!({"http_addr": "127.0.0.1:70000", "log_level": "info"}),
+        json!({"http_addr": ":9000", "log_level": "info"}),
+        json!({"http_addr": "bad host:9000", "log_level": "info"}),
+        json!({"http_addr": "http://host:9000", "log_level": "info"}),
+        json!({"http_addr": "[::1:9000", "log_level": "info"}),
+        json!({"http_addr": "127.0.0.1:9000", "log_level": "verbose"}),
+        json!({"http_addr": "127.0.0.1:9000", "log_level": "INFO"}),
     ];
 
     for body in invalid_bodies {
@@ -516,9 +439,7 @@ async fn framework_put_rejects_invalid_values_without_modifying_config() {
             .header("cookie", &admin_cookie)
             .json(&json!({
                 "http_addr": addr,
-                "web_root": "",
-                "log_level": "info",
-                "http_token": null
+                "log_level": "info"
             }))
             .send()
             .await
@@ -531,8 +452,6 @@ async fn framework_put_rejects_invalid_values_without_modifying_config() {
 fn framework_section_validation_helpers() {
     let valid = FrameworkSection {
         http_addr: "0.0.0.0:9000".into(),
-        http_token: "secret".into(),
-        web_root: "".into(),
         log_level: "info".into(),
     };
     assert!(valid.validate().is_ok());
@@ -550,6 +469,8 @@ fn framework_section_validation_helpers() {
     assert!(bad.validate().is_err());
 
     let mut bad = valid;
-    bad.http_token = "line\nbreak".into();
+    bad.log_level = "trace".into();
+    assert!(bad.validate().is_ok());
+    bad.http_addr = "".into();
     assert!(bad.validate().is_err());
 }

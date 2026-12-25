@@ -12,7 +12,9 @@ use crate::protocol::*;
 use crate::quarantine;
 use crate::sync_engine::{ConflictInfo, ScanTripwireReport, SyncEngine};
 use crate::timestamp_id;
-use crate::transport::{is_heartbeat_timeout, Connection, HEARTBEAT_POLL_SECS};
+use crate::transport::{
+    is_heartbeat_timeout, Connection, HANDSHAKE_TIMEOUT_SECS, HEARTBEAT_POLL_SECS,
+};
 use crate::tripwire::{self, HoldOrigin};
 
 use bytehive_core::shares::Role;
@@ -23,7 +25,7 @@ use parking_lot::{Condvar, Mutex};
 
 use std::collections::HashMap;
 use std::io;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -119,12 +121,29 @@ impl Default for RunTiming {
 /// A client-side tripwire hold (client-rescan origin).
 #[derive(Debug, Clone)]
 pub struct ClientHold {
-    pub hold_id: String,
+    /// Deterministic client correlation hash (`blake3(share + sorted paths)`)
+    /// sent in `TripwireReport` for dedup/re-report matching.
+    pub client_ref: String,
+    /// Server-generated incident id learned from `TripwireReportAck`. `None`
+    /// until the first accepted report/reconnect.
+    pub server_hold_id: Option<String>,
     pub paths: Vec<PathBuf>,
     pub count: u64,
     /// Pre-scan manifest entries for the held paths (sent in place of the
     /// deleted paths so the server does not re-send them before resolution).
     pub old_entries: Vec<(PathBuf, FileMetadata)>,
+}
+
+impl ClientHold {
+    pub fn status_hold_id(&self) -> String {
+        self.server_hold_id
+            .clone()
+            .unwrap_or_else(|| self.client_ref.clone())
+    }
+
+    pub fn matches_server_id(&self, hold_id: &str) -> bool {
+        self.server_hold_id.as_deref() == Some(hold_id) || self.client_ref == hold_id
+    }
 }
 
 #[derive(Debug, Default)]
@@ -423,6 +442,12 @@ impl Client {
                             "filesync: awaiting admin approval — will retry in {APPROVAL_POLL_SECS} s"
                         );
                         wait = Some(Duration::from_secs(APPROVAL_POLL_SECS));
+                    } else if msg.contains("resync_required") {
+                        error!("filesync: {msg}");
+                        info!(
+                            "filesync: resync requires admin approval — retrying in 300 s"
+                        );
+                        wait = Some(Duration::from_secs(300));
                     } else if msg.contains("client_rejected") {
                         error!(
                             "filesync: this client has been rejected by the server administrator"
@@ -679,7 +704,8 @@ impl Client {
             let now = crate::ledger::now_ms();
             for p in &newly_writable {
                 self.engine.stage_live_action(p, now);
-                if let Err(e) = self.engine.journal().upsert(p.clone(), now) {
+                let base = self.engine.current_base_hash(p);
+                if let Err(e) = self.engine.journal().upsert(p.clone(), now, base) {
                     warn!("filesync: journal re-granted path {p:?}: {e}");
                 }
             }
@@ -757,7 +783,7 @@ impl Client {
         let mut paths = report.deleted_paths.clone();
         paths.sort();
         paths.dedup();
-        let hold_id = tripwire::hold_id(share_id, HoldOrigin::ClientRescan, &paths);
+        let client_ref = tripwire::client_ref(share_id, &paths);
         let mut entries: Vec<(PathBuf, Option<String>, Option<u64>)> = report
             .removed_entries
             .iter()
@@ -774,33 +800,38 @@ impl Client {
             self.engine.node_id(),
             TombstoneOrigin::Held,
         );
-        let hold = ClientHold {
-            hold_id: hold_id.clone(),
+        let mut hold = ClientHold {
+            client_ref: client_ref.clone(),
+            server_hold_id: None,
             paths: paths.clone(),
             count: paths.len() as u64,
             old_entries: report.removed_entries.clone(),
         };
         {
             let mut t = self.tripwire.lock();
-            // Replace any previous hold with the same id, else push.
-            if let Some(existing) = t.holds.iter_mut().find(|h| h.hold_id == hold_id) {
+            // Replace any previous hold with the same client_ref, else push.
+            if let Some(existing) = t.holds.iter_mut().find(|h| h.client_ref == client_ref) {
+                let prev_server = existing.server_hold_id.clone();
                 *existing = hold.clone();
+                existing.server_hold_id = prev_server;
+                hold = existing.clone();
             } else {
                 t.holds.push(hold.clone());
             }
         }
+        let status_hold_id = hold.status_hold_id();
         {
             let mut s = self.status.write();
             s.held_paths.extend(paths.iter().cloned());
             s.held_paths.sort();
             s.held_paths.dedup();
             s.status = ClientShareStatus::WaitingAdmin {
-                hold_id: hold_id.clone(),
+                hold_id: status_hold_id.clone(),
                 count: hold.count,
             };
         }
         info!(
-            "filesync: client-rescan tripwire held {} delete(s) on share {share_id} (hold {hold_id}) — waiting for admin",
+            "filesync: client-rescan tripwire held {} delete(s) on share {share_id} (client_ref {client_ref}) — waiting for admin",
             hold.count
         );
         Some(hold)
@@ -816,9 +847,9 @@ impl Client {
         let mut paths: Vec<PathBuf> = infos.iter().map(|(p, _, _)| p.clone()).collect();
         paths.sort();
         paths.dedup();
-        let hold_id = tripwire::hold_id(share_id, HoldOrigin::ClientRescan, &paths);
+        let client_ref = tripwire::client_ref(share_id, &paths);
         let mut state = self.tripwire.lock();
-        if state.holds.iter().any(|h| h.hold_id == hold_id) {
+        if state.holds.iter().any(|h| h.client_ref == client_ref) {
             return;
         }
         let old_entries: Vec<(PathBuf, FileMetadata)> = infos
@@ -856,7 +887,8 @@ impl Client {
             })
             .collect();
         state.holds.push(ClientHold {
-            hold_id: hold_id.clone(),
+            client_ref: client_ref.clone(),
+            server_hold_id: None,
             paths: paths.clone(),
             count: paths.len() as u64,
             old_entries,
@@ -867,7 +899,7 @@ impl Client {
         s.held_paths.sort();
         s.held_paths.dedup();
         s.status = ClientShareStatus::WaitingAdmin {
-            hold_id,
+            hold_id: client_ref,
             count: s.held_paths.len() as u64,
         };
     }
@@ -878,13 +910,19 @@ impl Client {
             state
                 .holds
                 .iter()
-                .map(|h| (h.hold_id.clone(), h.count, tripwire::sample_of(&h.paths)))
+                .map(|h| {
+                    (
+                        h.client_ref.clone(),
+                        h.count,
+                        tripwire::sample_of(&h.paths),
+                    )
+                })
                 .collect()
         };
-        for (hold_id, count, sample) in reports {
-            debug!("filesync: sending TripwireReport hold={hold_id} count={count}");
+        for (client_ref, count, sample) in reports {
+            debug!("filesync: sending TripwireReport client_ref={client_ref} count={count}");
             conn.send(&Message::TripwireReport {
-                hold_id,
+                client_ref,
                 count,
                 sample,
             })?;
@@ -911,92 +949,16 @@ impl Client {
         paths: Vec<PathBuf>,
         done: bool,
     ) {
-        let known = {
-            let state = self.tripwire.lock();
-            state.holds.iter().any(|h| h.hold_id == hold_id)
-                || state
-                    .waiting_inbound_hold
-                    .as_ref()
-                    .map(|(h, _)| h == hold_id)
-                    .unwrap_or(false)
-                || state.pending_discard.contains_key(hold_id)
-        };
-        if !known {
-            return;
-        }
-        if discard {
-            let done_paths = {
-                let mut state = self.tripwire.lock();
-                let entry = state
-                    .pending_discard
-                    .entry(hold_id.to_string())
-                    .or_default();
-                entry.extend(paths);
-                if done {
-                    state.pending_discard.remove(hold_id)
-                } else {
-                    None
-                }
-            };
-            let Some(mut forget) = done_paths else {
-                return;
-            };
-            {
-                let mut state = self.tripwire.lock();
-                if let Some(pos) = state.holds.iter().position(|h| h.hold_id == hold_id) {
-                    let h = state.holds.remove(pos);
-                    forget.extend(h.paths);
-                }
-            }
-            forget.sort();
-            forget.dedup();
-            if !forget.is_empty() {
-                self.engine.forget_ledger_paths(&forget);
-                let _ = self.engine.journal().forget_paths(&forget);
-            }
-            {
-                let mut s = self.status.write();
-                s.held_paths.retain(|p| !forget.iter().any(|f| p == f || p.starts_with(f)));
-                if matches!(&s.status, ClientShareStatus::WaitingAdmin { hold_id: h, .. } if h == hold_id) {
-                    s.status = ClientShareStatus::Online;
-                }
-            }
-            info!(
-                "filesync: tripwire {hold_id} discarded — forgot {} path(s), re-downloading server copies",
-                forget.len()
-            );
-            conn.shutdown();
-        } else {
-            let paths = {
-                let mut state = self.tripwire.lock();
-                if state
-                    .waiting_inbound_hold
-                    .as_ref()
-                    .map(|(h, _)| h == hold_id)
-                    .unwrap_or(false)
-                {
-                    state.waiting_inbound_hold = None;
-                }
-                state
-                    .holds
-                    .iter()
-                    .position(|h| h.hold_id == hold_id)
-                    .map(|pos| state.holds.remove(pos).paths)
-            };
-            if let Some(paths) = paths {
-                self.engine
-                    .set_tombstone_origin(&paths, TombstoneOrigin::Other);
-            }
-            {
-                let mut s = self.status.write();
-                if matches!(&s.status, ClientShareStatus::WaitingAdmin { hold_id: h, .. } if h == hold_id) {
-                    s.status = ClientShareStatus::Online;
-                }
-                s.held_paths.clear();
-            }
-            info!("filesync: tripwire {hold_id} confirmed — releasing held deletes");
-            conn.shutdown();
-        }
+        apply_server_resolved(
+            &self.engine,
+            &self.tripwire,
+            &self.status,
+            conn,
+            hold_id,
+            discard,
+            paths,
+            done,
+        );
     }
 
     pub fn session(&self) -> io::Result<()> {
@@ -1055,8 +1017,11 @@ impl Client {
                     });
                     return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
                 }
-                // Approved — clear the awaiting flag.
+                // Approved — clear the awaiting flag. Pre-approval limits stay
+                // in force until this Hello success; now raise them before
+                // ShareBind/ShareBound/LedgerExchange can race a large frame.
                 self.awaiting_approval.store(false, Ordering::SeqCst);
+                conn.set_default_limits();
                 if let Some(ref gs) = self.gui_state {
                     let mut s = gs.write();
                     s.status = ConnectionStatus::InitialSync;
@@ -1085,6 +1050,24 @@ impl Client {
             }
             Message::Rejected { code, reason } => {
                 self.awaiting_approval.store(false, Ordering::SeqCst);
+                if code == RejectCode::ResyncRequired {
+                    let detail = format!("Resync requires admin approval: {reason}");
+                    if let Some(ref gs) = self.gui_state {
+                        gs.write().status = ConnectionStatus::Error(detail.clone());
+                    }
+                    {
+                        let mut s = self.status.write();
+                        s.status = ClientShareStatus::Offline(
+                            "Resync requires admin approval".into(),
+                        );
+                        s.last_error = Some(detail.clone());
+                    }
+                    error!("filesync: connection rejected by server ({code}): {detail}");
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("resync_required: {detail}"),
+                    ));
+                }
                 if let Some(ref gs) = self.gui_state {
                     gs.write().status = ConnectionStatus::Error(format!(
                         "Rejected by server ({code}): {reason}"
@@ -1149,6 +1132,20 @@ impl Client {
                                 format!("bind_forbidden: {reason}"),
                             ));
                         }
+                        RejectCode::ResyncRequired => {
+                            let detail = format!("Resync requires admin approval: {reason}");
+                            {
+                                let mut s = self.status.write();
+                                s.status = ClientShareStatus::Offline(
+                                    "Resync requires admin approval".into(),
+                                );
+                                s.last_error = Some(detail.clone());
+                            }
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!("resync_required: {detail}"),
+                            ));
+                        }
                         _ => {
                             return Err(io::Error::new(
                                 io::ErrorKind::PermissionDenied,
@@ -1170,6 +1167,9 @@ impl Client {
             }
         };
 
+        // Full frame limits were already raised when Hello succeeded (before
+        // ShareBound/LedgerExchange), so no large post-bind frame can race the
+        // pre-approval cap here.
         // First bind caches the server-returned share id into config (memory +
         // best-effort callback) whenever the configured target had no id or a
         // different one. Same-name-different-id never auto-syncs: an unknown
@@ -1252,6 +1252,17 @@ impl Client {
             }
             self.adopt_requested.store(false, Ordering::SeqCst);
         }
+        // A corrupted/unreadable local ledger suspends sync until repaired;
+        // each session attempt retries the load once (after marker/adopt so
+        // an explicit Adopt can quarantine the stale metadata).
+        if let Err(e) = self.engine.retry_ledger_load() {
+            let msg = e.to_string();
+            self.set_status(ClientShareStatus::Offline(msg.clone()));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("share_offline: {msg}"),
+            ));
+        }
         self.engine.set_expected_share_id(bound_share_id.clone());
         if matches!(
             self.status.read().status,
@@ -1269,10 +1280,25 @@ impl Client {
 
         // ---- Deletion-ledger exchange (server speaks first, we reply) ----
         debug!("filesync session: waiting for server LedgerExchange");
-        let peer_ledger_entries = loop {
+        let mut peer_ledger_entries = loop {
             match recv_with_heartbeat(&conn)? {
                 Message::LedgerExchange { entries } => break entries,
                 Message::TripwireReport { .. } => continue,
+                Message::TripwireReportAck {
+                    client_ref,
+                    hold_id,
+                    count,
+                    reason,
+                } => {
+                    handle_tripwire_report_ack(
+                        &self.tripwire,
+                        &self.status,
+                        &client_ref,
+                        hold_id,
+                        count,
+                        reason,
+                    );
+                }
                 Message::TripwireHold { hold_id, count } => {
                     self.tripwire.lock().waiting_inbound_hold = Some((hold_id.clone(), count));
                     self.set_status(ClientShareStatus::WaitingAdmin { hold_id, count });
@@ -1314,7 +1340,7 @@ impl Client {
                     );
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        format!("client_rejected: {reason}"),
+                        reject_error_text(code, &reason),
                     ));
                 }
                 other => {
@@ -1329,6 +1355,7 @@ impl Client {
                 }
             }
         };
+        common::clamp_ledger_entries(&mut peer_ledger_entries, "server", "filesync session");
         let merged = self.engine.merge_ledger(peer_ledger_entries);
         debug!("filesync session: merged {merged} tombstone(s) from server");
         conn.send(&Message::LedgerExchange {
@@ -1366,11 +1393,16 @@ impl Client {
         );
         let local_scan = match self.engine.scan() {
             Ok(m) => m,
-            Err(e) if e.to_string().contains("offline") => {
-                self.set_status(ClientShareStatus::Offline(e.to_string()));
+            Err(e) if e.to_string().contains("offline") || self.engine.ledger_error().is_some() => {
+                let msg = self
+                    .engine
+                    .ledger_error()
+                    .map(|err| format!("sync_suspended: ledger unreadable or corrupt: {err}"))
+                    .unwrap_or_else(|| e.to_string());
+                self.set_status(ClientShareStatus::Offline(msg.clone()));
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    format!("share_offline: {e}"),
+                    format!("share_offline: {msg}"),
                 ));
             }
             Err(e) => return Err(e),
@@ -1427,6 +1459,21 @@ impl Client {
                         format!("access_revoked: {reason}"),
                     ));
                 }
+                Message::TripwireReportAck {
+                    client_ref,
+                    hold_id,
+                    count,
+                    reason,
+                } => {
+                    handle_tripwire_report_ack(
+                        &self.tripwire,
+                        &self.status,
+                        &client_ref,
+                        hold_id,
+                        count,
+                        reason,
+                    );
+                }
                 Message::TripwireHold { hold_id, count } => {
                     self.tripwire.lock().waiting_inbound_hold = Some((hold_id.clone(), count));
                     self.set_status(ClientShareStatus::WaitingAdmin { hold_id, count });
@@ -1456,7 +1503,7 @@ impl Client {
                     );
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        format!("client_rejected: {reason}"),
+                        reject_error_text(code, &reason),
                     ));
                 }
                 other => {
@@ -1674,6 +1721,7 @@ impl Client {
                     ref metadata,
                     total_chunks,
                     action_ms,
+                    base_hash,
                 } => {
                     debug!(
                         "filesync session: recv LargeFileStart path={:?} size={} B chunks={} (~{} B/chunk)",
@@ -1686,10 +1734,11 @@ impl Client {
                             metadata.rel_path
                         );
                     } else {
-                        self.engine.begin_large_file_with_action(
+                        self.engine.begin_large_file_with_action_and_base(
                             metadata.clone(),
                             total_chunks,
                             action_ms,
+                            base_hash,
                         )?;
                     }
                 }
@@ -1801,6 +1850,7 @@ impl Client {
                         "server",
                         &self.bus,
                         "filesync session",
+                        Some(&bound_share_id),
                     ) {
                         error!("filesync session: apply_deletes during initial sync: {e}");
                     }
@@ -1847,6 +1897,21 @@ impl Client {
                         format!("access_revoked: {reason}"),
                     ));
                 }
+                Message::TripwireReportAck {
+                    client_ref,
+                    hold_id,
+                    count,
+                    reason,
+                } => {
+                    handle_tripwire_report_ack(
+                        &self.tripwire,
+                        &self.status,
+                        &client_ref,
+                        hold_id,
+                        count,
+                        reason,
+                    );
+                }
                 Message::TripwireHold { hold_id, count } => {
                     self.tripwire.lock().waiting_inbound_hold = Some((hold_id.clone(), count));
                     self.set_status(ClientShareStatus::WaitingAdmin { hold_id, count });
@@ -1875,7 +1940,7 @@ impl Client {
                     );
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        format!("client_rejected: {reason}"),
+                        reject_error_text(code, &reason),
                     ));
                 }
                 other => {
@@ -2098,19 +2163,42 @@ impl Client {
     }
 }
 
+fn connect_tcp_timeout(server_addr: &str) -> io::Result<TcpStream> {
+    let timeout = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+    let addrs: Vec<_> = server_addr.to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no socket addresses resolved for {server_addr}"),
+        ));
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out")
+    }))
+}
+
 fn open_connection(
     server_addr: &str,
     identity_dir: &Path,
     tls_config: Arc<rustls::ClientConfig>,
 ) -> io::Result<Arc<Connection>> {
     debug!("filesync session: opening TCP connection to {server_addr}");
-    let stream = TcpStream::connect(server_addr).map_err(|e| {
+    let stream = connect_tcp_timeout(server_addr).map_err(|e| {
         debug!(
             "filesync session: TCP connect to {server_addr} failed (kind={:?}): {e}",
             e.kind()
         );
         e
     })?;
+    stream.set_read_timeout(Some(Duration::from_secs(HANDSHAKE_TIMEOUT_SECS)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(HANDSHAKE_TIMEOUT_SECS)))?;
     debug!(
         "filesync session: TCP connected — local={:?} peer={:?}",
         stream.local_addr(),
@@ -2123,7 +2211,7 @@ fn open_connection(
 
     debug!("filesync session: TLS handshake starting");
     let conn = Arc::new(
-        Connection::new_client(stream, tls_config, server_name).map_err(|e| {
+        Connection::new_client_pre_approval(stream, tls_config, server_name).map_err(|e| {
             error!(
                 "filesync session: TLS handshake with {server_addr} failed (kind={:?}): {e}",
                 e.kind()
@@ -2239,10 +2327,12 @@ pub fn fetch_share_list(
                 ));
             }
             Message::Rejected { code, reason } => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("client_rejected ({code}): {reason}"),
-                ));
+                let msg = if code == RejectCode::ResyncRequired {
+                    reject_error_text(code, &reason)
+                } else {
+                    format!("client_rejected ({code}): {reason}")
+                };
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
             }
             other => {
                 return Err(io::Error::new(
@@ -2256,10 +2346,12 @@ pub fn fetch_share_list(
             match recv_with_heartbeat(&conn)? {
                 Message::ShareList { shares } => return Ok(shares),
                 Message::Rejected { code, reason } => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("client_rejected ({code}): {reason}"),
-                    ));
+                    let msg = if code == RejectCode::ResyncRequired {
+                        reject_error_text(code, &reason)
+                    } else {
+                        format!("client_rejected ({code}): {reason}")
+                    };
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
                 }
                 Message::Ping | Message::Pong => continue,
                 Message::AccessRevoked { reason } => {
@@ -2354,7 +2446,8 @@ fn apply_access_changed_live(
         let now = crate::ledger::now_ms();
         for p in &newly {
             engine.stage_live_action(p, now);
-            let _ = engine.journal().upsert(p.clone(), now);
+            let base = engine.current_base_hash(p);
+            let _ = engine.journal().upsert(p.clone(), now, base);
         }
         debug!(
             "filesync: AccessChanged re-granted editor on {} path(s) — queued upload",
@@ -2381,6 +2474,14 @@ fn apply_access_changed_live(
         } else {
             ClientShareStatus::Online
         };
+    }
+}
+
+fn reject_error_text(code: RejectCode, reason: &str) -> String {
+    if code == RejectCode::ResyncRequired {
+        format!("resync_required: Resync requires admin approval: {reason}")
+    } else {
+        format!("client_rejected: {reason}")
     }
 }
 
@@ -2419,19 +2520,204 @@ fn handle_resolved_live(
     paths: Vec<PathBuf>,
     done: bool,
 ) {
-    let known = {
+    apply_server_resolved(engine, tripwire, status, conn, hold_id, discard, paths, done);
+}
+
+/// Bind a server-generated hold id from `TripwireReportAck` to the local hold
+/// correlated by `client_ref`. On rejection (`hold_id == None`) the local
+/// held state and tombstones are kept (client backs off).
+fn handle_tripwire_report_ack(
+    tripwire: &Arc<Mutex<ClientTripwireState>>,
+    status: &SharedClientStatus,
+    client_ref: &str,
+    hold_id: Option<String>,
+    count: u64,
+    reason: Option<String>,
+) {
+    match hold_id {
+        Some(id) => {
+            let old_id = {
+                let mut state = tripwire.lock();
+                match state
+                    .holds
+                    .iter_mut()
+                    .find(|h| h.client_ref == client_ref)
+                {
+                    Some(h) => {
+                        let old = h.status_hold_id();
+                        h.server_hold_id = Some(id.clone());
+                        h.count = h.count.max(count);
+                        Some(old)
+                    }
+                    None => None,
+                }
+            };
+            let Some(old) = old_id else {
+                debug!(
+                    "filesync: TripwireReportAck for unknown client_ref {client_ref} (hold {id})"
+                );
+                return;
+            };
+            {
+                let mut s = status.write();
+                let should_update = matches!(
+                    &s.status,
+                    ClientShareStatus::WaitingAdmin { hold_id: cur, .. }
+                        if cur == client_ref || cur == &old || cur == &id
+                );
+                if should_update {
+                    let cur_count = match &s.status {
+                        ClientShareStatus::WaitingAdmin { count, .. } => *count,
+                        _ => count,
+                    };
+                    s.status = ClientShareStatus::WaitingAdmin {
+                        hold_id: id.clone(),
+                        count: cur_count.max(count),
+                    };
+                }
+            }
+            debug!("filesync: TripwireReportAck bound client_ref={client_ref} → server hold {id}");
+        }
+        None => {
+            warn!(
+                "filesync: TripwireReport rejected for client_ref={client_ref} count={count}: {}",
+                reason.as_deref().unwrap_or("no reason given")
+            );
+            // Keep local held paths/tombstones; status stays WaitingAdmin so
+            // run() backs off before retrying.
+        }
+    }
+}
+
+/// Shared handling for `TripwireResolved` (handshake and live receive paths).
+/// Matches by the server-generated `server_hold_id` if known, falling back to
+/// the client correlation ref/legacy id; unknown ids are ignored gracefully.
+#[allow(clippy::too_many_arguments)]
+fn apply_server_resolved(
+    engine: &Arc<SyncEngine>,
+    tripwire: &Arc<Mutex<ClientTripwireState>>,
+    status: &SharedClientStatus,
+    conn: &Connection,
+    hold_id: &str,
+    discard: bool,
+    paths: Vec<PathBuf>,
+    done: bool,
+) {
+    let (known, status_ids) = {
         let state = tripwire.lock();
-        state.holds.iter().any(|h| h.hold_id == hold_id)
-            || state
+        let pos = state.holds.iter().position(|h| h.matches_server_id(hold_id));
+        let inbound = state
+            .waiting_inbound_hold
+            .as_ref()
+            .map(|(h, _)| h == hold_id)
+            .unwrap_or(false);
+        let pending = state.pending_discard.contains_key(hold_id);
+        let mut ids = vec![hold_id.to_string()];
+        if let Some(p) = pos {
+            let h = &state.holds[p];
+            ids.push(h.client_ref.clone());
+            if let Some(sid) = &h.server_hold_id {
+                ids.push(sid.clone());
+            }
+        }
+        (pos.is_some() || inbound || pending, ids)
+    };
+    if !known {
+        if discard {
+            let done_paths = {
+                let mut state = tripwire.lock();
+                let entry = state
+                    .pending_discard
+                    .entry(hold_id.to_string())
+                    .or_default();
+                entry.extend(paths);
+                if done {
+                    state.pending_discard.remove(hold_id)
+                } else {
+                    None
+                }
+            };
+            let Some(mut forget) = done_paths else {
+                debug!("filesync: accumulating discard paths for unknown hold {hold_id}");
+                return;
+            };
+            // Server sends the full chunked path list for inbound/live
+            // discards. Even without a local hold record, forget the supplied
+            // paths from journal/ledger/held state so a restarted client is
+            // not stuck on a resolution it can no longer correlate.
+            {
+                let mut state = tripwire.lock();
+                if state
+                    .waiting_inbound_hold
+                    .as_ref()
+                    .map(|(h, _)| h == hold_id)
+                    .unwrap_or(false)
+                {
+                    state.waiting_inbound_hold = None;
+                }
+                for h in state.holds.iter_mut() {
+                    h.paths
+                        .retain(|p| !forget.iter().any(|f| p == f || p.starts_with(f)));
+                }
+                state.holds.retain(|h| !h.paths.is_empty());
+            }
+            forget.sort();
+            forget.dedup();
+            if !forget.is_empty() {
+                engine.forget_ledger_paths(&forget);
+                let _ = engine.journal().forget_paths(&forget);
+            }
+            {
+                let mut s = status.write();
+                s.held_paths
+                    .retain(|p| !forget.iter().any(|f| p == f || p.starts_with(f)));
+                let matches = matches!(
+                    &s.status,
+                    ClientShareStatus::WaitingAdmin { hold_id: h, .. } if h == hold_id
+                );
+                let stuck_empty_waiting = s.held_paths.is_empty()
+                    && matches!(&s.status, ClientShareStatus::WaitingAdmin { .. });
+                if matches || stuck_empty_waiting {
+                    s.status = ClientShareStatus::Online;
+                }
+            }
+            info!(
+                "filesync: tripwire {hold_id} discarded (unknown local hold) — forgot {} path(s), re-downloading server copies",
+                forget.len()
+            );
+            return;
+        }
+        // Unknown Confirm: clear any matching stale held state; no path list
+        // is carried on confirm and unrelated holds are untouched.
+        {
+            let mut state = tripwire.lock();
+            state.pending_discard.remove(hold_id);
+            if state
                 .waiting_inbound_hold
                 .as_ref()
                 .map(|(h, _)| h == hold_id)
                 .unwrap_or(false)
-            || state.pending_discard.contains_key(hold_id)
-    };
-    if !known {
+            {
+                state.waiting_inbound_hold = None;
+            }
+        }
+        {
+            let mut s = status.write();
+            let matches = matches!(
+                &s.status,
+                ClientShareStatus::WaitingAdmin { hold_id: h, .. } if h == hold_id
+            );
+            if matches {
+                s.held_paths.clear();
+                s.status = ClientShareStatus::Online;
+            }
+        }
+        info!(
+            "filesync: tripwire {hold_id} confirmed (unknown local hold) — cleared stale held state"
+        );
         return;
     }
+    let status_matches = |cur: &str| -> bool { status_ids.iter().any(|id| id == cur) };
     if discard {
         let done_paths = {
             let mut state = tripwire.lock();
@@ -2451,9 +2737,21 @@ fn handle_resolved_live(
         };
         {
             let mut state = tripwire.lock();
-            if let Some(pos) = state.holds.iter().position(|h| h.hold_id == hold_id) {
+            if let Some(pos) = state
+                .holds
+                .iter()
+                .position(|h| h.matches_server_id(hold_id))
+            {
                 let h = state.holds.remove(pos);
                 forget.extend(h.paths);
+            }
+            if state
+                .waiting_inbound_hold
+                .as_ref()
+                .map(|(h, _)| h == hold_id)
+                .unwrap_or(false)
+            {
+                state.waiting_inbound_hold = None;
             }
         }
         forget.sort();
@@ -2466,8 +2764,8 @@ fn handle_resolved_live(
             let mut s = status.write();
             s.held_paths
                 .retain(|p| !forget.iter().any(|f| p == f || p.starts_with(f)));
-            if matches!(&s.status, ClientShareStatus::WaitingAdmin { hold_id: h, .. } if h == hold_id)
-            {
+            let matches = matches!(&s.status, ClientShareStatus::WaitingAdmin { hold_id: h, .. } if status_matches(h));
+            if matches {
                 s.status = ClientShareStatus::Online;
             }
         }
@@ -2477,7 +2775,7 @@ fn handle_resolved_live(
         );
         conn.shutdown();
     } else {
-        let paths = {
+        let removed_paths = {
             let mut state = tripwire.lock();
             if state
                 .waiting_inbound_hold
@@ -2490,16 +2788,16 @@ fn handle_resolved_live(
             state
                 .holds
                 .iter()
-                .position(|h| h.hold_id == hold_id)
+                .position(|h| h.matches_server_id(hold_id))
                 .map(|pos| state.holds.remove(pos).paths)
         };
-        if let Some(paths) = paths {
+        if let Some(paths) = removed_paths {
             engine.set_tombstone_origin(&paths, TombstoneOrigin::Other);
         }
         {
             let mut s = status.write();
-            if matches!(&s.status, ClientShareStatus::WaitingAdmin { hold_id: h, .. } if h == hold_id)
-            {
+            let matches = matches!(&s.status, ClientShareStatus::WaitingAdmin { hold_id: h, .. } if status_matches(h));
+            if matches {
                 s.status = ClientShareStatus::Online;
             }
             s.held_paths.clear();
@@ -2544,7 +2842,7 @@ fn recv_loop(
     acks: Sender<u64>,
     status: SharedClientStatus,
     tripwire: Arc<Mutex<ClientTripwireState>>,
-    _share_id: String,
+    share_id: String,
 ) {
     let prefix = "filesync recv";
     debug!("{prefix}: loop started, waiting for incremental messages from server");
@@ -2609,6 +2907,7 @@ fn recv_loop(
                 ref metadata,
                 total_chunks,
                 action_ms,
+                base_hash,
             }) => {
                 if engine.is_excluded(&metadata.rel_path) {
                     debug!(
@@ -2626,10 +2925,12 @@ fn recv_loop(
                     metadata.clone(),
                     total_chunks,
                     action_ms,
+                    base_hash,
                     "server",
                     prefix,
                 ) {
                     error!("{prefix}: large_file_start: {e}");
+                    engine.abort_large_file(&metadata.rel_path);
                 }
                 if let Some(ref gs) = gui_state {
                     gs.write().begin_sync_activity();
@@ -2657,6 +2958,7 @@ fn recv_loop(
                     prefix,
                 ) {
                     error!("{prefix}: large_file_chunk: {e}");
+                    engine.abort_large_file(path);
                 }
                 if let Some(ref gs) = gui_state {
                     let mut s = gs.write();
@@ -2703,7 +3005,10 @@ fn recv_loop(
                         }
                         push_gui_conflicts(&gui_state, &engine, &[ci]);
                     }
-                    Err(e) => error!("{prefix}: large_file_end: {e}"),
+                    Err(e) => {
+                        error!("{prefix}: large_file_end: {e}");
+                        engine.abort_large_file(path);
+                    }
                 }
             }
             Ok(Message::Delete {
@@ -2720,6 +3025,7 @@ fn recv_loop(
                     "server",
                     &bus,
                     prefix,
+                    Some(&share_id),
                 ) {
                     error!("{prefix}: apply_deletes: {e}");
                 }
@@ -2740,7 +3046,14 @@ fn recv_loop(
                 }
                 debug!("{prefix}: Rename {from:?} → {to:?}");
                 if let Err(e) = common::handle_recv_rename(
-                    &engine, &from, &to, action_ms, "server", &bus, prefix,
+                    &engine,
+                    &from,
+                    &to,
+                    action_ms,
+                    "server",
+                    &bus,
+                    prefix,
+                    Some(&share_id),
                 ) {
                     error!("{prefix}: apply_rename {from:?} → {to:?}: {e}");
                 }
@@ -2773,6 +3086,13 @@ fn recv_loop(
             }
             Ok(Message::Rejected { code, reason }) => {
                 error!("{prefix}: server rejected session ({code}): {reason}");
+                if code == RejectCode::ResyncRequired {
+                    let mut s = status.write();
+                    s.status = ClientShareStatus::Offline(
+                        "Resync requires admin approval".into(),
+                    );
+                    s.last_error = Some(format!("Resync requires admin approval: {reason}"));
+                }
                 return;
             }
             Ok(Message::ChangeAcknowledgment {
@@ -2800,6 +3120,16 @@ fn recv_loop(
                 warn!("{prefix}: access revoked by server: {reason}");
                 status.write().status = ClientShareStatus::Revoked;
                 return;
+            }
+            Ok(Message::TripwireReportAck {
+                client_ref,
+                hold_id,
+                count,
+                reason,
+            }) => {
+                handle_tripwire_report_ack(
+                    &tripwire, &status, &client_ref, hold_id, count, reason,
+                );
             }
             Ok(Message::TripwireHold { hold_id, count }) => {
                 warn!(
@@ -2952,7 +3282,7 @@ fn rescan_into_journal(
             let mut paths = report.deleted_paths.clone();
             paths.sort();
             paths.dedup();
-            let hold_id = tripwire::hold_id(share_id, HoldOrigin::ClientRescan, &paths);
+            let client_ref = tripwire::client_ref(share_id, &paths);
             let mut entries: Vec<(PathBuf, Option<String>, Option<u64>)> = report
                 .removed_entries
                 .iter()
@@ -2975,36 +3305,45 @@ fn rescan_into_journal(
                 engine.node_id(),
                 TombstoneOrigin::Held,
             );
-            let hold = ClientHold {
-                hold_id: hold_id.clone(),
+            let mut hold = ClientHold {
+                client_ref: client_ref.clone(),
+                server_hold_id: None,
                 paths: paths.clone(),
                 count: paths.len() as u64,
                 old_entries: report.removed_entries.clone(),
             };
             {
                 let mut state = tripwire.lock();
-                if let Some(existing) = state.holds.iter_mut().find(|h| h.hold_id == hold_id) {
+                if let Some(existing) = state
+                    .holds
+                    .iter_mut()
+                    .find(|h| h.client_ref == client_ref)
+                {
+                    let prev_server = existing.server_hold_id.clone();
                     *existing = hold.clone();
+                    existing.server_hold_id = prev_server;
+                    hold = existing.clone();
                 } else {
                     state.holds.push(hold.clone());
                 }
             }
+            let status_hold_id = hold.status_hold_id();
             {
                 let mut st = status.write();
                 st.held_paths.extend(paths.iter().cloned());
                 st.held_paths.sort();
                 st.held_paths.dedup();
                 st.status = ClientShareStatus::WaitingAdmin {
-                    hold_id: hold_id.clone(),
+                    hold_id: status_hold_id,
                     count: paths.len() as u64,
                 };
             }
             info!(
-                "filesync: live rescan tripwire held {} delete(s) (hold {hold_id}) — waiting for admin",
+                "filesync: live rescan tripwire held {} delete(s) (client_ref {client_ref}) — waiting for admin",
                 paths.len()
             );
             conn.send(&Message::TripwireReport {
-                hold_id,
+                client_ref,
                 count: paths.len() as u64,
                 sample: tripwire::sample_of(&paths),
             })?;
@@ -3022,7 +3361,8 @@ fn rescan_into_journal(
         {
             continue;
         }
-        if let Err(e) = engine.journal().upsert(p.clone(), now) {
+        let base = engine.current_base_hash(&p);
+        if let Err(e) = engine.journal().upsert(p.clone(), now, base) {
             error!("filesync send: journal append for {p:?} failed: {e}");
         }
     }
@@ -3034,6 +3374,7 @@ fn rescan_into_journal(
         {
             continue;
         }
+        engine.clear_synced_prefix(&p);
         if let Err(e) = engine.journal().delete(p.clone(), now) {
             error!("filesync send: journal append for {p:?} failed: {e}");
         }
@@ -3066,6 +3407,7 @@ enum Wire {
         path: PathBuf,
         action_ms: u64,
         size: u64,
+        base_hash: Option<[u8; 32]>,
     },
     Rename {
         from: PathBuf,
@@ -3155,16 +3497,20 @@ pub fn drain_action_journal(
             let wire_count = wires.len();
             let mut run: Vec<PathBuf> = Vec::with_capacity(wire_count);
             let mut stamps: HashMap<PathBuf, u64> = HashMap::with_capacity(wire_count);
+            let mut bases: HashMap<PathBuf, Option<[u8; 32]>> =
+                HashMap::with_capacity(wire_count);
             for wire in wires {
                 match wire {
                     Wire::Upsert {
                         path,
                         action_ms,
                         size,
+                        base_hash,
                     } => {
                         stats.files_sent += 1;
                         stats.bytes_sent += size;
                         stamps.insert(path.clone(), action_ms);
+                        bases.insert(path.clone(), base_hash);
                         run.push(path);
                     }
                     Wire::Rename {
@@ -3172,9 +3518,11 @@ pub fn drain_action_journal(
                         to,
                         action_ms,
                     } => {
-                        stream_upserts(engine, &run, &stamps, send)?;
+                        stream_upserts(engine, &run, &stamps, &bases, send)?;
                         run.clear();
                         stamps.clear();
+                        bases.clear();
+                        engine.clear_synced_prefixes(&[from.clone(), to.clone()]);
                         send(Message::Rename {
                             from,
                             to,
@@ -3182,18 +3530,20 @@ pub fn drain_action_journal(
                         })?;
                     }
                     Wire::Delete { path, action_ms } => {
-                        stream_upserts(engine, &run, &stamps, send)?;
+                        stream_upserts(engine, &run, &stamps, &bases, send)?;
                         run.clear();
                         stamps.clear();
+                        bases.clear();
                         send(Message::Delete {
-                            paths: vec![path],
+                            paths: vec![path.clone()],
                             deleted_at_ms: action_ms,
                             deleter: node.clone(),
                         })?;
+                        engine.clear_synced_prefix(&path);
                     }
                 }
             }
-            stream_upserts(engine, &run, &stamps, send)?;
+            stream_upserts(engine, &run, &stamps, &bases, send)?;
             engine.flush_ledger();
             send(Message::ActionBatchEnd { upto_seq: upto })?;
             // The peer acks only its contiguous-applied prefix, which may be
@@ -3269,6 +3619,7 @@ fn decide(engine: &Arc<SyncEngine>, node: &str, entry: &JournalEntry, size: u64)
                 path: entry.path.clone(),
                 action_ms: entry.action_ms,
                 size,
+                base_hash: entry.base_hash,
             })
         }
         JournalOp::Rename { to } => {
@@ -3332,22 +3683,41 @@ fn stream_upserts(
     engine: &Arc<SyncEngine>,
     paths: &[PathBuf],
     stamps: &HashMap<PathBuf, u64>,
+    bases: &HashMap<PathBuf, Option<[u8; 32]>>,
     send: &mut dyn FnMut(Message) -> io::Result<()>,
 ) -> io::Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
     let (tx, rx) = bounded::<Message>(DRAIN_PIPELINE_DEPTH);
-    thread::scope(|s| -> io::Result<()> {
+    let base_map = bases.clone();
+    let sent = thread::scope(|s| -> io::Result<Vec<(PathBuf, [u8; 32])>> {
+        let mut sent = Vec::new();
         s.spawn(move || {
             let stamp = |rel: &Path, _mtime: u64| stamps.get(rel).copied();
-            bundler::stream_messages(engine.root(), paths, &tx, None, &stamp);
+            let base = move |rel: &Path| base_map.get(rel).copied().flatten();
+            bundler::stream_messages(engine.root(), paths, &tx, None, &stamp, &base);
         });
         for msg in rx {
-            send(msg)?;
+            send(msg.clone())?;
+            match &msg {
+                Message::Bundle(bundle) => {
+                    for fd in &bundle.files {
+                        if !fd.metadata.is_dir {
+                            sent.push((fd.metadata.rel_path.clone(), fd.metadata.hash));
+                        }
+                    }
+                }
+                Message::LargeFileStart { metadata, .. } => {
+                    sent.push((metadata.rel_path.clone(), metadata.hash));
+                }
+                _ => {}
+            }
         }
-        Ok(())
-    })
+        Ok(sent)
+    })?;
+    engine.note_synced_batch(sent);
+    Ok(())
 }
 
 /// Wait (handshake phase) for the `ActionBatchAck` closing `upto` and
@@ -3387,6 +3757,16 @@ fn await_action_ack(
                     format!("access_revoked: {reason}"),
                 ));
             }
+            Message::TripwireReportAck {
+                client_ref,
+                hold_id,
+                count,
+                reason,
+            } => {
+                handle_tripwire_report_ack(
+                    tripwire, status, &client_ref, hold_id, count, reason,
+                );
+            }
             Message::TripwireHold { hold_id, count } => {
                 tripwire.lock().waiting_inbound_hold = Some((hold_id.clone(), count));
                 status.write().status = ClientShareStatus::WaitingAdmin {
@@ -3415,7 +3795,7 @@ fn await_action_ack(
             Message::Rejected { code, reason } => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!("client_rejected: {reason}"),
+                    reject_error_text(code, &reason),
                 ));
             }
             other => {
@@ -3464,6 +3844,7 @@ fn compute_deletes_to_push(
 ) -> Vec<(PathBuf, u64, String)> {
     // At most one entry per tombstone.
     let mut out: Vec<(PathBuf, u64, String)> = Vec::with_capacity(ledger.len());
+    // `iter()` hides Held tombstones so held deletes are never pushed.
     for (path, tomb) in ledger.iter() {
         if local.files.contains_key(path) {
             continue;
@@ -3510,6 +3891,7 @@ fn flush_to_server(
             to: to.clone(),
             action_ms: rename_at,
         })?;
+        engine.clear_synced_prefixes(&[from.clone(), to.clone()]);
         if let Some(ref gs) = gui_state {
             gs.write().begin_sync_activity();
         }

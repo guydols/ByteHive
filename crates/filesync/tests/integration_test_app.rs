@@ -467,3 +467,30 @@ fn sync_engine_absent_interval_falls_back_to_default() {
         engine.full_scan_interval_secs()
     );
 }
+
+#[test]
+fn tls_identity_keys_and_dir_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fs_dir = dir.path().join("filesync");
+    let _ = build_server_tls_config(&fs_dir).unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&fs_dir), 0o700, "identity dir must be 0700");
+    assert_eq!(mode(&fs_dir.join("server.key.der")), 0o600);
+    assert_eq!(mode(&fs_dir.join("server.der")), 0o600);
+
+    let client_dir = dir.path().join("client_filesync");
+    let _ = build_client_tls_config(&client_dir).unwrap();
+    assert_eq!(mode(&client_dir), 0o700);
+    assert_eq!(mode(&client_dir.join("client.key.der")), 0o600);
+    assert_eq!(mode(&client_dir.join("client.der")), 0o600);
+
+    // Loading an existing identity tightens overly broad key permissions.
+    std::fs::set_permissions(
+        client_dir.join("client.key.der"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let _ = build_client_tls_config(&client_dir).unwrap();
+    assert_eq!(mode(&client_dir.join("client.key.der")), 0o600);
+}

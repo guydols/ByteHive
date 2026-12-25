@@ -133,6 +133,80 @@ fn write_atomic_replaces_and_is_never_partial() {
 }
 
 #[test]
+fn atomic_temp_file_helper_starts_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let root = SafeRoot::open(d.path()).unwrap();
+    let parent_fd = root.open_parent_fd(&rel("secret.txt")).unwrap();
+    let (tmp_name, f) = create_temp_file(&parent_fd, &rel("secret.txt")).unwrap();
+    let mode = std::fs::metadata(d.path().join(&tmp_name))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "temp file is group/world accessible: {mode:o}");
+    // Also check through the open descriptor itself.
+    let st = rustix::fs::fstat(&f).unwrap();
+    assert_eq!(st.st_mode & 0o777, 0o600);
+    drop(f);
+    unlink_tmp(&parent_fd, &tmp_name);
+}
+
+#[test]
+fn write_atomic_preserves_existing_permissions_and_defaults_new_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = tempfile::tempdir().unwrap();
+    let root = SafeRoot::open(d.path()).unwrap();
+    let mode = |name: &str| {
+        std::fs::metadata(d.path().join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+
+    // New files keep the default 0644 mode.
+    root.write_atomic(&rel("new.txt"), b"new").unwrap();
+    assert_eq!(mode("new.txt"), 0o644);
+
+    // Executable bit survives an atomic replacement.
+    std::fs::write(d.path().join("run.sh"), b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(d.path().join("run.sh"), std::fs::Permissions::from_mode(0o755))
+        .unwrap();
+    root.write_atomic(&rel("run.sh"), b"#!/bin/sh\necho updated\n")
+        .unwrap();
+    assert_eq!(root.read(&rel("run.sh")).unwrap(), b"#!/bin/sh\necho updated\n");
+    assert_eq!(mode("run.sh"), 0o755);
+
+    // Restrictive modes such as 0600 survive too.
+    std::fs::write(d.path().join("secret.txt"), b"old").unwrap();
+    std::fs::set_permissions(
+        d.path().join("secret.txt"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    root.write_atomic(&rel("secret.txt"), b"new").unwrap();
+    assert_eq!(root.read(&rel("secret.txt")).unwrap(), b"new");
+    assert_eq!(mode("secret.txt"), 0o600);
+
+    // Replacing a symlink does not follow it and uses the new-file mode.
+    std::fs::write(d.path().join("target.txt"), b"target").unwrap();
+    symlink(d.path().join("target.txt"), d.path().join("link.txt")).unwrap();
+    root.write_atomic(&rel("link.txt"), b"replacement").unwrap();
+    assert_eq!(
+        std::fs::read(d.path().join("target.txt")).unwrap(),
+        b"target"
+    );
+    assert_eq!(root.read(&rel("link.txt")).unwrap(), b"replacement");
+    assert!(std::fs::symlink_metadata(d.path().join("link.txt"))
+        .unwrap()
+        .file_type()
+        .is_file());
+    assert_eq!(mode("link.txt"), 0o644);
+}
+
+#[test]
 fn toctou_swap_never_reads_outside() {
     let d = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
@@ -201,4 +275,174 @@ fn remove_dir_all_does_not_follow_symlink() {
         std::fs::read(outside.path().join("keep.txt")).unwrap(),
         b"keep"
     );
+}
+
+fn tmp_entries(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp-"))
+        .collect()
+}
+
+#[test]
+fn rename_noreplace_conflicts_leave_both_paths_intact() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("a.txt"), b"A").unwrap();
+    std::fs::write(d.path().join("b.txt"), b"B").unwrap();
+    std::fs::create_dir(d.path().join("src-dir")).unwrap();
+    std::fs::write(d.path().join("src-dir/inside.txt"), b"I").unwrap();
+    std::fs::create_dir(d.path().join("dst-dir")).unwrap();
+    std::fs::write(d.path().join("dst-dir/keep.txt"), b"K").unwrap();
+    let root = SafeRoot::open(d.path()).unwrap();
+
+    let err = root
+        .rename_noreplace(&rel("a.txt"), &rel("b.txt"))
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(d.path().join("a.txt")).unwrap(), b"A");
+    assert_eq!(std::fs::read(d.path().join("b.txt")).unwrap(), b"B");
+
+    let err = root
+        .rename_noreplace(&rel("src-dir"), &rel("dst-dir"))
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(d.path().join("src-dir/inside.txt")).unwrap(), b"I");
+    assert_eq!(std::fs::read(d.path().join("dst-dir/keep.txt")).unwrap(), b"K");
+
+    // Successful no-replace rename moves the entry.
+    root.rename_noreplace(&rel("a.txt"), &rel("c.txt")).unwrap();
+    assert!(root.kind(&rel("a.txt")).unwrap().is_none());
+    assert_eq!(std::fs::read(d.path().join("c.txt")).unwrap(), b"A");
+    assert_eq!(std::fs::read(d.path().join("b.txt")).unwrap(), b"B");
+}
+
+#[test]
+fn write_atomic_noreplace_cleans_temp_on_conflict() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let root = SafeRoot::open(d.path()).unwrap();
+
+    // New files default to 0644.
+    root.write_atomic_noreplace(&rel("new.txt"), b"one").unwrap();
+    assert_eq!(std::fs::read(d.path().join("new.txt")).unwrap(), b"one");
+    assert_eq!(
+        std::fs::metadata(d.path().join("new.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert!(tmp_entries(d.path()).is_empty());
+
+    // Existing regular file: conflict, contents and mode untouched, no temp.
+    std::fs::write(d.path().join("existing.txt"), b"old").unwrap();
+    std::fs::set_permissions(
+        d.path().join("existing.txt"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let err = root
+        .write_atomic_noreplace(&rel("existing.txt"), b"new")
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(d.path().join("existing.txt")).unwrap(), b"old");
+    assert_eq!(
+        std::fs::metadata(d.path().join("existing.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(tmp_entries(d.path()).is_empty());
+
+    // Existing directory destination also conflicts cleanly.
+    std::fs::create_dir(d.path().join("dir-dest")).unwrap();
+    let err = root
+        .write_atomic_noreplace(&rel("dir-dest"), b"x")
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(root.kind(&rel("dir-dest")).unwrap() == Some(EntryKind::Dir));
+    assert!(tmp_entries(d.path()).is_empty());
+}
+
+#[test]
+fn copy_file_atomic_streams_preserves_mode_and_cleans_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let root = SafeRoot::open(d.path()).unwrap();
+    let content: Vec<u8> = (0..200_000usize).map(|i| (i % 239) as u8).collect();
+    std::fs::write(d.path().join("src.bin"), &content).unwrap();
+
+    // New destination: bytes + default mode, no temp files.
+    let copied = root
+        .copy_file_atomic(&rel("src.bin"), &rel("copy.bin"))
+        .unwrap();
+    assert_eq!(copied, content.len() as u64);
+    assert_eq!(std::fs::read(d.path().join("copy.bin")).unwrap(), content);
+    assert_eq!(
+        std::fs::metadata(d.path().join("copy.bin"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert!(tmp_entries(d.path()).is_empty());
+
+    // Existing destination mode is preserved on replacement.
+    std::fs::write(d.path().join("exec.sh"), b"old").unwrap();
+    std::fs::set_permissions(
+        d.path().join("exec.sh"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let copied = root
+        .copy_file_atomic(&rel("src.bin"), &rel("exec.sh"))
+        .unwrap();
+    assert_eq!(copied, content.len() as u64);
+    assert_eq!(std::fs::read(d.path().join("exec.sh")).unwrap(), content);
+    assert_eq!(
+        std::fs::metadata(d.path().join("exec.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert!(tmp_entries(d.path()).is_empty());
+
+    // Missing source and symlink source fail without touching destination.
+    std::fs::write(d.path().join("keep.txt"), b"KEEP").unwrap();
+    assert!(root
+        .copy_file_atomic(&rel("missing.bin"), &rel("keep.txt"))
+        .is_err());
+    symlink(d.path().join("src.bin"), d.path().join("link.bin")).unwrap();
+    assert!(root
+        .copy_file_atomic(&rel("link.bin"), &rel("keep.txt"))
+        .is_err());
+    assert_eq!(std::fs::read(d.path().join("keep.txt")).unwrap(), b"KEEP");
+    assert!(tmp_entries(d.path()).is_empty());
+
+    // Destination directory conflict cleans up the temp file.
+    std::fs::create_dir(d.path().join("target-dir")).unwrap();
+    assert!(root
+        .copy_file_atomic(&rel("src.bin"), &rel("target-dir"))
+        .is_err());
+    assert!(root.kind(&rel("target-dir")).unwrap() == Some(EntryKind::Dir));
+    assert!(tmp_entries(d.path()).is_empty());
+
+    // Replacing a destination symlink does not follow it.
+    std::fs::write(d.path().join("victim.txt"), b"VICTIM").unwrap();
+    symlink(d.path().join("victim.txt"), d.path().join("dst-link")).unwrap();
+    root.copy_file_atomic(&rel("src.bin"), &rel("dst-link")).unwrap();
+    assert_eq!(std::fs::read(d.path().join("victim.txt")).unwrap(), b"VICTIM");
+    assert_eq!(std::fs::read(d.path().join("dst-link")).unwrap(), content);
+    assert!(std::fs::symlink_metadata(d.path().join("dst-link"))
+        .unwrap()
+        .file_type()
+        .is_file());
 }

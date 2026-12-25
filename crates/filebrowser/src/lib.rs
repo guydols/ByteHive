@@ -5,6 +5,7 @@ pub mod file_type;
 pub mod fs_util;
 pub mod handlers;
 pub mod http_util;
+pub mod response;
 pub mod share;
 
 pub use app::{FileBrowserApp, Inner};

@@ -2,7 +2,7 @@ pub use crate::crypto::VerifyError;
 use crate::crypto::{constant_eq as crypto_constant_eq, hash_password as argon2_hash};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,6 +11,10 @@ use uuid::Uuid;
 pub const GROUP_ADMIN: &str = "admin";
 pub const GROUP_USER: &str = "user";
 const PROTECTED_GROUPS: &[&str] = &[GROUP_ADMIN, GROUP_USER];
+/// Idle (sliding) session lifetime: 8 hours.
+pub const SESSION_IDLE_TTL_MS: u64 = 8 * 3600 * 1000;
+/// Absolute session lifetime regardless of activity: 7 days.
+pub const SESSION_ABSOLUTE_TTL_MS: u64 = 7 * 24 * 3600 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserEntry {
@@ -19,6 +23,9 @@ pub struct UserEntry {
     pub password_hash: String,
     #[serde(default)]
     pub display_name: String,
+    /// Stable opaque user identifier (UUID); assigned for legacy entries.
+    #[serde(default)]
+    pub id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,7 +89,6 @@ impl From<&ApiKey> for ApiKeyInfo {
 pub enum AuthMethod {
     Session,
     ApiKey { key_name: String },
-    AdminToken,
     DevMode,
 }
 
@@ -135,14 +141,6 @@ impl AuthContext {
             method: AuthMethod::DevMode,
         }
     }
-    pub fn admin_token() -> Self {
-        AuthContext {
-            username: "admin".into(),
-            display_name: "Admin (token)".into(),
-            groups: vec![GROUP_ADMIN.into(), GROUP_USER.into()],
-            method: AuthMethod::AdminToken,
-        }
-    }
     fn for_api_key(key: &ApiKey, groups: Vec<String>) -> Self {
         AuthContext {
             username: key.effective_username(),
@@ -160,17 +158,46 @@ pub struct Session {
     pub token: String,
     pub username: String,
     pub display_name: String,
+    /// Sliding idle expiry (8h from last activity, capped by `created_ms`).
     pub expires_ms: u64,
+    /// Creation time used for the absolute 7-day session lifetime.
+    #[serde(default)]
+    pub created_ms: u64,
 }
 
 impl Session {
+    pub fn absolute_expiry_ms(&self) -> u64 {
+        self.created_ms.saturating_add(SESSION_ABSOLUTE_TTL_MS)
+    }
+
+    pub fn idle_expired(&self, now: u64) -> bool {
+        now >= self.expires_ms
+    }
+
+    pub fn hard_expired(&self, now: u64) -> bool {
+        now >= self.absolute_expiry_ms()
+    }
+
     pub fn ttl_secs(&self) -> u64 {
         let now = now_ms();
-        if self.expires_ms > now {
-            (self.expires_ms - now) / 1000
+        let expiry = self.expires_ms.min(self.absolute_expiry_ms());
+        if expiry > now {
+            (expiry - now) / 1000
         } else {
             0
         }
+    }
+
+    /// `Max-Age` for the browser session cookie: remaining absolute session
+    /// lifetime (up to 7 days). The server still enforces the 8-hour sliding
+    /// idle expiry independently, so active session cookies do not vanish
+    /// after 8 hours while the server still accepts them.
+    pub fn cookie_max_age_secs(&self) -> u64 {
+        let now = now_ms();
+        self.absolute_expiry_ms()
+            .saturating_sub(now)
+            .saturating_add(999)
+            / 1000
     }
 }
 
@@ -186,21 +213,43 @@ pub struct UserStore {
     groups: RwLock<Vec<Group>>,
     api_keys: RwLock<Vec<ApiKey>>,
     sessions: RwLock<HashMap<String, Session>>,
-    pub admin_token: String,
+    mutation_lock: Mutex<()>,
     session_ttl_ms: u64,
     config_path: Option<PathBuf>,
     raw_config: RwLock<String>,
 }
 
+#[derive(Clone)]
+struct PersistedState {
+    users: Vec<UserEntry>,
+    groups: Vec<Group>,
+    api_keys: Vec<ApiKey>,
+    sessions: HashMap<String, Session>,
+}
+
 impl UserStore {
     pub fn new(
-        users: Vec<UserEntry>,
+        mut users: Vec<UserEntry>,
         groups: Vec<Group>,
         api_keys: Vec<ApiKey>,
-        admin_token: impl Into<String>,
         config_path: Option<PathBuf>,
         raw_config: String,
     ) -> Arc<Self> {
+        let mut ids_changed = false;
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for user in &mut users {
+            if user.id.trim().is_empty() || !seen_ids.insert(user.id.clone()) {
+                let new_id = loop {
+                    let candidate = Uuid::new_v4().to_string();
+                    if seen_ids.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                };
+                user.id = new_id;
+                ids_changed = true;
+            }
+        }
+        let migrate_ids = ids_changed && config_path.is_some();
         let mut groups = groups;
         // At most the two built-in groups (admin, user) are appended below.
         groups.reserve(2);
@@ -219,16 +268,22 @@ impl UserStore {
                 });
             }
         }
-        Arc::new(Self {
+        let store = Arc::new(Self {
             users: RwLock::new(users),
             groups: RwLock::new(groups),
             api_keys: RwLock::new(api_keys),
             sessions: RwLock::new(HashMap::new()),
-            admin_token: admin_token.into(),
-            session_ttl_ms: 8 * 3600 * 1000,
+            mutation_lock: Mutex::new(()),
+            session_ttl_ms: SESSION_IDLE_TTL_MS,
             config_path,
             raw_config: RwLock::new(raw_config),
-        })
+        });
+        if migrate_ids {
+            if let Err(e) = store.persist() {
+                log::error!("persist migrated user ids: {e}");
+            }
+        }
+        store
     }
 
     /// Create an in-memory user store with no users or persisted config.
@@ -243,7 +298,7 @@ impl UserStore {
     /// assert!(!store.has_users());
     /// ```
     pub fn empty() -> Arc<Self> {
-        Self::new(vec![], vec![], vec![], "", None, String::new())
+        Self::new(vec![], vec![], vec![], None, String::new())
     }
 
     pub fn has_users(&self) -> bool {
@@ -262,14 +317,27 @@ impl UserStore {
             return Err("password must be at least 8 characters".into());
         }
 
+        // Compute the expensive Argon2 hash (and acquire the global hashing
+        // slot) before taking any store locks. Concurrent setup attempts may
+        // both hash, but the write-lock re-check below lets only one commit.
+        let password_hash = Self::hash_password(password);
+
+        let _mutation = self.mutation_lock.lock();
+        let previous = self.snapshot_state();
         {
+            // Re-check emptiness under the write lock so concurrent setup
+            // requests cannot create two admin accounts: exactly one wins.
             let mut users = self.users.write();
+            if !users.is_empty() {
+                return Err("setup has already been completed".into());
+            }
             let mut groups = self.groups.write();
 
             users.push(UserEntry {
                 username: "admin".into(),
                 display_name: "Administrator".into(),
-                password_hash: Self::hash_password(password),
+                password_hash,
+                id: Uuid::new_v4().to_string(),
             });
 
             for g in groups.iter_mut() {
@@ -281,24 +349,36 @@ impl UserStore {
             }
         }
 
-        self.persist();
+        if let Err(e) = self.persist() {
+            self.restore_state(previous);
+            return Err(e);
+        }
         log::info!("first-run setup complete — admin user created");
         Ok(())
     }
 
     pub fn hash_password(password: &str) -> String {
+        // Every Argon2 hash goes through the process-wide concurrency cap.
+        let _slot = crate::ratelimit::password_hash_slot();
         argon2_hash(password)
     }
 
     pub fn verify_password(stored_hash: &str, password: &str) -> Result<bool, VerifyError> {
+        // Every Argon2 verify goes through the process-wide concurrency cap.
+        let _slot = crate::ratelimit::password_hash_slot();
         crate::crypto::verify_password(stored_hash, password)
     }
 
     pub fn login(&self, username: &str, password: &str) -> Option<Session> {
-        let users = self.users.read();
-        let user = users.iter().find(|u| u.username == username)?;
+        // Copy the hash and release the users lock before running Argon2 so
+        // password verification never holds a store lock.
+        let password_hash = {
+            let users = self.users.read();
+            let user = users.iter().find(|u| u.username == username)?;
+            user.password_hash.clone()
+        };
 
-        match Self::verify_password(&user.password_hash, password) {
+        match Self::verify_password(&password_hash, password) {
             Ok(true) => {}
             Ok(false) => {
                 log::warn!("login: wrong password for '{username}'");
@@ -318,37 +398,66 @@ impl UserStore {
             }
         }
 
-        let display_name = if user.display_name.is_empty() {
-            user.username.clone()
-        } else {
-            user.display_name.clone()
+        let now = now_ms();
+        // Re-check the password hash under the users lock and insert the
+        // session before releasing it: a concurrent password rotation must
+        // either see the session when it revokes sessions, or invalidate this
+        // login (never leave a session for the old password alive).
+        let session = {
+            let users = self.users.read();
+            let user = users.iter().find(|u| u.username == username)?;
+            if user.password_hash != password_hash {
+                log::warn!("login: password for '{username}' changed during verification");
+                return None;
+            }
+            let display_name = if user.display_name.is_empty() {
+                user.username.clone()
+            } else {
+                user.display_name.clone()
+            };
+            let session = Session {
+                token: Uuid::new_v4().to_string(),
+                username: user.username.clone(),
+                display_name,
+                expires_ms: now.saturating_add(self.session_ttl_ms),
+                created_ms: now,
+            };
+            self.sessions
+                .write()
+                .insert(session.token.clone(), session.clone());
+            session
         };
-
-        let session = Session {
-            token: Uuid::new_v4().to_string(),
-            username: user.username.clone(),
-            display_name,
-            expires_ms: now_ms() + self.session_ttl_ms,
-        };
-        self.sessions
-            .write()
-            .insert(session.token.clone(), session.clone());
         Some(session)
     }
 
     pub fn validate(&self, token: &str) -> Option<Session> {
-        let sessions = self.sessions.read();
-        let s = sessions.get(token)?;
-        if s.expires_ms < now_ms() {
+        let now = now_ms();
+        let mut sessions = self.sessions.write();
+        let expired = match sessions.get(token) {
+            Some(s) => s.idle_expired(now) || s.hard_expired(now),
+            None => return None,
+        };
+        if expired {
+            sessions.remove(token);
             return None;
         }
-        Some(s.clone())
+        sessions.get(token).cloned()
     }
 
     pub fn refresh(&self, token: &str) {
-        let new_expiry = now_ms() + self.session_ttl_ms;
-        if let Some(s) = self.sessions.write().get_mut(token) {
-            s.expires_ms = new_expiry;
+        let now = now_ms();
+        let mut sessions = self.sessions.write();
+        let expired = match sessions.get(token) {
+            Some(s) => s.idle_expired(now) || s.hard_expired(now),
+            None => return,
+        };
+        if expired {
+            sessions.remove(token);
+            return;
+        }
+        if let Some(s) = sessions.get_mut(token) {
+            let idle_until = now.saturating_add(self.session_ttl_ms);
+            s.expires_ms = idle_until.min(s.absolute_expiry_ms());
         }
     }
 
@@ -367,23 +476,18 @@ impl UserStore {
                 method: AuthMethod::Session,
             });
         }
-        {
-            let key = {
-                let keys = self.api_keys.read();
-                keys.iter()
-                    .find(|k| crypto_constant_eq(&k.key, credential) && !k.is_expired())
-                    .cloned()
-            };
-            if let Some(key) = key {
-                // API keys act as a real user label: their group memberships
-                // come from the actual user/group tables, never an implicit
-                // admin grant.
-                let groups = self.groups_for_user(&key.effective_username());
-                return Some(AuthContext::for_api_key(&key, groups));
-            }
-        }
-        if !self.admin_token.is_empty() && crypto_constant_eq(&self.admin_token, credential) {
-            return Some(AuthContext::admin_token());
+        let key = {
+            let keys = self.api_keys.read();
+            keys.iter()
+                .find(|k| crypto_constant_eq(&k.key, credential) && !k.is_expired())
+                .cloned()
+        };
+        if let Some(key) = key {
+            // API keys act as a real user label: their group memberships
+            // come from the actual user/group tables, never an implicit
+            // admin grant.
+            let groups = self.groups_for_user(&key.effective_username());
+            return Some(AuthContext::for_api_key(&key, groups));
         }
         None
     }
@@ -392,19 +496,69 @@ impl UserStore {
         self.users.read().clone()
     }
 
-    pub fn add_user(&self, entry: UserEntry) -> Result<(), String> {
+    pub fn user_id_for_username(&self, username: &str) -> Option<String> {
+        self.users
+            .read()
+            .iter()
+            .find(|u| u.username == username)
+            .map(|u| u.id.clone())
+    }
+
+    pub fn find_user_by_id(&self, id: &str) -> Option<UserEntry> {
+        if id.trim().is_empty() {
+            return None;
+        }
+        self.users
+            .read()
+            .iter()
+            .find(|u| u.id == id)
+            .cloned()
+    }
+
+    fn snapshot_state(&self) -> PersistedState {
+        PersistedState {
+            users: self.users.read().clone(),
+            groups: self.groups.read().clone(),
+            api_keys: self.api_keys.read().clone(),
+            sessions: self.sessions.read().clone(),
+        }
+    }
+
+    fn restore_state(&self, state: PersistedState) {
+        *self.users.write() = state.users;
+        *self.groups.write() = state.groups;
+        *self.api_keys.write() = state.api_keys;
+        // Roll back sessions created during the uncommitted mutation window
+        // (e.g. a login against a new/changed password that failed to persist).
+        *self.sessions.write() = state.sessions;
+    }
+
+    pub fn add_user(&self, mut entry: UserEntry) -> Result<(), String> {
+        if entry.id.trim().is_empty() {
+            entry.id = Uuid::new_v4().to_string();
+        }
+        let _mutation = self.mutation_lock.lock();
+        let previous = self.snapshot_state();
         {
             let mut users = self.users.write();
             if users.iter().any(|u| u.username == entry.username) {
                 return Err(format!("user '{}' already exists", entry.username));
             }
+            if users.iter().any(|u| !u.id.is_empty() && u.id == entry.id) {
+                return Err(format!("user id '{}' already exists", entry.id));
+            }
             users.push(entry);
         }
-        self.persist();
+        if let Err(e) = self.persist() {
+            self.restore_state(previous);
+            return Err(e);
+        }
         Ok(())
     }
 
     pub fn remove_user(&self, username: &str) -> Result<(), String> {
+        let _mutation = self.mutation_lock.lock();
+        let previous = self.snapshot_state();
         {
             let mut users = self.users.write();
             let before = users.len();
@@ -412,12 +566,20 @@ impl UserStore {
             if users.len() == before {
                 return Err(format!("user '{username}' not found"));
             }
+            let mut keys = self.api_keys.write();
+            keys.retain(|k| k.as_user.trim() != username);
+            let mut groups = self.groups.write();
+            for g in groups.iter_mut() {
+                g.members.retain(|m| m != username);
+            }
         }
-        self.sessions.write().retain(|_, s| s.username != username);
-        for g in self.groups.write().iter_mut() {
-            g.members.retain(|m| m != username);
+        if let Err(e) = self.persist() {
+            self.restore_state(previous);
+            return Err(e);
         }
-        self.persist();
+        self.sessions
+            .write()
+            .retain(|_, s| s.username != username);
         Ok(())
     }
 
@@ -427,6 +589,17 @@ impl UserStore {
         new_display_name: Option<String>,
         new_password: Option<&str>,
     ) -> Result<(), String> {
+        // Verify existence first so a missing user does not trigger hashing.
+        if !self.users.read().iter().any(|u| u.username == username) {
+            return Err(format!("user '{username}' not found"));
+        }
+        // Hash the new password before taking the mutation/users locks so
+        // Argon2 never runs while holding a store lock.
+        let new_hash = new_password.map(Self::hash_password);
+        let password_changed = new_hash.is_some();
+
+        let _mutation = self.mutation_lock.lock();
+        let previous = self.snapshot_state();
         {
             let mut users = self.users.write();
             let user = users
@@ -436,11 +609,19 @@ impl UserStore {
             if let Some(name) = new_display_name {
                 user.display_name = name;
             }
-            if let Some(pw) = new_password {
-                user.password_hash = Self::hash_password(pw);
+            if let Some(hash) = new_hash {
+                user.password_hash = hash;
             }
         }
-        self.persist();
+        if let Err(e) = self.persist() {
+            self.restore_state(previous);
+            return Err(e);
+        }
+        if password_changed {
+            self.sessions
+                .write()
+                .retain(|_, s| s.username != username);
+        }
         Ok(())
     }
 
@@ -449,6 +630,8 @@ impl UserStore {
     }
 
     pub fn add_group(&self, group: Group) -> Result<(), String> {
+        let _mutation = self.mutation_lock.lock();
+        let previous = self.snapshot_state();
         {
             let mut groups = self.groups.write();
             if groups.iter().any(|g| g.name == group.name) {
@@ -456,7 +639,10 @@ impl UserStore {
             }
             groups.push(group);
         }
-        self.persist();
+        if let Err(e) = self.persist() {
+            self.restore_state(previous);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -464,6 +650,8 @@ impl UserStore {
         if PROTECTED_GROUPS.contains(&name) {
             return Err(format!("group '{name}' is protected and cannot be removed"));
         }
+        let _mutation = self.mutation_lock.lock();
+        let previous = self.snapshot_state();
         {
             let mut groups = self.groups.write();
             let before = groups.len();
@@ -472,11 +660,16 @@ impl UserStore {
                 return Err(format!("group '{name}' not found"));
             }
         }
-        self.persist();
+        if let Err(e) = self.persist() {
+            self.restore_state(previous);
+            return Err(e);
+        }
         Ok(())
     }
 
     pub fn add_member_to_group(&self, group_name: &str, username: &str) -> Result<(), String> {
+        let _mutation = self.mutation_lock.lock();
+        let previous = self.snapshot_state();
         {
             let mut groups = self.groups.write();
             let group = groups
@@ -487,11 +680,16 @@ impl UserStore {
                 group.members.push(username.to_string());
             }
         }
-        self.persist();
+        if let Err(e) = self.persist() {
+            self.restore_state(previous);
+            return Err(e);
+        }
         Ok(())
     }
 
     pub fn remove_member_from_group(&self, group_name: &str, username: &str) -> Result<(), String> {
+        let _mutation = self.mutation_lock.lock();
+        let previous = self.snapshot_state();
         {
             let mut groups = self.groups.write();
             let group = groups
@@ -500,7 +698,10 @@ impl UserStore {
                 .ok_or_else(|| format!("group '{group_name}' not found"))?;
             group.members.retain(|m| m != username);
         }
-        self.persist();
+        if let Err(e) = self.persist() {
+            self.restore_state(previous);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -542,7 +743,9 @@ impl UserStore {
                 "as_user must be a non-empty user label (empty as_user is not allowed)".into(),
             );
         }
-        {
+        let _mutation = self.mutation_lock.lock();
+        let previous = self.snapshot_state();
+        let raw = {
             let mut keys = self.api_keys.write();
             if keys.iter().any(|k| k.name == name) {
                 return Err(format!("API key '{name}' already exists"));
@@ -555,13 +758,18 @@ impl UserStore {
                 expires_ms,
                 created_at: now_ms(),
             });
-            drop(keys);
-            self.persist();
-            return Ok(raw);
+            raw
+        };
+        if let Err(e) = self.persist() {
+            self.restore_state(previous);
+            return Err(e);
         }
+        Ok(raw)
     }
 
     pub fn revoke_api_key(&self, name: &str) -> Result<(), String> {
+        let _mutation = self.mutation_lock.lock();
+        let previous = self.snapshot_state();
         {
             let mut keys = self.api_keys.write();
             let before = keys.len();
@@ -570,29 +778,37 @@ impl UserStore {
                 return Err(format!("API key '{name}' not found"));
             }
         }
-        self.persist();
+        if let Err(e) = self.persist() {
+            self.restore_state(previous);
+            return Err(e);
+        }
         Ok(())
     }
 
     pub fn gc(&self) {
+        let _mutation = self.mutation_lock.lock();
         let now = now_ms();
-        self.sessions.write().retain(|_, s| s.expires_ms >= now);
-        let mut changed = false;
-        self.api_keys.write().retain(|k| {
-            let keep = !k.expires_ms.map(|e| e < now).unwrap_or(false);
-            if !keep {
-                changed = true;
-            }
-            keep
-        });
+        self.sessions
+            .write()
+            .retain(|_, s| !s.idle_expired(now) && !s.hard_expired(now));
+        let previous_keys = self.api_keys.read().clone();
+        let changed = {
+            let mut keys = self.api_keys.write();
+            let before = keys.len();
+            keys.retain(|k| !k.expires_ms.map(|e| e < now).unwrap_or(false));
+            keys.len() != before
+        };
         if changed {
-            self.persist();
+            if let Err(e) = self.persist() {
+                *self.api_keys.write() = previous_keys;
+                log::error!("gc: persist failed: {e}");
+            }
         }
     }
 
-    fn persist(&self) {
+    fn persist(&self) -> Result<(), String> {
         let Some(path) = &self.config_path else {
-            return;
+            return Ok(());
         };
 
         let users = self.users.read().clone();
@@ -618,8 +834,12 @@ impl UserStore {
             Ok(output) => {
                 *self.raw_config.write() = output;
                 log::debug!("config persisted to {:?}", path);
+                Ok(())
             }
-            Err(e) => log::error!("persist: {:?}: {e}", path),
+            Err(e) => {
+                log::error!("persist: {:?}: {e}", path);
+                Err(format!("persist {:?}: {e}", path))
+            }
         }
     }
 }
@@ -685,6 +905,16 @@ fn serialize_auth_sections(users: &[UserEntry], groups: &[Group], keys: &[ApiKey
     out
 }
 
+/// Prefix used by [`UserStore`] errors caused by failing to persist state to
+/// the config file. HTTP handlers map these to 500 Internal Server Error while
+/// validation/not-found/conflict errors keep their 4xx statuses.
+pub const PERSIST_ERROR_PREFIX: &str = "persist ";
+
+/// True when a [`UserStore`] error string represents a persistence failure.
+pub fn is_persist_error(message: &str) -> bool {
+    message.starts_with(PERSIST_ERROR_PREFIX)
+}
+
 fn splice_auth_sections(original: &str, fresh_auth: &str) -> String {
     crate::config_store::splice_sections(
         original,
@@ -699,3 +929,7 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_users.rs"]
+mod unit_tests;

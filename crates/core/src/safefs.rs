@@ -13,7 +13,8 @@ use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 
-use rustix::fs::{self as rfs, AtFlags, Mode, OFlags, ResolveFlags};
+use rustix::fs::{self as rfs, AtFlags, Mode, OFlags, RenameFlags, ResolveFlags};
+use rustix::io::Errno;
 
 pub const BH_DIR: &str = ".bh_filesync";
 pub const MARKER_FILE: &str = "share-id";
@@ -418,54 +419,99 @@ impl SafeRoot {
     }
 
     /// Atomic write: tmp file in the same directory, fsync, rename over dest.
-    /// The destination is replaced even if it is a symlink (the symlink is
-    /// not followed). Parent directories must already exist.
+    /// The temp file starts owner-only (0600) while content is written, then
+    /// receives the destination's existing regular-file mode (or 0644 for new
+    /// files) before the atomic rename. Parent directories must already exist.
     pub fn write_atomic(&self, rel: &RelPath, data: &[u8]) -> io::Result<()> {
-        let parent = rel.parent();
-        let parent_fd: OwnedFd = match &parent {
-            Some(p) => self.open_dir_no_follow_fd(p)?,
-            None => self
-                .dir
-                .as_fd()
-                .try_clone_to_owned()
-                .map_err(io::Error::from)?,
-        };
-        let tmp_name = format!(
-            ".{}.tmp-{}",
-            rel.file_name().to_string_lossy(),
-            uuid::Uuid::new_v4().simple()
-        );
-        let fd = rfs::openat(
-            &parent_fd,
-            tmp_name.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o644),
-        )
-        .map_err(io::Error::from)?;
-        let mut f: File = fd.into();
-        use std::io::Write;
+        let parent_fd = self.open_parent_fd(rel)?;
+        // Preserve the mode of an existing regular file without following a
+        // destination symlink (replacing a symlink uses the new-file mode).
+        let existing_mode = existing_regular_mode(&parent_fd, rel.file_name());
+        let (tmp_name, mut f) = create_temp_file(&parent_fd, rel)?;
         let res = (|| -> io::Result<()> {
+            use std::io::Write;
             f.write_all(data)?;
+            finalize_temp_mode(&f, existing_mode)?;
             f.sync_all()?;
             Ok(())
         })();
         if let Err(e) = res {
-            let _ = rfs::unlinkat(&parent_fd, tmp_name.as_str(), AtFlags::empty());
+            drop(f);
+            unlink_tmp(&parent_fd, &tmp_name);
             return Err(e);
         }
         drop(f);
-        let r = rfs::renameat(
-            &parent_fd,
-            tmp_name.as_str(),
-            &parent_fd,
-            rel.file_name(),
-        );
-        if r.is_err() {
-            let _ = rfs::unlinkat(&parent_fd, tmp_name.as_str(), AtFlags::empty());
+        if let Err(e) = rename_replace_at(&parent_fd, &tmp_name, rel.file_name()) {
+            unlink_tmp(&parent_fd, &tmp_name);
+            return Err(e);
         }
-        r.map_err(io::Error::from)?;
         rfs::fsync(&parent_fd).map_err(io::Error::from)?;
         Ok(())
+    }
+
+    /// Like [`Self::write_atomic`] but refuses to replace an existing
+    /// destination (`io::ErrorKind::AlreadyExists`); the temp file is cleaned
+    /// up on conflict or any other error.
+    pub fn write_atomic_noreplace(&self, rel: &RelPath, data: &[u8]) -> io::Result<()> {
+        let parent_fd = self.open_parent_fd(rel)?;
+        let existing_mode = existing_regular_mode(&parent_fd, rel.file_name());
+        let (tmp_name, mut f) = create_temp_file(&parent_fd, rel)?;
+        let res = (|| -> io::Result<()> {
+            use std::io::Write;
+            f.write_all(data)?;
+            finalize_temp_mode(&f, existing_mode)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            drop(f);
+            unlink_tmp(&parent_fd, &tmp_name);
+            return Err(e);
+        }
+        drop(f);
+        if let Err(e) = rename_noreplace_at(
+            &parent_fd,
+            std::ffi::OsStr::new(&tmp_name),
+            &parent_fd,
+            rel.file_name(),
+        ) {
+            unlink_tmp(&parent_fd, &tmp_name);
+            return Err(e);
+        }
+        rfs::fsync(&parent_fd).map_err(io::Error::from)?;
+        Ok(())
+    }
+
+    /// Copy a regular file into a temp file in the destination parent, fsync
+    /// it, then atomically rename it over `to` (replacing an existing
+    /// destination and preserving its mode when it is a regular file).
+    /// Returns the number of bytes copied.
+    pub fn copy_file_atomic(&self, from: &RelPath, to: &RelPath) -> io::Result<u64> {
+        let mut src = self.open_read(from)?;
+        let parent_fd = self.open_parent_fd(to)?;
+        let existing_mode = existing_regular_mode(&parent_fd, to.file_name());
+        let (tmp_name, mut tmp) = create_temp_file(&parent_fd, to)?;
+        let res = (|| -> io::Result<u64> {
+            let bytes = std::io::copy(&mut src, &mut tmp)?;
+            finalize_temp_mode(&tmp, existing_mode)?;
+            tmp.sync_all()?;
+            Ok(bytes)
+        })();
+        let bytes = match res {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                drop(tmp);
+                unlink_tmp(&parent_fd, &tmp_name);
+                return Err(e);
+            }
+        };
+        drop(tmp);
+        if let Err(e) = rename_replace_at(&parent_fd, &tmp_name, to.file_name()) {
+            unlink_tmp(&parent_fd, &tmp_name);
+            return Err(e);
+        }
+        rfs::fsync(&parent_fd).map_err(io::Error::from)?;
+        Ok(bytes)
     }
 
     fn open_dir_no_follow_fd(&self, rel: &RelPath) -> io::Result<OwnedFd> {
@@ -636,6 +682,23 @@ impl SafeRoot {
             .map_err(io::Error::from)
     }
 
+    /// Rename without replacing an existing destination; returns
+    /// `io::ErrorKind::AlreadyExists` on conflict.
+    ///
+    /// Uses `renameat2(RENAME_NOREPLACE)`; on filesystems that do not support
+    /// the flag it falls back to a stat + plain rename check (inherent TOCTOU
+    /// race on those filesystems).
+    pub fn rename_noreplace(&self, from: &RelPath, to: &RelPath) -> io::Result<()> {
+        let from_parent = self.open_parent_fd(from)?;
+        let to_parent = self.open_parent_fd(to)?;
+        rename_noreplace_at(
+            &from_parent,
+            from.file_name(),
+            &to_parent,
+            to.file_name(),
+        )
+    }
+
     /// List a directory. Symlinks are reported (callers omit them).
     pub fn read_dir(&self, rel: &RelPath) -> io::Result<Vec<DirEntryInfo>> {
         let fd = self.open_at(
@@ -770,6 +833,92 @@ impl OpenDirNoFollow for cap_std::fs::Dir {
         .map_err(io::Error::from)?;
         let file: File = fd.into();
         Ok(cap_std::fs::Dir::from_std_file(file))
+    }
+}
+
+fn unlink_tmp(parent_fd: &OwnedFd, name: &str) {
+    let _ = rfs::unlinkat(parent_fd, name, AtFlags::empty());
+}
+
+fn existing_regular_mode(parent_fd: &OwnedFd, name: &std::ffi::OsStr) -> Option<Mode> {
+    match rfs::statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) if rfs::FileType::from_raw_mode(st.st_mode).is_file() => {
+            Some(Mode::from_raw_mode(st.st_mode & 0o7777))
+        }
+        _ => None,
+    }
+}
+
+/// Create a temporary sibling file with owner-only mode (0600) from the
+/// start, so secret content is never briefly group/world readable before the
+/// final destination mode is applied and the file is renamed into place.
+fn create_temp_file(
+    parent_fd: &OwnedFd,
+    target: &RelPath,
+) -> io::Result<(String, File)> {
+    let tmp_name = format!(
+        ".{}.tmp-{}",
+        target.file_name().to_string_lossy(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let fd = rfs::openat(
+        parent_fd,
+        tmp_name.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(io::Error::from)?;
+    Ok((tmp_name, fd.into()))
+}
+
+/// Apply the destination's existing mode when replacing a regular file, or
+/// the default new-file mode 0644, before the atomic rename.
+fn finalize_temp_mode(f: &File, existing_mode: Option<Mode>) -> io::Result<()> {
+    let mode = existing_mode.unwrap_or_else(|| Mode::from_raw_mode(0o644));
+    rfs::fchmod(f, mode).map_err(io::Error::from)
+}
+
+fn rename_replace_at(parent_fd: &OwnedFd, from_name: &str, to_name: &std::ffi::OsStr) -> io::Result<()> {
+    rfs::renameat(parent_fd, from_name, parent_fd, to_name).map_err(io::Error::from)
+}
+
+fn already_exists_error() -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists")
+}
+
+fn rename_noreplace_at(
+    from_parent: &OwnedFd,
+    from_name: &std::ffi::OsStr,
+    to_parent: &OwnedFd,
+    to_name: &std::ffi::OsStr,
+) -> io::Result<()> {
+    match rfs::renameat_with(
+        from_parent,
+        from_name,
+        to_parent,
+        to_name,
+        RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => Ok(()),
+        Err(e) if e == Errno::EXIST || e == Errno::NOTEMPTY => Err(already_exists_error()),
+        Err(e)
+            if matches!(
+                e,
+                Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP
+            ) =>
+        {
+            // Filesystem/kernel does not support RENAME_NOREPLACE. Fall back
+            // to an existence check + plain rename (racy on such filesystems).
+            match rfs::statat(to_parent, to_name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => Err(already_exists_error()),
+                Err(Errno::NOENT) => {
+                    rfs::renameat(from_parent, from_name, to_parent, to_name)
+                        .map_err(io::Error::from)
+                }
+                Err(e) => Err(io::Error::from(e)),
+            }
+        }
+        Err(e) => Err(io::Error::from(e)),
     }
 }
 

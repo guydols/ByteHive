@@ -158,7 +158,7 @@ fn update_policy_first_apply_narrow_detach_and_regrant() {
     engine.record_delete(PathBuf::from("ro/dead.txt"), 10, "peer", None, None);
     engine
         .journal()
-        .upsert(PathBuf::from("ro/journal.txt"), 11)
+        .upsert(PathBuf::from("ro/journal.txt"), 11, None)
         .unwrap();
     engine
         .journal()

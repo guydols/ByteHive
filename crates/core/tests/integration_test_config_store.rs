@@ -453,6 +453,47 @@ root = "/tmp/other"
 }
 
 #[test]
+fn config_and_backup_files_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let store = ConfigStore::new(&path);
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+    // New config is created with mode 0600.
+    store.write_raw(v1()).unwrap();
+    assert_eq!(mode(&path), 0o600);
+
+    // Backup created on the next write is also 0600.
+    store.write_raw(v2()).unwrap();
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(&store.backup_path()), 0o600);
+
+    // Pre-existing broader config/backup permissions are tightened on write.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(
+        store.backup_path(),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    store.write_raw(v1()).unwrap();
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(&store.backup_path()), 0o600);
+
+    // Even an unchanged backup with broad permissions is tightened on write.
+    std::fs::write(store.backup_path(), v1()).unwrap();
+    std::fs::set_permissions(
+        store.backup_path(),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    store.write_raw(v1()).unwrap();
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(&store.backup_path()), 0o600);
+}
+
+#[test]
 fn concurrent_writers_are_serialized() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

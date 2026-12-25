@@ -64,9 +64,10 @@ fn apply_wire(server: &SyncEngine, msg: Message) {
             metadata,
             total_chunks,
             action_ms,
+            base_hash,
         } => {
             server
-                .begin_large_file_with_action(metadata, total_chunks, action_ms)
+                .begin_large_file_with_action_and_base(metadata, total_chunks, action_ms, base_hash)
                 .unwrap();
         }
         Message::LargeFileChunk {
@@ -94,6 +95,7 @@ fn apply_wire(server: &SyncEngine, msg: Message) {
                 PEER,
                 &None,
                 "test",
+                None,
             )
             .unwrap();
         }
@@ -102,7 +104,7 @@ fn apply_wire(server: &SyncEngine, msg: Message) {
             to,
             action_ms,
         } => {
-            common::handle_recv_rename(server, &from, &to, action_ms, PEER, &None, "test")
+            common::handle_recv_rename(server, &from, &to, action_ms, PEER, &None, "test", None)
                 .unwrap();
         }
         Message::ActionBatchEnd { .. } => {}
@@ -156,6 +158,8 @@ fn bundle_of(rel: &str, body: &[u8], mtime_ms: u64, action_ms: Option<u64>) -> F
             },
             content: body.to_vec(),
             action_ms,
+
+            base_hash: None,
         }],
         bundle_id: 1,
     }
@@ -172,7 +176,7 @@ fn drained_action_older_than_tombstone_stays_deleted() {
 
     server.record_delete(PathBuf::from("f.txt"), 1_000_000, "srv", None, None);
     write(&cli_dir, "f.txt", b"stale copy", OLD_MTIME);
-    client.journal().upsert(PathBuf::from("f.txt"), 500_000).unwrap();
+    client.journal().upsert(PathBuf::from("f.txt"), 500_000, None).unwrap();
     client.merge_ledger(server.ledger_entries());
 
     let (stats, sent) = drain_into(&client, &server);
@@ -193,7 +197,7 @@ fn drained_action_newer_than_tombstone_is_accepted() {
 
     server.record_delete(PathBuf::from("f.txt"), 500_000, "srv", None, None);
     write(&cli_dir, "f.txt", b"cp -p copy", OLD_MTIME);
-    client.journal().upsert(PathBuf::from("f.txt"), 600_000).unwrap();
+    client.journal().upsert(PathBuf::from("f.txt"), 600_000, None).unwrap();
     client.merge_ledger(server.ledger_entries());
 
     let (_, sent) = drain_into(&client, &server);
@@ -215,7 +219,7 @@ fn drained_action_equal_to_tombstone_is_accepted() {
 
     server.record_delete(PathBuf::from("f.txt"), 500_000, "srv", None, None);
     write(&cli_dir, "f.txt", b"same stamp", OLD_MTIME);
-    client.journal().upsert(PathBuf::from("f.txt"), 500_000).unwrap();
+    client.journal().upsert(PathBuf::from("f.txt"), 500_000, None).unwrap();
     client.merge_ledger(server.ledger_entries());
 
     drain_into(&client, &server);
@@ -241,6 +245,7 @@ fn late_delete_older_than_accepted_action_is_ignored() {
         "third",
         &None,
         "test",
+        None,
     )
     .unwrap();
     assert_eq!(read(&srv_dir, "f.txt"), b"recreated", "late delete must not remove it");
@@ -255,6 +260,7 @@ fn late_delete_older_than_accepted_action_is_ignored() {
         "third",
         &None,
         "test",
+        None,
     )
     .unwrap();
     assert!(!has(&srv_dir, "f.txt"));
@@ -268,7 +274,7 @@ fn action_without_prior_tombstone_records_live_action() {
     let client = engine(&cli_dir, "cli");
 
     write(&cli_dir, "f.txt", b"fresh", OLD_MTIME);
-    client.journal().upsert(PathBuf::from("f.txt"), 42_000).unwrap();
+    client.journal().upsert(PathBuf::from("f.txt"), 42_000, None).unwrap();
     drain_into(&client, &server);
 
     assert_eq!(read(&srv_dir, "f.txt"), b"fresh");
@@ -315,7 +321,7 @@ fn offline_delete_then_edit_keeps_new_content() {
     let t2 = now_ms() - 1_000;
     client.journal().delete(PathBuf::from("f.txt"), t1).unwrap();
     write(&cli_dir, "f.txt", b"new", t2);
-    client.journal().upsert(PathBuf::from("f.txt"), t2).unwrap();
+    client.journal().upsert(PathBuf::from("f.txt"), t2, None).unwrap();
     assert_eq!(client.journal().len(), 1, "delete is superseded by the recreate");
 
     drain_into(&client, &server);
@@ -334,7 +340,7 @@ fn offline_edit_then_delete_deletes() {
     server.scan().unwrap();
     client.scan().unwrap();
 
-    client.journal().upsert(PathBuf::from("f.txt"), now_ms() - 2_000).unwrap();
+    client.journal().upsert(PathBuf::from("f.txt"), now_ms() - 2_000, None).unwrap();
     std::fs::remove_file(cli_dir.join("f.txt")).unwrap();
     client.journal().delete(PathBuf::from("f.txt"), now_ms() - 1_000).unwrap();
 
@@ -350,7 +356,7 @@ fn drain_sends_current_bytes_not_capture_time_bytes() {
     let client = engine(&cli_dir, "cli");
 
     write(&cli_dir, "f.txt", b"at capture", OLD_MTIME);
-    client.journal().upsert(PathBuf::from("f.txt"), 9_000).unwrap();
+    client.journal().upsert(PathBuf::from("f.txt"), 9_000, None).unwrap();
     write(&cli_dir, "f.txt", b"edited later", OLD_MTIME + 1);
 
     drain_into(&client, &server);
@@ -370,7 +376,7 @@ fn partial_ack_then_crash_resends_only_unacked_chunk() {
         write(&cli_dir, &rel, format!("body {i}").as_bytes(), OLD_MTIME);
         client
             .journal()
-            .upsert(PathBuf::from(&rel), 10_000 + i as u64)
+            .upsert(PathBuf::from(&rel), 10_000 + i as u64, None)
             .unwrap();
     }
 
@@ -418,7 +424,7 @@ fn crash_before_ack_is_idempotent_no_conflict_copies() {
     write(&srv_dir, "f.txt", b"server version", OLD_MTIME);
     server.scan().unwrap();
     write(&cli_dir, "f.txt", b"client version", OLD_MTIME + 5_000);
-    client.journal().upsert(PathBuf::from("f.txt"), OLD_MTIME + 5_000).unwrap();
+    client.journal().upsert(PathBuf::from("f.txt"), OLD_MTIME + 5_000, None).unwrap();
 
     {
         let mut send = |m: Message| {
@@ -496,7 +502,7 @@ fn two_peers_converge_after_drain() {
 
     let t = now_ms();
     write(&cli_dir, "new.txt", b"n", t - 3_000);
-    client.journal().upsert(PathBuf::from("new.txt"), t - 3_000).unwrap();
+    client.journal().upsert(PathBuf::from("new.txt"), t - 3_000, None).unwrap();
     std::fs::remove_file(cli_dir.join("gone.txt")).unwrap();
     client.journal().delete(PathBuf::from("gone.txt"), t - 2_000).unwrap();
     std::fs::rename(cli_dir.join("mv.txt"), cli_dir.join("mv2.txt")).unwrap();
@@ -573,9 +579,9 @@ fn unstable_file_stops_drain_at_its_sequence() {
     write(&cli_dir, "b.txt", b"b", now_ms());
     write(&cli_dir, "c.txt", b"c", OLD_MTIME);
     let j = client.journal();
-    j.upsert(PathBuf::from("a.txt"), 1_000).unwrap();
-    j.upsert(PathBuf::from("b.txt"), 2_000).unwrap();
-    j.upsert(PathBuf::from("c.txt"), 3_000).unwrap();
+    j.upsert(PathBuf::from("a.txt"), 1_000, None).unwrap();
+    j.upsert(PathBuf::from("b.txt"), 2_000, None).unwrap();
+    j.upsert(PathBuf::from("c.txt"), 3_000, None).unwrap();
     let a_seq = j.snapshot()[0].seq;
 
     let (stats, _) = drain_into(&client, &server);
@@ -669,6 +675,7 @@ fn live_rename_into_tombstoned_path_is_accepted() {
         PEER,
         &None,
         "test",
+        None,
     )
     .unwrap();
     assert_eq!(read(&srv_dir, "dst.txt"), b"moved in");
@@ -692,6 +699,7 @@ fn rename_into_newer_tombstone_deletes_source_instead() {
         PEER,
         &None,
         "test",
+        None,
     )
     .unwrap();
     assert!(!has(&srv_dir, "dst.txt"), "vetoed destination is not created");
@@ -753,7 +761,7 @@ fn partial_ack_keeps_unacked_entries_and_redelivers() {
 
     for (rel, body) in [("a.txt", &b"aaa"[..]), ("b.txt", b"bbb"), ("c.txt", b"ccc")] {
         write(&cli_dir, rel, body, OLD_MTIME);
-        client.journal().upsert(PathBuf::from(rel), OLD_MTIME).unwrap();
+        client.journal().upsert(PathBuf::from(rel), OLD_MTIME, None).unwrap();
     }
     let seqs: Vec<u64> = client.journal().snapshot().iter().map(|e| e.seq).collect();
     assert_eq!(seqs.len(), 3);
@@ -800,7 +808,7 @@ fn missing_chunks_end_does_not_advance_ack_and_redelivers() {
 
     let big = vec![0xABu8; LARGE_FILE_THRESHOLD as usize + 1024];
     write(&cli_dir, "big.bin", &big, OLD_MTIME);
-    client.journal().upsert(PathBuf::from("big.bin"), now_ms()).unwrap();
+    client.journal().upsert(PathBuf::from("big.bin"), now_ms(), None).unwrap();
 
     // Pass 1: chunks are lost on the wire; the end reports MissingChunks.
     let mut saw_end = false;
@@ -881,6 +889,7 @@ fn far_future_peer_stamps_are_clamped_to_now() {
         PEER,
         &None,
         "test",
+        None,
     )
     .unwrap();
     let tomb = tomb_of(&server, "gone.txt").expect("tombstone recorded");

@@ -533,6 +533,8 @@ fn b_invisible_to_a_only_prefix_globally() {
             metadata: file_meta("B/upload.txt", b"evil", 5000),
             content: b"evil".to_vec(),
             action_ms: Some(5000),
+
+            base_hash: None,
         }],
         bundle_id: 1,
     };
@@ -637,6 +639,8 @@ fn viewer_inbound_denied_acked_and_journal_drains() {
             metadata: file_meta("upload.txt", b"nope", 9000),
             content: b"nope".to_vec(),
             action_ms: Some(9000),
+
+            base_hash: None,
         }],
         bundle_id: 7,
     };
@@ -657,6 +661,8 @@ fn viewer_inbound_denied_acked_and_journal_drains() {
         metadata: file_meta("big.bin", b"0123456789", 9000),
         total_chunks: 1,
         action_ms: Some(9000),
+
+        base_hash: None,
     })
     .unwrap();
     conn.send(&Message::ActionBatchEnd { upto_seq: 4 }).unwrap();
@@ -749,6 +755,8 @@ fn large_file_abort_cleans_transfers() {
         metadata: file_meta("edit/big.bin", content, 5000),
         total_chunks: 1,
         action_ms: Some(5000),
+
+        base_hash: None,
     })
     .unwrap();
     conn.send(&Message::ActionBatchEnd { upto_seq: 1 }).unwrap();
@@ -895,11 +903,15 @@ fn cross_boundary_delete_and_rename_translation() {
                 metadata: file_meta("A/ok.txt", b"ok", 1),
                 content: b"ok".to_vec(),
                 action_ms: None,
+
+                base_hash: None,
             },
             FileData {
                 metadata: file_meta("B/no.txt", b"no", 1),
                 content: b"no".to_vec(),
                 action_ms: None,
+
+                base_hash: None,
             },
         ],
         bundle_id: 9,
@@ -1024,7 +1036,11 @@ fn version_mismatch_closes_with_rejected() {
     match recv(&conn) {
         Message::Rejected { code, reason } => {
             assert_eq!(code, RejectCode::VersionMismatch);
-            assert!(reason.contains("11") && reason.contains("10"), "reason: {reason}");
+            let server_v = PROTOCOL_VERSION.to_string();
+            assert!(
+                reason.contains(&server_v) && reason.contains("10"),
+                "reason: {reason}"
+            );
         }
         other => panic!("expected Rejected VersionMismatch, got {other:?}"),
     }

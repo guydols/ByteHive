@@ -22,7 +22,16 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// contain per-entry paths and hashes and expand significantly when
 /// decompressed (e.g. ~195k entries ≈ 55 MiB raw vs ~20 MiB compressed).
 pub const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
-pub const PROTOCOL_VERSION: u32 = 11;
+/// Pre-approval / pre-bind phase limits: a few KiB only, so an unknown
+/// client cannot make the server allocate/decompress a large frame before an
+/// admin approves it. The post-bind phase uses the full limits above.
+pub const PRE_APPROVAL_MAX_FRAME_BYTES: usize = 16 * 1024;
+pub const PRE_APPROVAL_MAX_DECOMPRESSED_BYTES: usize = 64 * 1024;
+/// Protocol version 12 adds `base_hash: Option<[u8; 32]>` to `FileData` and
+/// `Message::LargeFileStart` (conflict detection for concurrent edits), renames
+/// `TripwireReport.hold_id` to `client_ref` (same wire position), and appends
+/// `Message::TripwireReportAck` at the end of the enum.
+pub const PROTOCOL_VERSION: u32 = 12;
 /// Seconds a connection may stay in the pre-ShareBind phase (Hello/ShareList).
 pub const PRE_BIND_TIMEOUT_SECS: u64 = 15;
 pub const DEBOUNCE_MS: u64 = 200;
@@ -63,6 +72,11 @@ pub struct FileData {
     /// admitted against tombstones by this stamp instead of `modified_ms`;
     /// `None` is a catch-up transfer judged by `modified_ms`.
     pub action_ms: Option<u64>,
+    /// Hash of the content this edit was based on (PROTOCOL_VERSION 12).
+    /// `Some` lets the receiver detect a stale base (concurrent edits from
+    /// the same ancestor) even when the on-disk file matches the manifest;
+    /// `None` falls back to the legacy on-disk divergence check.
+    pub base_hash: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +105,24 @@ pub enum RejectCode {
     Offline,
     VersionMismatch,
     Other,
+    /// Device was offline longer than the deletion-ledger retention (or is
+    /// already flagged) and requires administrator approval to resync.
+    /// Appended at END to keep bincode discriminants stable.
+    ResyncRequired,
+}
+
+impl RejectCode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "forbidden" => Some(RejectCode::Forbidden),
+            "unknown" => Some(RejectCode::Unknown),
+            "offline" => Some(RejectCode::Offline),
+            "version_mismatch" => Some(RejectCode::VersionMismatch),
+            "other" => Some(RejectCode::Other),
+            "resync_required" => Some(RejectCode::ResyncRequired),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for RejectCode {
@@ -101,6 +133,7 @@ impl std::fmt::Display for RejectCode {
             RejectCode::Offline => "offline",
             RejectCode::VersionMismatch => "version_mismatch",
             RejectCode::Other => "other",
+            RejectCode::ResyncRequired => "resync_required",
         };
         f.write_str(s)
     }
@@ -151,6 +184,8 @@ pub enum Message {
         total_chunks: u32,
         /// See [`FileData::action_ms`].
         action_ms: Option<u64>,
+        /// See [`FileData::base_hash`] (PROTOCOL_VERSION 12, LAST field).
+        base_hash: Option<[u8; 32]>,
     },
     LargeFileChunk {
         path: PathBuf,
@@ -228,7 +263,10 @@ pub enum Message {
         shares: Vec<ShareListItem>,
     },
     TripwireReport {
-        hold_id: String,
+        /// Client-supplied correlation hash (`blake3(share + sorted paths)`),
+        /// used only for dedup/re-report matching. The server generates the
+        /// authoritative hold id and returns it in `TripwireReportAck`.
+        client_ref: String,
         count: u64,
         sample: Vec<PathBuf>,
     },
@@ -241,6 +279,16 @@ pub enum Message {
         discard: bool,
         paths: Vec<PathBuf>,
         done: bool,
+    },
+    // Tripwire report acknowledgement (PROTOCOL_VERSION 12). Appended at END
+    // so existing bincode discriminants stay stable. `hold_id` is the
+    // server-generated incident id when accepted; on rejection it is `None`
+    // and `reason` explains why.
+    TripwireReportAck {
+        client_ref: String,
+        hold_id: Option<String>,
+        count: u64,
+        reason: Option<String>,
     },
 }
 
@@ -280,14 +328,23 @@ pub fn write_message(w: &mut impl Write, msg: &Message) -> io::Result<()> {
 /// codec and `transport::FrameReader::poll` so both enforce the same frame and
 /// decompressed-size limits and produce identical errors.
 pub(crate) fn decode_frame_body(body: &[u8]) -> io::Result<Message> {
+    decode_frame_body_with_limit(body, MAX_DECOMPRESSED_BYTES)
+}
+
+/// [`decode_frame_body`] with an explicit decompressed cap (pre-approval
+/// frames pass [`PRE_APPROVAL_MAX_DECOMPRESSED_BYTES`]).
+pub(crate) fn decode_frame_body_with_limit(
+    body: &[u8],
+    max_decompressed: usize,
+) -> io::Result<Message> {
     let (uncompressed_len, payload) = lz4_flex::block::uncompressed_size(body)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
-    if uncompressed_len > MAX_DECOMPRESSED_BYTES {
+    if uncompressed_len > max_decompressed {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "decompressed payload {uncompressed_len} B exceeds MAX_DECOMPRESSED_BYTES {MAX_DECOMPRESSED_BYTES} B"
+                "decompressed payload {uncompressed_len} B exceeds MAX_DECOMPRESSED_BYTES {max_decompressed} B"
             ),
         ));
     }

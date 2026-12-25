@@ -148,7 +148,7 @@ fn await_action_ack_handles_ack_and_interleaved_messages() {
     // PermissionDenied interleaved then ack.
     engine
         .journal()
-        .upsert(PathBuf::from("deny.txt"), 1)
+        .upsert(PathBuf::from("deny.txt"), 1, None)
         .unwrap();
     engine.record_delete(PathBuf::from("deny.txt"), 1, "cli", None, None);
     peer.send(&Message::PermissionDenied {
@@ -173,6 +173,14 @@ fn await_action_ack_handles_ack_and_interleaved_messages() {
     );
     assert!(engine.journal().is_empty());
 
+    // TripwireReportAck (unknown ref) is ignored without error.
+    peer.send(&Message::TripwireReportAck {
+        client_ref: "unknown-ref".into(),
+        hold_id: None,
+        count: 0,
+        reason: Some("rejected".into()),
+    })
+    .unwrap();
     // AccessChanged interleaved then ack.
     peer.send(&Message::AccessChanged {
         regions: vec![("".into(), Role::Viewer)],
@@ -353,6 +361,8 @@ fn decide_upsert_cases() {
         op,
         path: PathBuf::from(path),
         action_ms: ms,
+
+        base_hash: None,
     };
 
     // Not writable -> Settled.
@@ -419,6 +429,8 @@ fn decide_upsert_cases() {
             path,
             action_ms,
             size,
+
+            base_hash: None,
         }) => {
             assert_eq!(path, ok);
             assert_eq!(action_ms, 123);
@@ -442,6 +454,8 @@ fn decide_rename_and_delete_cases() {
         op,
         path: PathBuf::from(path),
         action_ms: ms,
+
+        base_hash: None,
     };
 
     // Rename blocked by read-only policy -> Settled.
@@ -627,7 +641,7 @@ fn drain_action_journal_empty_stop_partial_and_wire_order() {
     std::fs::write(root.join("fresh.txt"), b"fresh").unwrap();
     engine
         .journal()
-        .upsert(PathBuf::from("fresh.txt"), 10)
+        .upsert(PathBuf::from("fresh.txt"), 10, None)
         .unwrap();
     let mut sent: Vec<Message> = Vec::new();
     let mut send_err = |m: Message| -> io::Result<()> {
@@ -651,8 +665,8 @@ fn drain_action_journal_empty_stop_partial_and_wire_order() {
     write_old(root, "p1.txt", b"one");
     write_old(root, "p2.txt", b"two");
     engine.scan().unwrap();
-    engine.journal().upsert(PathBuf::from("p1.txt"), 1).unwrap();
-    engine.journal().upsert(PathBuf::from("p2.txt"), 2).unwrap();
+    engine.journal().upsert(PathBuf::from("p1.txt"), 1, None).unwrap();
+    engine.journal().upsert(PathBuf::from("p2.txt"), 2, None).unwrap();
     let seqs: Vec<u64> = engine.journal().snapshot().iter().map(|e| e.seq).collect();
     assert_eq!(seqs.len(), 2);
     let (first_seq, last_seq) = (seqs[0], seqs[1]);
@@ -691,7 +705,7 @@ fn drain_action_journal_empty_stop_partial_and_wire_order() {
     // rename/delete, and ActionBatchEnd closes the chunk.
     write_old(root, "u.txt", b"u");
     engine.scan().unwrap();
-    engine.journal().upsert(PathBuf::from("u.txt"), 10).unwrap();
+    engine.journal().upsert(PathBuf::from("u.txt"), 10, None).unwrap();
     engine
         .journal()
         .rename(PathBuf::from("rfrom.txt"), PathBuf::from("rto.txt"), 11)
@@ -864,11 +878,11 @@ fn drain_action_journal_skips_excluded_entries() {
     engine.scan().unwrap();
     engine
         .journal()
-        .upsert(PathBuf::from("skip.log"), 10)
+        .upsert(PathBuf::from("skip.log"), 10, None)
         .unwrap();
     engine
         .journal()
-        .upsert(PathBuf::from("ok.txt"), 11)
+        .upsert(PathBuf::from("ok.txt"), 11, None)
         .unwrap();
     engine
         .journal()
@@ -1171,7 +1185,7 @@ fn apply_access_changed_live_narrow_and_regrant() {
     engine.scan().unwrap();
     write_old(root, "d.txt", b"d");
     engine.record_delete(PathBuf::from("dead.txt"), 1, "peer", None, None);
-    engine.journal().upsert(PathBuf::from("j.txt"), 2).unwrap();
+    engine.journal().upsert(PathBuf::from("j.txt"), 2, None).unwrap();
     engine
         .journal()
         .rename(PathBuf::from("r1"), PathBuf::from("r2"), 3)
@@ -1247,14 +1261,11 @@ fn rescan_into_journal_trips_hold_and_records_changes() {
     rescan_into_journal(&engine, &mut pending, &conn, "s1", &tripwire, &status).unwrap();
     match recv_msg(&peer) {
         Message::TripwireReport {
-            hold_id,
+            client_ref,
             count,
             sample,
         } => {
-            assert_eq!(
-                hold_id,
-                tripwire::hold_id("s1", HoldOrigin::ClientRescan, &deleted)
-            );
+            assert_eq!(client_ref, tripwire::client_ref("s1", &deleted));
             assert_eq!(count, 20);
             assert_eq!(sample.len(), 20);
         }

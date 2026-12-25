@@ -9,8 +9,6 @@ fn framework_config_load_valid_toml() {
     let content = r#"
         [framework]
         http_addr = "127.0.0.1:8080"
-        http_token = "test"
-        web_root = "/web"
         log_level = "debug"
 
         [apps.myapp]
@@ -20,13 +18,26 @@ fn framework_config_load_valid_toml() {
     file.write_all(content.as_bytes()).unwrap();
     let config = FrameworkConfig::load(file.path()).unwrap();
     assert_eq!(config.framework.http_addr, "127.0.0.1:8080");
-    assert_eq!(config.framework.http_token, "test");
-    assert_eq!(config.framework.web_root, "/web");
     assert_eq!(config.framework.log_level, "debug");
     assert!(config.apps.contains_key("myapp"));
     let app_config = config.app_config("myapp");
     let val: toml::Value = app_config.get().unwrap();
     assert_eq!(val["key"].as_str(), Some("value"));
+}
+
+#[test]
+fn legacy_web_root_and_http_token_fields_are_ignored() {
+    let content = r#"
+        [framework]
+        http_addr = "127.0.0.1:8080"
+        http_token = "test"
+        web_root = "/srv/old-web"
+        log_level = "debug"
+    "#;
+    let cfg = FrameworkConfig::from_toml(content)
+        .expect("legacy web_root/http_token keys must be ignored");
+    assert_eq!(cfg.framework.http_addr, "127.0.0.1:8080");
+    assert_eq!(cfg.framework.log_level, "debug");
 }
 
 #[test]

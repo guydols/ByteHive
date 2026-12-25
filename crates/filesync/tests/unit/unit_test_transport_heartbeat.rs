@@ -10,6 +10,10 @@ fn test_conn(send_depth: usize) -> (Connection, Receiver<Option<Frame>>) {
         send_tx,
         last_send_wall: Arc::new(Mutex::new(now)),
         last_recv_wall: Arc::new(Mutex::new(now)),
+        frame_limit: Arc::new(std::sync::atomic::AtomicUsize::new(MAX_FRAME_BYTES)),
+        decompressed_limit: Arc::new(std::sync::atomic::AtomicUsize::new(
+            crate::protocol::MAX_DECOMPRESSED_BYTES,
+        )),
         peer_cert: None,
     };
     (conn, send_rx)
@@ -241,6 +245,10 @@ fn recv_paths_timeout_error_and_disconnect() {
         send_tx,
         last_send_wall: Arc::new(Mutex::new(now)),
         last_recv_wall: Arc::new(Mutex::new(now)),
+        frame_limit: Arc::new(std::sync::atomic::AtomicUsize::new(MAX_FRAME_BYTES)),
+        decompressed_limit: Arc::new(std::sync::atomic::AtomicUsize::new(
+            crate::protocol::MAX_DECOMPRESSED_BYTES,
+        )),
         peer_cert: None,
     };
     let err = conn.recv_timeout(Duration::from_millis(10)).unwrap_err();

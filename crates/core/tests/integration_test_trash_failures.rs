@@ -87,7 +87,7 @@ fn index_write_failure_rolls_back_directory_move() {
 }
 
 #[test]
-fn trash_dir_blocked_by_regular_file_has_consistent_fallback() {
+fn trash_dir_blocked_by_regular_file_keeps_source_and_returns_err() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("root");
     std::fs::create_dir_all(root.join(".bh_filesync")).unwrap();
@@ -95,10 +95,13 @@ fn trash_dir_blocked_by_regular_file_has_consistent_fallback() {
     std::fs::write(root.join("doomed.txt"), b"gone").unwrap();
 
     let tm = TrashManager::new(root.clone(), Some(7));
-    // Documented fallback: when the trash directory cannot be created the
-    // item is hard-deleted, never silently left both places.
-    tm.move_to_trash_rel(Path::new("doomed.txt"), "u").unwrap();
-    assert!(!root.join("doomed.txt").exists());
+    // If the trash directory cannot be created the move fails, the error is
+    // reported, and the source file is left untouched (never hard-deleted).
+    let err = tm
+        .move_to_trash_rel(Path::new("doomed.txt"), "u")
+        .unwrap_err();
+    assert!(err.contains("create trash entry dir"), "got: {err}");
+    assert_eq!(std::fs::read(root.join("doomed.txt")).unwrap(), b"gone");
     assert!(tm.list_trash().is_empty());
     assert!(entry_dirs(&root).is_empty());
 
@@ -186,4 +189,51 @@ fn purge_and_restore_validate_index_and_missing_payloads() {
     // Cross-device copy fallback is not portable to force inside a single
     // temp root (rename always stays on the same filesystem), so the restore
     // path's copy helpers are exercised through directory round-trips above.
+}
+
+#[test]
+fn corrupt_index_is_backed_up_without_overwriting_previous_backups() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("root");
+    std::fs::create_dir_all(trash_dir(&root)).unwrap();
+    let corrupt_bytes = b"{\"not\": valid json";
+    std::fs::write(trash_dir(&root).join("index.json"), corrupt_bytes).unwrap();
+
+    let tm = TrashManager::new(root.clone(), Some(7));
+    assert!(tm.list_trash().is_empty());
+
+    let backup_names = |root: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(trash_dir(root))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with("index.corrupt-") && n.ends_with(".json"))
+                    .unwrap_or(false)
+            })
+            .collect()
+    };
+    let first = backup_names(&root);
+    assert_eq!(first.len(), 1, "expected one corrupt-index backup: {first:?}");
+    assert_eq!(std::fs::read(&first[0]).unwrap(), corrupt_bytes);
+
+    // A later save (move to trash) parses the still-corrupt index again; it
+    // must create a new backup rather than overwrite the first one, and the
+    // new index must hold the moved entry.
+    std::fs::write(root.join("a.txt"), b"data").unwrap();
+    tm.move_to_trash_rel(Path::new("a.txt"), "u").unwrap();
+    assert_eq!(std::fs::read(&first[0]).unwrap(), corrupt_bytes);
+    let backups = backup_names(&root);
+    assert!(backups.len() >= 1);
+    assert!(backups.contains(&first[0]));
+    assert!(
+        backups
+            .iter()
+            .filter(|p| *p != &first[0])
+            .all(|p| std::fs::read(p).unwrap() == corrupt_bytes)
+    );
+    assert_eq!(tm.list_trash().len(), 1);
+    assert_eq!(tm.list_trash()[0].original_path, Path::new("a.txt"));
 }

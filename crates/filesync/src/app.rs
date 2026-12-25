@@ -28,6 +28,17 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+#[cfg(unix)]
+fn set_private_file_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        log::debug!("filesync: cannot set mode {mode:o} on {path:?}: {e}");
+    }
+}
+
+#[cfg(not(unix))]
+fn set_private_file_mode(_path: &Path, _mode: u32) {}
+
 const METRICS_INTERVAL_SECS: u64 = 60;
 
 /// One `[[apps.filesync.shares]]` client share entry.
@@ -310,6 +321,10 @@ impl App for FileSyncApp {
             show_in_nav: false,
             subscriptions: &[
                 "core.user.deleted",
+                "core.group.created",
+                "core.group.deleted",
+                "core.group.member_added",
+                "core.group.member_removed",
                 "share.created",
                 "share.deleted",
                 "grant_added",
@@ -325,6 +340,7 @@ impl App for FileSyncApp {
                 "filesync.client_joined",
                 "security.known_client.pending",
                 "security.known_client.approved",
+                "security.known_client.resync_approved",
                 "security.known_client.rejected",
                 "security.known_client.revoked",
                 "security.known_client.updated",
@@ -345,6 +361,7 @@ impl App for FileSyncApp {
                 format!("filesync: cannot create state dir {filesync_dir:?}: {e}"),
             ))
         })?;
+        set_private_file_mode(&filesync_dir, 0o700);
 
         let exclusions = cfg.exclusions();
         log::info!(
@@ -643,7 +660,7 @@ impl App for FileSyncApp {
                         "note": "known-clients management is only available in server mode"
                     })));
                 };
-                let kc = kc_arc.lock();
+                let mut kc = kc_arc.lock();
                 let clients: Vec<_> = kc
                     .list()
                     .iter()
@@ -654,14 +671,21 @@ impl App for FileSyncApp {
                             "label":          c.label,
                             "status":         c.status.as_str(),
                             "addr":           c.addr,
-                            "first_seen_ms":  c.first_seen_ms,
-                            "last_seen_ms":   c.last_seen_ms,
-                            "bound_user":     c.bound_user,
-                            "requested_user": c.requested_user,
+                            "first_seen_ms":       c.first_seen_ms,
+                            "last_seen_ms":        c.last_seen_ms,
+                            "bound_user":          c.bound_user,
+                            "requested_user":      c.requested_user,
+                            "last_sync_ms":        c.last_sync_ms,
+                            "resync_required":     c.resync_required,
+                            "resync_approved_ms":  c.resync_approved_ms,
                         })
                     })
                     .collect();
-                Some(HttpResponse::ok_json(json!({ "clients": clients })))
+                Some(HttpResponse::ok_json(json!({
+                    "clients": clients,
+                    "pending_cap": crate::known_hosts::MAX_PENDING_CLIENTS,
+                    "pending_ttl_ms": crate::known_hosts::PENDING_CLIENT_TTL_MS,
+                })))
             }
 
             ("POST", "/client-requests") => Some(self.handle_client_request(state, req)),
@@ -680,10 +704,11 @@ impl App for FileSyncApp {
                     Err(e) => return Some(HttpResponse::bad_request(e)),
                 };
                 let actor = actor_name(req);
-                let (node_id, label, bound_user, requested_user) = {
+                let (node_id, label, bound_user, requested_user, bound_changed) = {
                     let mut kc = kc_arc.lock();
-                    let Some(existing_requested) =
-                        kc.get(fp).map(|c| c.requested_user.clone())
+                    let Some((existing_requested, old_bound)) = kc
+                        .get(fp)
+                        .map(|c| (c.requested_user.clone(), c.bound_user.clone()))
                     else {
                         return Some(HttpResponse::not_found(format!(
                             "no client with fingerprint {fp}"
@@ -711,8 +736,14 @@ impl App for FileSyncApp {
                         label,
                         c.bound_user.clone(),
                         c.requested_user.clone(),
+                        c.bound_user != old_bound,
                     )
                 };
+                if bound_changed {
+                    if let Some(server) = &state.server {
+                        server.disconnect_fingerprint(fp, "client binding changed");
+                    }
+                }
                 state.bus.publish(
                     "filesync",
                     "security.known_client.approved",
@@ -738,6 +769,60 @@ impl App for FileSyncApp {
                 })))
             }
 
+            ("POST", sub)
+                if sub.starts_with("/known-clients/") && sub.ends_with("/approve-resync") =>
+            {
+                let fp = sub
+                    .trim_start_matches("/known-clients/")
+                    .trim_end_matches("/approve-resync");
+                let Some(ref kc_arc) = state.known_clients else {
+                    return Some(HttpResponse::bad_request(
+                        "known-clients management is only available in server mode".to_string(),
+                    ));
+                };
+                let actor = actor_name(req);
+                let now = crate::ledger::now_ms();
+                let (node_id, label) = {
+                    let mut kc = kc_arc.lock();
+                    let Some((node_id, label)) = kc
+                        .get(fp)
+                        .map(|c| (c.node_id.clone(), c.label.clone()))
+                    else {
+                        return Some(HttpResponse::not_found(format!(
+                            "no client with fingerprint {fp}"
+                        )));
+                    };
+                    if !kc.approve_resync(fp, now) {
+                        return Some(HttpResponse::not_found(format!(
+                            "no client with fingerprint {fp}"
+                        )));
+                    }
+                    (node_id, label)
+                };
+                state.bus.publish(
+                    "filesync",
+                    "security.known_client.resync_approved",
+                    json!({
+                        "fingerprint": fp,
+                        "node_id": node_id,
+                        "resync_approved_ms": now,
+                        "actor": actor,
+                    }),
+                );
+                log::info!(
+                    target: "audit",
+                    "filesync: client resync approved — {} fp={}… actor={actor}",
+                    crate::known_hosts::client_ref(&node_id, &label),
+                    &fp[..16.min(fp.len())]
+                );
+                Some(HttpResponse::ok_json(json!({
+                    "ok": true,
+                    "fingerprint": fp,
+                    "resync_approved_ms": now,
+                    "resync_required": false,
+                })))
+            }
+
             ("POST", sub) if sub.starts_with("/known-clients/") && sub.ends_with("/reject") => {
                 let fp = sub
                     .trim_start_matches("/known-clients/")
@@ -757,6 +842,9 @@ impl App for FileSyncApp {
                     }
                     client_identity(&kc, fp)
                 };
+                if let Some(server) = &state.server {
+                    server.disconnect_fingerprint(fp, "client rejected");
+                }
                 state.bus.publish(
                     "filesync",
                     "security.known_client.rejected",
@@ -848,6 +936,9 @@ impl App for FileSyncApp {
                     }
                     node_id
                 };
+                if let Some(server) = &state.server {
+                    server.disconnect_fingerprint(fp, "client revoked");
+                }
                 state.bus.publish(
                     "filesync",
                     "security.known_client.revoked",
@@ -983,6 +1074,21 @@ impl App for FileSyncApp {
                 }
                 log::info!("filesync: stopped engine for deleted share {share_id}");
             }
+            "core.group.created"
+            | "core.group.deleted"
+            | "core.group.member_added"
+            | "core.group.member_removed" => {
+                let state = self.state.read();
+                let Some(state) = state.as_ref() else {
+                    return;
+                };
+                let Some(server) = &state.server else {
+                    return;
+                };
+                for share in state.shares.shares() {
+                    server.recompute_access(&share.id);
+                }
+            }
             "grant_added" | "grant_revoked" => {
                 let state = self.state.read();
                 let Some(state) = state.as_ref() else {
@@ -1117,11 +1223,17 @@ fn share_engine(
             headers: HashMap::new(),
             body: serde_json::to_vec(&json!({ "error": "share engine offline" }))
                 .unwrap_or_default(),
+            stream: None,
         })
 }
 
 fn view_for(state: &State, auth: &AuthContext, share_id: &str) -> AccessView {
-    AccessView::new(Arc::clone(&state.shares), auth.clone(), share_id.to_string())
+    AccessView::new_with_users(
+        Arc::clone(&state.shares),
+        Arc::clone(&state.user_store),
+        auth.clone(),
+        share_id.to_string(),
+    )
 }
 
 impl FileSyncApp {
@@ -1232,6 +1344,24 @@ impl FileSyncApp {
                         c.bound_user.clone(),
                     )
                 };
+                // Ownership: only the original requester or an admin may
+                // change/update requested_user on an existing pending record.
+                if old_requested.as_deref() != Some(auth.username.as_str())
+                    && !auth.is_admin()
+                {
+                    drop(kc);
+                    let body = serde_json::to_vec(&json!({
+                        "error": "only the requesting user or an admin may change a pending client request"
+                    }))
+                    .unwrap_or_default();
+                    return HttpResponse {
+                        status: 403,
+                        content_type: "application/json".into(),
+                        headers: HashMap::new(),
+                        body,
+                        stream: None,
+                    };
+                }
                 let changed = old_requested.as_deref() != Some(requested_user.as_str());
                 if changed {
                     kc.set_requested_user(&fp, Some(requested_user.clone()));
@@ -1348,6 +1478,17 @@ impl FileSyncApp {
                 },
                 "count": rec.count,
             })),
+            Err(e) if e.contains("sync_suspended") => HttpResponse {
+                status: 503,
+                content_type: "application/json".into(),
+                headers: HashMap::new(),
+                body: serde_json::to_vec(&json!({
+                    "error": e,
+                    "sync_suspended": true,
+                }))
+                .unwrap_or_default(),
+                stream: None,
+            },
             Err(e) => HttpResponse::not_found(e),
         }
     }
@@ -1394,14 +1535,32 @@ impl FileSyncApp {
                 continue;
             }
             let engine = state.registry.read().get(&share.id).cloned();
-            let (file_count, dir_count, bytes, offline, scan_incomplete) = match &engine {
+            let (
+                file_count,
+                dir_count,
+                bytes,
+                offline,
+                scan_incomplete,
+                ledger_error,
+                sync_suspended,
+            ) = match &engine {
                 Some(eng) => {
                     let m = eng.get_manifest();
                     let (fc, dc, tb) = crate::client::count_manifest(&m);
-                    let offline = eng.check_marker().is_err();
-                    (fc as u64, dc as u64, tb, offline, eng.scan_incomplete())
+                    let ledger_error = eng.ledger_error();
+                    let sync_suspended = ledger_error.is_some();
+                    let offline = eng.check_marker().is_err() || sync_suspended;
+                    (
+                        fc as u64,
+                        dc as u64,
+                        tb,
+                        offline,
+                        eng.scan_incomplete(),
+                        ledger_error,
+                        sync_suspended,
+                    )
                 }
-                None => (0, 0, 0, true, false),
+                None => (0, 0, 0, true, false, None, false),
             };
             let role = view
                 .regions()
@@ -1434,6 +1593,8 @@ impl FileSyncApp {
                 "total_bytes":    bytes,
                 "offline":        offline,
                 "scan_incomplete": scan_incomplete,
+                "sync_suspended": sync_suspended,
+                "ledger_error":   ledger_error,
                 "hold_count":     holds.len(),
                 "holds":          holds,
             }));
@@ -1455,11 +1616,14 @@ impl FileSyncApp {
                 .unwrap_or(Role::None);
             let m = ctx.engine.get_manifest();
             let (fc, dc, tb) = crate::client::count_manifest(&m);
-            let offline = matches!(
-                info.status,
-                crate::client::ClientShareStatus::Offline(_)
-                    | crate::client::ClientShareStatus::NeedsAdopt
-            );
+            let ledger_error = ctx.engine.ledger_error();
+            let sync_suspended = ledger_error.is_some();
+            let offline = sync_suspended
+                || matches!(
+                    info.status,
+                    crate::client::ClientShareStatus::Offline(_)
+                        | crate::client::ClientShareStatus::NeedsAdopt
+                );
             let entry = json!({
                 "name": ctx.name,
                 "share_id": cached_id,
@@ -1468,7 +1632,10 @@ impl FileSyncApp {
                 "path": ctx.local,
                 "status": info.status.label(),
                 "status_kind": format!("{:?}", info.status),
+                "last_error": info.last_error,
                 "offline": offline,
+                "sync_suspended": sync_suspended,
+                "ledger_error": ledger_error,
                 "read_only": info.read_only,
                 "detached": info.detached,
                 "role": role.as_str(),
@@ -1595,7 +1762,9 @@ impl FileSyncApp {
             Ok(e) => e,
             Err(r) => return r,
         };
-        match engine.scan() {
+        // A manual admin rescan evaluates all missing manifest entries
+        // (ignoring watcher-tagged live deletes so they cannot suppress a hold).
+        match engine.scan_ignoring_live_delete_tags() {
             Ok(m) => {
                 let mut hold_id: Option<String> = None;
                 if let Some(report) = engine.take_scan_report() {
@@ -1622,13 +1791,32 @@ impl FileSyncApp {
                 }))
             }
             Err(e) => {
-                if e.to_string().contains("offline") {
+                let ledger_error = engine.ledger_error();
+                if ledger_error.is_some() || e.to_string().contains("sync_suspended") {
+                    let msg = ledger_error
+                        .map(|err| {
+                            format!("sync suspended: ledger unreadable or corrupt: {err}")
+                        })
+                        .unwrap_or_else(|| e.to_string());
+                    HttpResponse {
+                        status: 503,
+                        content_type: "application/json".into(),
+                        headers: HashMap::new(),
+                        body: serde_json::to_vec(&json!({
+                            "error": msg,
+                            "sync_suspended": true,
+                        }))
+                        .unwrap_or_default(),
+                        stream: None,
+                    }
+                } else if e.to_string().contains("offline") {
                     HttpResponse {
                         status: 503,
                         content_type: "application/json".into(),
                         headers: HashMap::new(),
                         body: serde_json::to_vec(&json!({ "error": e.to_string() }))
                             .unwrap_or_default(),
+                        stream: None,
                     }
                 } else {
                     HttpResponse::internal_error(e.to_string())
@@ -1867,6 +2055,9 @@ fn hold_to_json(h: HoldRecord) -> serde_json::Value {
         "sample": h.sample,
         "paths_count": h.paths.len(),
         "created_ms": h.created_ms,
+        "client_ref": h.client_ref,
+        "resolved_ms": h.resolved_ms,
+        "delivered_ms": h.delivered_ms,
     })
 }
 
@@ -1986,6 +2177,9 @@ fn load_or_generate_identity(
             let key_bytes = std::fs::read(&key_path)
                 .map_err(|e| format!("cannot read {key_path:?}: {e}"))?;
 
+            set_private_file_mode(dir, 0o700);
+            set_private_file_mode(&key_path, 0o600);
+            set_private_file_mode(&cert_path, 0o600);
             let fp = cert_fingerprint(&cert_bytes);
             log::debug!(
                 "filesync: loaded {name} identity from disk (fp: {}…)",
@@ -2013,6 +2207,7 @@ fn load_or_generate_identity(
             if let Err(e) = std::fs::create_dir_all(dir) {
                 return Err(format!("cannot create dir {dir:?}: {e}"));
             }
+            set_private_file_mode(dir, 0o700);
             write_identity_pair_atomic(
                 dir,
                 &cert_path,
@@ -2062,9 +2257,14 @@ fn write_identity_pair_atomic(
     fn write_tmp(temp: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), String> {
         use std::io::Write;
 
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
             .open(temp)
             .map_err(|e| format!("cannot write {final_path:?}: {e}"))?;
         if let Err(e) = file.write_all(bytes) {
@@ -2075,6 +2275,8 @@ fn write_identity_pair_atomic(
             let _ = std::fs::remove_file(temp);
             return Err(format!("cannot write {final_path:?}: {e}"));
         }
+        drop(file);
+        set_private_file_mode(temp, 0o600);
         Ok(())
     }
 
@@ -2100,6 +2302,8 @@ fn write_identity_pair_atomic(
         cleanup();
         return Err(format!("cannot write {key_path:?}: {e}"));
     }
+    set_private_file_mode(cert_path, 0o600);
+    set_private_file_mode(key_path, 0o600);
     Ok(())
 }
 

@@ -36,6 +36,4 @@ fn framework_default_matches_serde_defaults() {
     let d = FrameworkSection::default();
     assert_eq!(d.http_addr, from_serde.http_addr);
     assert_eq!(d.log_level, from_serde.log_level);
-    assert_eq!(d.http_token, from_serde.http_token);
-    assert_eq!(d.web_root, from_serde.web_root);
 }

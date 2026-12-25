@@ -64,6 +64,8 @@ fn file_bundle(rel: &str, content: &[u8]) -> FileBundle {
             },
             content: content.to_vec(),
             action_ms: None,
+
+            base_hash: None,
         }],
         bundle_id: 1,
     }
@@ -303,6 +305,8 @@ fn no_conflict_for_directory_entries_in_bundle() {
             },
             content: vec![],
             action_ms: None,
+
+            base_hash: None,
         }],
         bundle_id: 10,
     };
@@ -542,6 +546,8 @@ fn only_conflicted_files_get_copies_in_multi_file_bundle() {
                 },
                 content: b"base1".to_vec(),
                 action_ms: None,
+
+                base_hash: None,
             },
             FileData {
                 metadata: FileMetadata {
@@ -554,6 +560,8 @@ fn only_conflicted_files_get_copies_in_multi_file_bundle() {
                 },
                 content: b"base2".to_vec(),
                 action_ms: None,
+
+                base_hash: None,
             },
         ],
         bundle_id: 1,
@@ -578,6 +586,8 @@ fn only_conflicted_files_get_copies_in_multi_file_bundle() {
                 },
                 content: b"remote update1".to_vec(),
                 action_ms: None,
+
+                base_hash: None,
             },
             FileData {
                 metadata: FileMetadata {
@@ -590,6 +600,8 @@ fn only_conflicted_files_get_copies_in_multi_file_bundle() {
                 },
                 content: b"remote update2".to_vec(),
                 action_ms: None,
+
+                base_hash: None,
             },
         ],
         bundle_id: 2,
@@ -633,6 +645,8 @@ fn unsafe_path_still_rejected_even_with_conflict_logic_active() {
             },
             content: b"evil".to_vec(),
             action_ms: None,
+
+            base_hash: None,
         }],
         bundle_id: 99,
     };
@@ -1099,6 +1113,8 @@ fn regression_apply_bundle_multiple_files_written_correctly() {
                 },
                 content: b"aaa".to_vec(),
                 action_ms: None,
+
+                base_hash: None,
             },
             FileData {
                 metadata: FileMetadata {
@@ -1111,6 +1127,8 @@ fn regression_apply_bundle_multiple_files_written_correctly() {
                 },
                 content: b"bbb".to_vec(),
                 action_ms: None,
+
+                base_hash: None,
             },
         ],
         bundle_id: 5,
@@ -1120,5 +1138,263 @@ fn regression_apply_bundle_multiple_files_written_correctly() {
     assert!(result.conflicts.is_empty());
     assert_eq!(fs::read(dir.join("one.txt")).unwrap(), b"aaa");
     assert_eq!(fs::read(dir.join("two.txt")).unwrap(), b"bbb");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Part 7 – base_hash conflict detection (protocol v12)
+// ═════════════════════════════════════════════════════════════════════════════
+
+fn file_bundle_with_base(
+    rel: &str,
+    content: &[u8],
+    base_hash: Option<[u8; 32]>,
+) -> FileBundle {
+    let hash: [u8; 32] = blake3::hash(content).into();
+    FileBundle {
+        files: vec![FileData {
+            metadata: FileMetadata {
+                change_sequence: 0,
+                rel_path: PathBuf::from(rel),
+                size: content.len() as u64,
+                hash,
+                modified_ms: 1_000,
+                is_dir: false,
+            },
+            content: content.to_vec(),
+            action_ms: None,
+            base_hash,
+        }],
+        bundle_id: 1,
+    }
+}
+
+#[test]
+fn audit_case_edit_a_then_stale_edit_b_from_same_base_conflicts() {
+    let dir = tmp_dir("audit_stale_base");
+    let engine = make_engine(dir.clone());
+    let rel = "shared.txt";
+    let base = b"base content";
+    let base_hash: [u8; 32] = blake3::hash(base).into();
+    let hash_a: [u8; 32] = blake3::hash(b"edit A").into();
+
+    engine
+        .apply_bundle(&file_bundle_with_base(rel, base, None))
+        .unwrap();
+    assert_eq!(engine.synced_hash(Path::new(rel)), Some(base_hash));
+
+    // Edit A is based on the current manifest -> clean update.
+    let res_a = engine
+        .apply_bundle(&file_bundle_with_base(rel, b"edit A", Some(base_hash)))
+        .unwrap();
+    assert!(
+        res_a.conflicts.is_empty(),
+        "edit A based on the manifest must be clean: {:?}",
+        res_a.conflicts
+    );
+    assert_eq!(fs::read(dir.join(rel)).unwrap(), b"edit A");
+    assert_eq!(engine.synced_hash(Path::new(rel)), Some(hash_a));
+
+    // Edit B was made from the same ancestor base -> stale base conflict.
+    let res_b = engine
+        .apply_bundle(&file_bundle_with_base(rel, b"edit B", Some(base_hash)))
+        .unwrap();
+    assert_eq!(res_b.conflicts.len(), 1, "stale base must conflict");
+    let ci = &res_b.conflicts[0];
+    assert_eq!(ci.original_path, PathBuf::from(rel));
+    assert_eq!(
+        fs::read(dir.join(&ci.conflict_copy_path)).unwrap(),
+        b"edit A",
+        "conflict copy must preserve the current local content (edit A)"
+    );
+    assert_eq!(fs::read(dir.join(rel)).unwrap(), b"edit B");
+    let expected_b: [u8; 32] = blake3::hash(b"edit B").into();
+    assert_eq!(
+        engine.get_manifest().files[&PathBuf::from(rel)].hash,
+        expected_b
+    );
+    assert_eq!(engine.synced_hash(Path::new(rel)), Some(expected_b));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn matching_base_hash_with_disk_divergence_conflicts() {
+    let dir = tmp_dir("matching_base");
+    let engine = make_engine(dir.clone());
+    let rel = "doc.txt";
+    let base = b"base";
+    let base_hash: [u8; 32] = blake3::hash(base).into();
+    engine
+        .apply_bundle(&file_bundle_with_base(rel, base, None))
+        .unwrap();
+    // Local unsynced edit on disk.
+    fs::write(dir.join(rel), b"local scratch").unwrap();
+    // Incoming edit explicitly based on the manifest (base == manifest), but
+    // the on-disk content diverged, so it must still conflict-copy.
+    let res = engine
+        .apply_bundle(&file_bundle_with_base(rel, b"incoming", Some(base_hash)))
+        .unwrap();
+    assert_eq!(
+        res.conflicts.len(),
+        1,
+        "unsynced local divergence must conflict even when base matches manifest"
+    );
+    assert_eq!(
+        fs::read(dir.join(&res.conflicts[0].conflict_copy_path)).unwrap(),
+        b"local scratch"
+    );
+    assert_eq!(fs::read(dir.join(rel)).unwrap(), b"incoming");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn none_base_keeps_legacy_overwrite_behavior() {
+    let dir = tmp_dir("legacy_none_base");
+    let engine = make_engine(dir.clone());
+    let rel = "legacy.txt";
+    engine
+        .apply_bundle(&file_bundle_with_base(rel, b"v0", None))
+        .unwrap();
+    // Sequential legacy edits without base hashes still look clean when disk
+    // matches the manifest (no conflict copy).
+    let res_a = engine
+        .apply_bundle(&file_bundle_with_base(rel, b"v1", None))
+        .unwrap();
+    assert!(res_a.conflicts.is_empty());
+    let res_b = engine
+        .apply_bundle(&file_bundle_with_base(rel, b"v2", None))
+        .unwrap();
+    assert!(res_b.conflicts.is_empty());
+    assert_eq!(fs::read(dir.join(rel)).unwrap(), b"v2");
+    // Legacy two-sided divergence still conflicts.
+    fs::write(dir.join(rel), b"local divergence").unwrap();
+    let res_c = engine
+        .apply_bundle(&file_bundle_with_base(rel, b"remote v3", None))
+        .unwrap();
+    assert_eq!(res_c.conflicts.len(), 1);
+    assert_eq!(
+        fs::read(dir.join(&res_c.conflicts[0].conflict_copy_path)).unwrap(),
+        b"local divergence"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn large_file_stale_base_hash_produces_conflict_copy() {
+    let dir = tmp_dir("large_stale_base");
+    let engine = make_engine(dir.clone());
+    let rel = "big.bin";
+    let base = b"base";
+    let base_hash: [u8; 32] = blake3::hash(base).into();
+    let edit_a = b"edit A";
+    let edit_b = b"edit B";
+    let hash_b: [u8; 32] = blake3::hash(edit_b).into();
+
+    engine
+        .apply_bundle(&file_bundle_with_base(rel, base, None))
+        .unwrap();
+    engine
+        .apply_bundle(&file_bundle_with_base(rel, edit_a, Some(base_hash)))
+        .unwrap();
+    // Disk/manifest now hold edit A; a large-file upload based on the old
+    // base is stale and must conflict-copy edit A.
+    let meta = FileMetadata {
+        change_sequence: 0,
+        rel_path: PathBuf::from(rel),
+        size: edit_b.len() as u64,
+        hash: hash_b,
+        modified_ms: 2_000,
+        is_dir: false,
+    };
+    engine
+        .begin_large_file_with_action_and_base(meta, 1, None, Some(base_hash))
+        .unwrap();
+    engine
+        .receive_large_file_chunk(&PathBuf::from(rel), 0, edit_b)
+        .unwrap();
+    match engine.finish_large_file(&PathBuf::from(rel), hash_b).unwrap() {
+        FinishResult::CommittedWithConflict(ci) => {
+            assert_eq!(ci.original_path, PathBuf::from(rel));
+            assert_eq!(fs::read(dir.join(&ci.conflict_copy_path)).unwrap(), edit_a);
+        }
+        other => panic!("expected CommittedWithConflict, got {other:?}"),
+    }
+    assert_eq!(fs::read(dir.join(rel)).unwrap(), edit_b);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn large_file_matching_base_hash_is_clean() {
+    let dir = tmp_dir("large_matching_base");
+    let engine = make_engine(dir.clone());
+    let rel = "big2.bin";
+    let base = b"base";
+    let base_hash: [u8; 32] = blake3::hash(base).into();
+    let incoming = b"updated";
+    let hash: [u8; 32] = blake3::hash(incoming).into();
+    engine
+        .apply_bundle(&file_bundle_with_base(rel, base, None))
+        .unwrap();
+    let meta = FileMetadata {
+        change_sequence: 0,
+        rel_path: PathBuf::from(rel),
+        size: incoming.len() as u64,
+        hash,
+        modified_ms: 2_000,
+        is_dir: false,
+    };
+    engine
+        .begin_large_file_with_action_and_base(meta, 1, None, Some(base_hash))
+        .unwrap();
+    engine
+        .receive_large_file_chunk(&PathBuf::from(rel), 0, incoming)
+        .unwrap();
+    match engine.finish_large_file(&PathBuf::from(rel), hash).unwrap() {
+        FinishResult::Committed => {}
+        other => panic!("expected Committed, got {other:?}"),
+    }
+    assert_eq!(fs::read(dir.join(rel)).unwrap(), incoming);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn large_file_matching_base_hash_with_disk_divergence_conflicts() {
+    let dir = tmp_dir("large_matching_base_diverged");
+    let engine = make_engine(dir.clone());
+    let rel = "big3.bin";
+    let base = b"base";
+    let base_hash: [u8; 32] = blake3::hash(base).into();
+    let incoming = b"updated";
+    let hash: [u8; 32] = blake3::hash(incoming).into();
+    engine
+        .apply_bundle(&file_bundle_with_base(rel, base, None))
+        .unwrap();
+    // Unsynced local edit on disk after the manifest was recorded.
+    fs::write(dir.join(rel), b"local scratch").unwrap();
+    let meta = FileMetadata {
+        change_sequence: 0,
+        rel_path: PathBuf::from(rel),
+        size: incoming.len() as u64,
+        hash,
+        modified_ms: 2_000,
+        is_dir: false,
+    };
+    engine
+        .begin_large_file_with_action_and_base(meta, 1, None, Some(base_hash))
+        .unwrap();
+    engine
+        .receive_large_file_chunk(&PathBuf::from(rel), 0, incoming)
+        .unwrap();
+    match engine.finish_large_file(&PathBuf::from(rel), hash).unwrap() {
+        FinishResult::CommittedWithConflict(ci) => {
+            assert_eq!(ci.original_path, PathBuf::from(rel));
+            assert_eq!(
+                fs::read(dir.join(&ci.conflict_copy_path)).unwrap(),
+                b"local scratch"
+            );
+        }
+        other => panic!("expected CommittedWithConflict, got {other:?}"),
+    }
+    assert_eq!(fs::read(dir.join(rel)).unwrap(), incoming);
     fs::remove_dir_all(&dir).unwrap();
 }

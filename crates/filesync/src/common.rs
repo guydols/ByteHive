@@ -60,6 +60,26 @@ pub fn clamp_future_stamp(raw_ms: u64, peer: &str, what: &str, log_prefix: &str)
     }
 }
 
+/// Clamp every ledger DTO's `deleted_at_ms` (tombstones and alive records)
+/// with [`clamp_future_stamp`] before threshold/known comparisons or merge.
+pub fn clamp_ledger_entries(
+    entries: &mut [TombstoneDto],
+    peer: &str,
+    log_prefix: &str,
+) -> usize {
+    let mut clamped = 0usize;
+    for e in entries.iter_mut() {
+        let old = e.deleted_at_ms;
+        let what = if e.alive { "ledger alive" } else { "ledger tombstone" };
+        let new = clamp_future_stamp(old, peer, what, log_prefix);
+        if new != old {
+            e.deleted_at_ms = new;
+            clamped += 1;
+        }
+    }
+    clamped
+}
+
 /// [`clamp_future_stamp`] for optional stamps (`None` passes through).
 pub fn clamp_future_stamp_opt(
     raw_ms: Option<u64>,
@@ -105,6 +125,10 @@ pub struct PendingChanges {
     pub last_full_scan: Instant,
     /// Report from the most recent `periodic_rescan` scan, if any.
     pub last_scan_report: Option<ScanTripwireReport>,
+    /// Watcher requested an immediate rescan (overflow/watch failure).
+    rescan_required: bool,
+    /// Last time a forced rescan ran (debounces repeated storms).
+    last_forced_rescan: Option<Instant>,
 }
 
 impl PendingChanges {
@@ -119,6 +143,8 @@ impl PendingChanges {
             last_event: Instant::now(),
             last_full_scan: Instant::now(),
             last_scan_report: None,
+            rescan_required: false,
+            last_forced_rescan: None,
         }
     }
 
@@ -166,6 +192,10 @@ impl PendingChanges {
                     self.last_event = Instant::now();
                 }
             }
+            FsEvent::RescanRequired => {
+                self.rescan_required = true;
+                self.last_event = Instant::now();
+            }
             FsEvent::Renamed(from, to) => {
                 if !engine.is_suppressed(&from)
                     && !engine.is_suppressed(&to)
@@ -188,9 +218,25 @@ impl PendingChanges {
     }
 
     pub fn periodic_rescan(&mut self, engine: &SyncEngine, label: &str) {
-        if self.last_full_scan.elapsed().as_secs() < engine.full_scan_interval_secs() {
+        let flagged = self.rescan_required || engine.take_rescan_requested();
+        if !flagged
+            && self.last_full_scan.elapsed().as_secs() < engine.full_scan_interval_secs()
+        {
             return;
         }
+        if flagged
+            && self
+                .last_forced_rescan
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(250))
+        {
+            // Debounce storms from repeated overflow/watch failures.
+            self.rescan_required = true;
+            return;
+        }
+        if flagged {
+            self.last_forced_rescan = Some(Instant::now());
+        }
+        self.rescan_required = false;
         // Drop pending work for paths that are now excluded so a stale
         // pre-toggle action cannot be flushed.
         self.changes.retain(|p| !engine.is_excluded(p));
@@ -331,10 +377,12 @@ impl PendingChanges {
         &mut self,
         engine: &SyncEngine,
     ) -> (Vec<PathBuf>, usize, u64) {
-        // Exclusion takes precedence: a now-excluded delete must neither be
-        // sent nor record a tombstone.
-        self.deletes.retain(|p| !engine.is_excluded(p));
-        self.delete_origins.retain(|p, _| !engine.is_excluded(p));
+        // Exclusion and held deletes take precedence: a now-excluded or
+        // tripwire-held delete must neither be sent nor record a tombstone.
+        self.deletes
+            .retain(|p| !engine.is_excluded(p) && !engine.is_path_held(p));
+        self.delete_origins
+            .retain(|p, _| !engine.is_excluded(p) && !engine.is_path_held(p));
         let (mut paths, original_count) = self.take_deletes(engine.root());
         if original_count < paths.len() {
             // Extras are appended by expand_deleted_ancestors; prune any
@@ -563,6 +611,7 @@ pub fn handle_recv_large_file_start(
     metadata: FileMetadata,
     total_chunks: u32,
     action_ms: Option<u64>,
+    base_hash: Option<[u8; 32]>,
     peer: &str,
     log_prefix: &str,
 ) -> io::Result<()> {
@@ -572,7 +621,7 @@ pub fn handle_recv_large_file_start(
     }
     let action_ms = clamp_future_stamp_opt(action_ms, peer, "large-file-start", log_prefix);
     engine
-        .begin_large_file_with_action(metadata, total_chunks, action_ms)
+        .begin_large_file_with_action_and_base(metadata, total_chunks, action_ms, base_hash)
         .map_err(|e| {
             error!("{log_prefix}: large_file_start from {peer}: {e}");
             e
@@ -703,6 +752,7 @@ pub fn handle_recv_delete_with_meta(
     peer: &str,
     bus: &Option<Arc<MessageBus>>,
     log_prefix: &str,
+    share_id: Option<&str>,
 ) -> io::Result<usize> {
     let deleted_at_ms = clamp_future_stamp(deleted_at_ms, peer, "delete", log_prefix);
     let paths: Vec<PathBuf> = paths
@@ -716,15 +766,24 @@ pub fn handle_recv_delete_with_meta(
     let n = engine.apply_deletes(&paths, deleted_at_ms, deleter)?;
     info!("{log_prefix}: -{n} path(s) from {peer}");
     if let Some(ref bus) = bus {
+        let mut payload = serde_json::json!({
+            "paths": paths,
+            "node": peer,
+            "deleted_at_ms": deleted_at_ms,
+            "deleter": deleter,
+        });
+        if let Some(sid) = share_id {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "share_id".to_string(),
+                    serde_json::Value::String(sid.to_string()),
+                );
+            }
+        }
         bus.publish(
             "filesync",
             "filesync.file_deleted",
-            serde_json::json!({
-                "paths": paths,
-                "node": peer,
-                "deleted_at_ms": deleted_at_ms,
-                "deleter": deleter,
-            }),
+            payload,
         );
         bus.publish(
             "filesync",
@@ -758,6 +817,7 @@ pub fn handle_recv_delete(
         peer,
         bus,
         log_prefix,
+        None,
     )
 }
 
@@ -769,6 +829,7 @@ pub fn handle_recv_rename(
     peer: &str,
     bus: &Option<Arc<MessageBus>>,
     log_prefix: &str,
+    share_id: Option<&str>,
 ) -> io::Result<()> {
     if engine.is_excluded(from) || engine.is_excluded(to) {
         info!("{log_prefix}: skipping excluded rename {from:?} → {to:?} from {peer}");
@@ -778,14 +839,23 @@ pub fn handle_recv_rename(
     engine.apply_rename_at(from, to, action_ms, peer)?;
     info!("{log_prefix}: renamed {from:?} → {to:?} from {peer}");
     if let Some(ref bus) = bus {
+        let mut payload = serde_json::json!({
+            "from": from,
+            "to":   to,
+            "node": peer,
+        });
+        if let Some(sid) = share_id {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert(
+                    "share_id".to_string(),
+                    serde_json::Value::String(sid.to_string()),
+                );
+            }
+        }
         bus.publish(
             "filesync",
             "filesync.file_renamed",
-            serde_json::json!({
-                "from": from,
-                "to":   to,
-                "node": peer,
-            }),
+            payload,
         );
     }
     Ok(())

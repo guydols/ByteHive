@@ -165,3 +165,235 @@ fn validate_share_name_rules() {
     assert!(validate_share_name("bad\nname").is_err());
     assert!(validate_share_name(&"x".repeat(65)).is_err());
 }
+
+fn grant_on(share: &str, pt: &str, principal: &str, role: &str, prefix: &str) -> GrantDef {
+    GrantDef {
+        share_id: share.into(),
+        principal_type: pt.into(),
+        principal: principal.into(),
+        role: role.into(),
+        prefix: prefix.into(),
+    }
+}
+
+fn two_share_store(grants: Vec<GrantDef>) -> Arc<ShareStore> {
+    let cfg = FrameworkConfig {
+        shares: vec![
+            ShareDef {
+                id: "s1".into(),
+                name: "One".into(),
+                path: "/tmp/one".into(),
+                owner: "owner".into(),
+            },
+            ShareDef {
+                id: "s2".into(),
+                name: "Two".into(),
+                path: "/tmp/two".into(),
+                owner: "owner".into(),
+            },
+        ],
+        grants,
+        ..Default::default()
+    };
+    ShareStore::from_config(&cfg, None)
+}
+
+#[test]
+fn rename_prefixes_moves_exact_and_descendants_with_component_boundary() {
+    let s = two_share_store(vec![
+        grant("user", "alice", "editor", "foo"),
+        grant("group", "g", "viewer", "foo/bar"),
+        grant("user", "bob", "viewer", "foobar"),
+        grant("group", "root", "viewer", ""),
+        grant_on("s2", "user", "alice", "editor", "foo"),
+    ]);
+    let report = s.rename_prefixes("s1", " foo/ ", "baz/").unwrap();
+    assert_eq!(report, GrantChangeReport { moved: 2, merged: 0 });
+
+    let s1_grants = s.grants_for_share("s1");
+    assert!(s1_grants
+        .iter()
+        .any(|g| g.principal == "alice" && g.prefix == "baz" && g.role == "editor"));
+    assert!(s1_grants
+        .iter()
+        .any(|g| g.principal == "g" && g.prefix == "baz/bar" && g.role == "viewer"));
+    assert!(s1_grants.iter().any(|g| g.principal == "bob" && g.prefix == "foobar"));
+    assert!(s1_grants.iter().any(|g| g.principal == "root" && g.prefix.is_empty()));
+
+    // Other shares are untouched.
+    let s2_grants = s.grants_for_share("s2");
+    assert_eq!(s2_grants.len(), 1);
+    assert_eq!(s2_grants[0].prefix, "foo");
+
+    // Ancestor grants are untouched when renaming a nested prefix.
+    let s = store_with(vec![
+        grant("user", "parent", "viewer", "parent"),
+        grant("user", "child", "editor", "parent/child"),
+        grant("user", "deep", "viewer", "parent/child/grand"),
+    ]);
+    let report = s.rename_prefixes("s1", "parent/child", "moved").unwrap();
+    assert_eq!(report, GrantChangeReport { moved: 2, merged: 0 });
+    let grants = s.grants_for_share("s1");
+    assert!(grants.iter().any(|g| g.principal == "parent" && g.prefix == "parent"));
+    assert!(grants.iter().any(|g| g.principal == "child" && g.prefix == "moved"));
+    assert!(grants.iter().any(|g| g.principal == "deep" && g.prefix == "moved/grand"));
+    assert!(!grants.iter().any(|g| g.prefix.starts_with("parent/child")));
+}
+
+#[test]
+fn rename_prefixes_merges_collisions_with_stronger_role() {
+    let s = store_with(vec![
+        grant("user", "alice", "viewer", "old"),
+        grant("user", "alice", "editor", "new"),
+        grant("user", "alice", "none", "old/sub"),
+        grant("group", "g", "editor", "old/g"),
+        grant("user", "bob", "viewer", "new2"),
+        grant("user", "bob", "editor", "old2"),
+    ]);
+    let report = s.rename_prefixes("s1", "old", "new").unwrap();
+    // old -> new merges into existing alice/new; old/sub and old/g move.
+    assert_eq!(report.merged, 1);
+    assert_eq!(report.moved, 3);
+
+    let grants = s.grants_for_share("s1");
+    let alice_at_new: Vec<&GrantDef> = grants
+        .iter()
+        .filter(|g| g.principal == "alice" && g.prefix == "new")
+        .collect();
+    assert_eq!(alice_at_new.len(), 1);
+    assert_eq!(alice_at_new[0].role, "editor");
+    assert!(grants.iter().any(|g| g.principal == "alice" && g.prefix == "new/sub" && g.role == "none"));
+    assert!(grants.iter().any(|g| g.principal == "g" && g.prefix == "new/g" && g.role == "editor"));
+    // Component boundary: "new2"/"old2" untouched.
+    assert!(grants.iter().any(|g| g.principal == "bob" && g.prefix == "new2"));
+    assert!(grants.iter().any(|g| g.principal == "bob" && g.prefix == "old2"));
+    assert!(!grants.iter().any(|g| g.prefix == "old" || g.prefix == "old/sub" || g.prefix == "old/g"));
+
+    // Moving an editor onto an existing viewer upgrades the existing role.
+    let s2 = store_with(vec![
+        grant("user", "carol", "viewer", "dest"),
+        grant("user", "carol", "editor", "src"),
+    ]);
+    let report = s2.rename_prefixes("s1", "src", "dest").unwrap();
+    assert_eq!(report, GrantChangeReport { moved: 1, merged: 1 });
+    let grants = s2.grants_for_share("s1");
+    let carol: Vec<&GrantDef> = grants.iter().filter(|g| g.principal == "carol").collect();
+    assert_eq!(carol.len(), 1);
+    assert_eq!(carol[0].prefix, "dest");
+    assert_eq!(carol[0].role, "editor");
+}
+
+#[test]
+fn rename_prefixes_validation_noop_and_persist_failure() {
+    let s = store_with(vec![grant("user", "alice", "editor", "old")]);
+    assert_eq!(
+        s.rename_prefixes("s1", "old", "old/").unwrap(),
+        GrantChangeReport::default()
+    );
+    assert_eq!(
+        s.rename_prefixes("s1", "missing", "new").unwrap(),
+        GrantChangeReport::default()
+    );
+    assert!(matches!(
+        s.rename_prefixes("s1", "../escape", "new"),
+        Err(ShareError::Invalid(_))
+    ));
+    assert!(matches!(
+        s.rename_prefixes("missing", "old", "new"),
+        Err(ShareError::NotFound(_))
+    ));
+
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"file").unwrap();
+    let cfg = FrameworkConfig {
+        shares: vec![ShareDef {
+            id: "s1".into(),
+            name: "Docs".into(),
+            path: "/tmp/docs".into(),
+            owner: "owner".into(),
+        }],
+        grants: vec![grant("user", "alice", "editor", "old")],
+        ..Default::default()
+    };
+    let store = ShareStore::from_config(&cfg, Some(blocker.join("config.toml")));
+    let before = store.grants_for_share("s1");
+    let err = store.rename_prefixes("s1", "old", "new").unwrap_err();
+    assert!(matches!(err, ShareError::Persist(_)), "{err:?}");
+    assert_eq!(store.grants_for_share("s1"), before);
+}
+
+#[test]
+fn revoke_prefixes_removes_exact_descendants_and_respects_boundaries() {
+    let s = two_share_store(vec![
+        grant("user", "alice", "editor", "old"),
+        grant("user", "bob", "viewer", "old/sub"),
+        grant("user", "carol", "viewer", "old2"),
+        grant("user", "dave", "viewer", ""),
+        grant("user", "frank", "viewer", "parent"),
+        grant("user", "gina", "editor", "parent/child"),
+        grant("user", "henry", "viewer", "parent/child/x"),
+        grant_on("s2", "user", "alice", "editor", "old"),
+    ]);
+
+    // No-op cases.
+    assert_eq!(s.revoke_prefixes("s1", &[]).unwrap(), 0);
+    assert_eq!(s.revoke_prefixes("s1", &["missing".into()]).unwrap(), 0);
+    assert!(matches!(
+        s.revoke_prefixes("s1", &["../bad".into()]),
+        Err(ShareError::Invalid(_))
+    ));
+    assert!(matches!(
+        s.revoke_prefixes("missing", &["old".into()]),
+        Err(ShareError::NotFound(_))
+    ));
+
+    assert_eq!(s.revoke_prefixes("s1", &[" old/ ".into()]).unwrap(), 2);
+    let grants = s.grants_for_share("s1");
+    assert!(!grants.iter().any(|g| g.principal == "alice"));
+    assert!(!grants.iter().any(|g| g.principal == "bob"));
+    assert!(grants.iter().any(|g| g.principal == "carol" && g.prefix == "old2"));
+    assert!(grants.iter().any(|g| g.principal == "dave" && g.prefix.is_empty()));
+    assert_eq!(s.grants_for_share("s2").len(), 1);
+    assert_eq!(s.revoke_prefixes("s1", &["old".into()]).unwrap(), 0);
+
+    // Ancestors and siblings above the revoked prefix stay; descendants go.
+    assert_eq!(
+        s.revoke_prefixes("s1", &["parent/child".into()]).unwrap(),
+        2
+    );
+    let grants = s.grants_for_share("s1");
+    assert!(grants.iter().any(|g| g.principal == "frank" && g.prefix == "parent"));
+    assert!(!grants.iter().any(|g| g.principal == "gina"));
+    assert!(!grants.iter().any(|g| g.principal == "henry"));
+
+    // Empty root prefix revokes all remaining grants for that share.
+    assert_eq!(s.revoke_prefixes("s1", &[String::new()]).unwrap(), grants.len());
+    assert!(s.grants_for_share("s1").is_empty());
+    assert_eq!(s.grants_for_share("s2").len(), 1);
+}
+
+#[test]
+fn revoke_prefixes_persist_failure_leaves_grants_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, b"file").unwrap();
+    let cfg = FrameworkConfig {
+        shares: vec![ShareDef {
+            id: "s1".into(),
+            name: "Docs".into(),
+            path: "/tmp/docs".into(),
+            owner: "owner".into(),
+        }],
+        grants: vec![
+            grant("user", "alice", "editor", "old"),
+            grant("user", "bob", "viewer", "old/sub"),
+        ],
+        ..Default::default()
+    };
+    let store = ShareStore::from_config(&cfg, Some(blocker.join("config.toml")));
+    let before = store.grants_for_share("s1");
+    let err = store.revoke_prefixes("s1", &["old".into()]).unwrap_err();
+    assert!(matches!(err, ShareError::Persist(_)), "{err:?}");
+    assert_eq!(store.grants_for_share("s1"), before);
+}

@@ -418,6 +418,8 @@ fn percent_decode_and_query_param_edge_cases() {
     assert_eq!(percent_decode("abc%"), "abc%");
     // Invalid UTF-8 bytes are replaced lossily rather than panicking.
     assert_eq!(percent_decode("%FF"), "\u{FFFD}");
+    // Raw `+` maps to space, while an encoded `%2B` stays a literal plus.
+    assert_eq!(percent_decode("a+b%2Bc"), "a b+c");
 
     assert_eq!(query_param("a=1&b=two+words", "a").as_deref(), Some("1"));
     assert_eq!(query_param("a=1&b=two+words", "b").as_deref(), Some("two words"));

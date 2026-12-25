@@ -47,6 +47,7 @@ fn reject_code() -> impl Strategy<Value = RejectCode> {
         Just(RejectCode::Offline),
         Just(RejectCode::VersionMismatch),
         Just(RejectCode::Other),
+        Just(RejectCode::ResyncRequired),
     ]
 }
 
@@ -71,16 +72,22 @@ fn file_metadata() -> impl Strategy<Value = FileMetadata> {
         )
 }
 
+fn base_hash_strategy() -> impl Strategy<Value = Option<[u8; 32]>> {
+    prop::option::of(uniform32(any::<u8>()))
+}
+
 fn file_data() -> impl Strategy<Value = FileData> {
     (
         file_metadata(),
         prop::collection::vec(any::<u8>(), 0..=32),
         action_stamp(),
+        base_hash_strategy(),
     )
-        .prop_map(|(metadata, content, action_ms)| FileData {
+        .prop_map(|(metadata, content, action_ms, base_hash)| FileData {
             metadata,
             content,
             action_ms,
+            base_hash,
         })
 }
 
@@ -162,11 +169,12 @@ fn message_strategy() -> impl Strategy<Value = Message> {
             .prop_map(|entries| Message::LedgerExchange { entries }),
         (0usize..=1_000_000).prop_map(|received| Message::LedgerAck { received }),
         Just(Message::SyncComplete),
-        (file_metadata(), any::<u32>(), action_stamp()).prop_map(
-            |(metadata, total_chunks, action_ms)| Message::LargeFileStart {
+        (file_metadata(), any::<u32>(), action_stamp(), base_hash_strategy()).prop_map(
+            |(metadata, total_chunks, action_ms, base_hash)| Message::LargeFileStart {
                 metadata,
                 total_chunks,
                 action_ms,
+                base_hash,
             }
         ),
         (
@@ -222,8 +230,8 @@ fn message_strategy() -> impl Strategy<Value = Message> {
         prop::collection::vec(share_list_item(), 0..=3)
             .prop_map(|shares| Message::ShareList { shares }),
         (safe_word(), any::<u64>(), prop::collection::vec(path_strategy(), 0..=3)).prop_map(
-            |(hold_id, count, sample)| Message::TripwireReport {
-                hold_id,
+            |(client_ref, count, sample)| Message::TripwireReport {
+                client_ref,
                 count,
                 sample,
             }
@@ -241,6 +249,18 @@ fn message_strategy() -> impl Strategy<Value = Message> {
                 discard,
                 paths,
                 done,
+            }),
+        (
+            safe_word(),
+            prop::option::of(safe_word()),
+            any::<u64>(),
+            prop::option::of(safe_word()),
+        )
+            .prop_map(|(client_ref, hold_id, count, reason)| Message::TripwireReportAck {
+                client_ref,
+                hold_id,
+                count,
+                reason,
             }),
     ]
 }

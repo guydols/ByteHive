@@ -5,11 +5,12 @@ use crate::fs_util::{
 };
 use bytehive_core::safefs::{EntryKind, RelPath, SafeRoot};
 use bytehive_core::users::AuthContext;
-use bytehive_core::{HttpRequest, HttpResponse, ShareDef};
+use bytehive_core::{HttpRequest, HttpResponse, ShareDef, TrashManager};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io;
+use std::path::PathBuf;
 
 /// Maximum number of search results returned by `/api/notes/search`.
 pub const MAX_SEARCH_RESULTS: usize = 100;
@@ -20,6 +21,7 @@ pub(crate) fn json_status(status: u16, value: Value) -> HttpResponse {
         content_type: "application/json; charset=utf-8".into(),
         headers: HashMap::new(),
         body: serde_json::to_vec(&value).unwrap_or_default(),
+        stream: None,
     }
 }
 
@@ -68,41 +70,10 @@ pub fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
+/// Query parameter decoding: shared percent-decoding plus form-style `+` as
+/// space (kept as a thin wrapper over `bytehive_core::http::percent_decode`).
 pub fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push((h << 4) | l);
-                    i += 3;
-                    continue;
-                }
-                out.push(b'%');
-                i += 1;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    bytehive_core::http::percent_decode(&s.replace('+', " "))
 }
 
 struct ReqCtx {
@@ -546,8 +517,57 @@ impl NotesApp {
             Ok(Some(EntryKind::Other)) => return HttpResponse::not_found("note not found"),
             Err(e) => return map_io(e),
         }
-        if let Err(e) = ctx.safe.remove_file(&full) {
-            return map_io(e);
+        let trash = TrashManager::new(PathBuf::from(&ctx.share.path), None);
+        let deleted_by = if ctx.auth.username.trim().is_empty() {
+            "notes"
+        } else {
+            ctx.auth.username.as_str()
+        };
+        if let Err(e) = trash.move_to_trash_rel(full.as_path(), deleted_by) {
+            return HttpResponse::internal_error(e);
+        }
+        let full_share_path = full.to_string_lossy();
+        if let Err(e) = ctx
+            .state
+            .share_store
+            .revoke_prefixes(&ctx.share.id, &[full_share_path.clone()])
+        {
+            log::error!(
+                "notes: failed to revoke ACL grants after delete share_id={} path={}: {}",
+                ctx.share.id,
+                full_share_path,
+                e
+            );
+            // Put the note back so the filesystem and ACL state stay
+            // consistent; revoke_prefixes leaves grants unchanged on error.
+            let restore_id = trash
+                .list_trash()
+                .into_iter()
+                .rev()
+                .find(|entry| entry.original_path.as_path() == full.as_path())
+                .map(|entry| entry.id);
+            match restore_id {
+                Some(id) => match trash.restore_entry(&id) {
+                    Ok(()) => log::warn!(
+                        "notes: restored deleted note after ACL failure share_id={} path={}",
+                        ctx.share.id,
+                        full_share_path
+                    ),
+                    Err(re) => log::error!(
+                        "CRITICAL notes: failed to restore note after ACL failure share_id={} path={} trash_id={}: {}",
+                        ctx.share.id,
+                        full_share_path,
+                        id,
+                        re
+                    ),
+                },
+                None => log::error!(
+                    "CRITICAL notes: no trash entry found to restore after ACL failure share_id={} path={}",
+                    ctx.share.id,
+                    full_share_path
+                ),
+            }
+            return HttpResponse::internal_error(format!("failed to revoke share grants: {e}"));
         }
         let path_str = rel.to_string_lossy();
         NotesApp::publish_bus(
@@ -658,16 +678,43 @@ impl NotesApp {
             Ok(Some(EntryKind::Other)) => return HttpResponse::not_found("note not found"),
             Err(e) => return map_io(e),
         }
-        match safe_kind(&ctx.safe, &new_full) {
-            Ok(Some(_)) => return json_status(409, json!({ "error": "name taken" })),
-            Ok(None) => {}
-            Err(e) => return map_io(e),
-        }
-        if let Err(e) = ctx.safe.rename(&old_full, &new_full) {
+        if let Err(e) = ctx.safe.rename_noreplace(&old_full, &new_full) {
             if e.kind() == io::ErrorKind::AlreadyExists {
                 return json_status(409, json!({ "error": "name taken" }));
             }
             return map_io(e);
+        }
+        if let Err(e) = ctx.state.share_store.rename_prefixes(
+            &ctx.share.id,
+            &old_share_path,
+            &new_share_path,
+        ) {
+            log::error!(
+                "notes: failed to move ACL grants after rename share_id={} from={} to={}: {}",
+                ctx.share.id,
+                old_share_path,
+                new_share_path,
+                e
+            );
+            // Roll the file back so the path and unchanged grants stay
+            // consistent; rename_prefixes leaves grants unchanged on error.
+            if let Err(re) = ctx.safe.rename_noreplace(&new_full, &old_full) {
+                log::error!(
+                    "CRITICAL notes: failed to roll back rename after ACL failure share_id={} from={} to={}: {}",
+                    ctx.share.id,
+                    old_share_path,
+                    new_share_path,
+                    re
+                );
+            } else {
+                log::warn!(
+                    "notes: rolled back rename after ACL failure share_id={} from={} to={}",
+                    ctx.share.id,
+                    old_share_path,
+                    new_share_path
+                );
+            }
+            return HttpResponse::internal_error(format!("failed to update share grants: {e}"));
         }
 
         NotesApp::publish_bus(

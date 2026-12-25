@@ -4,13 +4,12 @@
 
 [framework]
 http_addr = "0.0.0.0:9000"
-http_token = ""
-web_root = ""
 log_level = "info"
 
 
 [apps.filesync]
-root      = "/data/filesync"
+# Server roots come from framework [[shares]] under [spaces].base_dirs
+# (normally created by the first-run setup wizard; no app-level root).
 mode      = "server"
 bind_addr = "0.0.0.0:7878"
 

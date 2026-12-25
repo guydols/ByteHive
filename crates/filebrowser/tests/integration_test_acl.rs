@@ -4,7 +4,7 @@ use bytehive_core::users::{AuthContext, AuthMethod};
 use bytehive_core::{
     App, FrameworkConfig, GrantDef, HttpRequest, HttpResponse, ShareDef, SpacesConfig,
 };
-use bytehive_filebrowser::{FileBrowserApp, Inner, PublicLink};
+use bytehive_filebrowser::{hash_password, FileBrowserApp, Inner, PublicLink};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -68,6 +68,15 @@ fn body_json(resp: &HttpResponse) -> Value {
     serde_json::from_slice(&resp.body).unwrap_or(Value::Null)
 }
 
+fn body_bytes(resp: HttpResponse) -> Vec<u8> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(resp.collect_body(256 * 1024 * 1024))
+        .unwrap()
+}
+
 fn cfg_one_share(root: &Path, grants: Vec<GrantDef>) -> FrameworkConfig {
     FrameworkConfig {
         shares: vec![share_def("s1", "Docs", root, "owner")],
@@ -112,7 +121,7 @@ fn handler_acl_viewer_editor_admin_and_outsider() {
         ))
         .unwrap();
     assert_eq!(resp.status, 200);
-    assert_eq!(resp.body, b"hello");
+    assert_eq!(body_bytes(resp), b"hello");
 
     // Viewer mutations are 403 across handlers.
     let write = json!({"path": "f.txt", "content": "hacked"});
@@ -170,7 +179,11 @@ fn handler_acl_viewer_editor_admin_and_outsider() {
             "POST",
             "/write",
             "share=s1",
-            Some(json!({"path": "f.txt", "content": "by eve"})),
+            Some(json!({
+                "path": "f.txt",
+                "content": "by eve",
+                "base_hash": bytehive_filebrowser::crypto::content_hash(b"hello")
+            })),
             Some(eve.clone()),
         ))
         .unwrap();
@@ -407,7 +420,7 @@ fn link_creation_requires_share_prefix_and_editor() {
         .handle_http(&req("GET", &format!("/s/{token}"), "", None, None))
         .unwrap();
     assert_eq!(resp.status, 200);
-    assert_eq!(resp.body, b"content");
+    assert_eq!(body_bytes(resp), b"content");
 
     // Revoking the creator's editor grant makes the link 404 on revalidation.
     app.share_store
@@ -469,7 +482,7 @@ fn link_password_argon2_and_rate_limit_per_token() {
     assert!(resp.content_type.contains("text/html"));
     let resp = app.handle_http(&ok).unwrap();
     assert_eq!(resp.status, 200);
-    assert_eq!(resp.body, b"secret");
+    assert_eq!(body_bytes(resp), b"secret");
 
     // Five failures trip the limiter for this token only.
     for _ in 0..5 {
@@ -489,7 +502,7 @@ fn link_password_argon2_and_rate_limit_per_token() {
     );
     let resp = app.handle_http(&ok2).unwrap();
     assert_eq!(resp.status, 200);
-    assert_eq!(resp.body, b"secret");
+    assert_eq!(body_bytes(resp), b"secret");
 }
 
 #[test]
@@ -770,7 +783,7 @@ fn zip_downloads_skip_none_paths_for_viewers() {
         ))
         .unwrap();
     assert_eq!(resp.status, 200);
-    let names = zip_names(&resp.body);
+    let names = zip_names(&body_bytes(resp));
     assert!(names.iter().any(|n| n == "visible.txt"), "names: {names:?}");
     assert!(
         !names.iter().any(|n| n.contains("secret") || n.contains("hidden")),
@@ -788,7 +801,7 @@ fn zip_downloads_skip_none_paths_for_viewers() {
         ))
         .unwrap();
     assert_eq!(resp.status, 200);
-    let names = zip_names(&resp.body);
+    let names = zip_names(&body_bytes(resp));
     assert!(
         names.iter().any(|n| n == "dir/visible.txt"),
         "names: {names:?}"
@@ -956,4 +969,330 @@ fn public_link_serde_defaults_and_password_check() {
     assert_eq!(link.share_id, "");
     assert_eq!(link.prefix, "");
     assert!(link.check_password("anything"));
+}
+
+fn insert_password_link(app: &FileBrowserApp, token: &str, path: &str, password: &str) {
+    app.shares.write().insert(
+        token.into(),
+        PublicLink {
+            token: token.into(),
+            share_id: "s1".into(),
+            prefix: String::new(),
+            path: path.into(),
+            is_dir: false,
+            name: path.into(),
+            password_protected: true,
+            password_hash: Some(hash_password(password)),
+            expires_ms: None,
+            created_by: "owner".into(),
+            created_user_id: String::new(),
+            created_ms: bytehive_filebrowser::now_ms(),
+            download_count: 0,
+        },
+    );
+}
+
+fn password_post(app: &FileBrowserApp, token: &str, password: &str, ip: &str) -> HttpResponse {
+    let mut r = req(
+        "POST",
+        &format!("/s/{token}"),
+        "",
+        Some(json!({"password": password})),
+        None,
+    );
+    r.headers
+        .insert(bytehive_core::http::CLIENT_IP_HEADER.into(), ip.into());
+    app.handle_http(&r).unwrap()
+}
+
+#[test]
+fn search_acl_filters_before_limit_and_reports_truncation() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("000_hidden.txt"), b"hidden").unwrap();
+    std::fs::write(root.join("zzz_allowed.txt"), b"a").unwrap();
+    std::fs::write(root.join("zzz_allowed2.txt"), b"b").unwrap();
+    let cfg = cfg_one_share(
+        root,
+        vec![
+            grant("s1", "user", "bob", "viewer", ""),
+            grant("s1", "user", "bob", "none", "000_hidden.txt"),
+        ],
+    );
+    let app = make_app(root, cfg);
+    let bob = user_ctx("bob", &["user"]);
+    let search = |query: &str| -> Value {
+        let resp = app
+            .handle_http(&req("GET", "/search", query, None, Some(bob.clone())))
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        body_json(&resp)
+    };
+
+    // Hidden match sorts before allowed matches but must not consume quota.
+    let j = search("share=s1&q=txt&max_results=1");
+    let results = j["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["name"], "zzz_allowed.txt");
+    assert_eq!(j["truncated"], true, "second allowed match remains");
+    assert!(!results
+        .iter()
+        .any(|r| r["name"].as_str().unwrap().contains("hidden")));
+
+    // With room for both allowed matches, an extra hidden match does not
+    // mark the result as truncated.
+    let j = search("share=s1&q=txt&max_results=2");
+    let results = j["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| !r["name"]
+        .as_str()
+        .unwrap()
+        .contains("hidden")));
+    assert_eq!(j["truncated"], false);
+
+    // max_results=0 returns no results but reports whether an allowed match
+    // exists.
+    let j = search("share=s1&q=txt&max_results=0");
+    assert!(j["results"].as_array().unwrap().is_empty());
+    assert_eq!(j["truncated"], true);
+
+    let j = search("share=s1&q=hidden&max_results=0");
+    assert!(j["results"].as_array().unwrap().is_empty());
+    assert_eq!(j["truncated"], false);
+}
+
+#[test]
+fn link_password_limit_keys_token_and_ip_and_clears_on_success() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("f.txt"), b"secret").unwrap();
+    let cfg = cfg_one_share(tmp.path(), vec![grant("s1", "user", "eve", "editor", "")]);
+    let app = make_app(tmp.path(), cfg);
+    insert_password_link(&app, "t1", "f.txt", "pw123");
+    insert_password_link(&app, "t2", "f.txt", "pw123");
+    insert_password_link(&app, "t3", "f.txt", "pw123");
+
+    for i in 0..5 {
+        let resp = password_post(&app, "t1", "wrong", "1.1.1.1");
+        assert_eq!(resp.status, 200, "attempt {i}");
+        assert!(resp.content_type.contains("text/html"));
+        assert!(String::from_utf8_lossy(&resp.body).contains("Incorrect password"));
+    }
+    // Sixth attempt from the same token+IP is blocked even with the correct
+    // password.
+    assert_eq!(password_post(&app, "t1", "pw123", "1.1.1.1").status, 429);
+
+    // Same token from another IP is a separate bucket.
+    let resp = password_post(&app, "t1", "pw123", "2.2.2.2");
+    assert_eq!(resp.status, 200);
+    assert_eq!(body_bytes(resp), b"secret");
+
+    // Same IP on another token is a separate bucket.
+    let resp = password_post(&app, "t2", "pw123", "1.1.1.1");
+    assert_eq!(resp.status, 200);
+    assert_eq!(body_bytes(resp), b"secret");
+
+    // Successful authentication clears that token+IP bucket.
+    for _ in 0..4 {
+        assert_eq!(password_post(&app, "t3", "wrong", "3.3.3.3").status, 200);
+    }
+    let resp = password_post(&app, "t3", "pw123", "3.3.3.3");
+    assert_eq!(resp.status, 200);
+    assert_eq!(body_bytes(resp), b"secret");
+    let resp = password_post(&app, "t3", "pw123", "3.3.3.3");
+    assert_eq!(resp.status, 200, "success must clear the attempt bucket");
+    assert_eq!(body_bytes(resp), b"secret");
+}
+
+#[test]
+fn link_password_parallel_attempts_are_atomic() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("f.txt"), b"secret").unwrap();
+    let cfg = cfg_one_share(tmp.path(), vec![grant("s1", "user", "eve", "editor", "")]);
+    let app = make_app(tmp.path(), cfg);
+    insert_password_link(&app, "t4", "f.txt", "pw123");
+
+    let statuses = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let app = std::sync::Arc::clone(&app);
+                scope.spawn(move || {
+                    let mut r = req(
+                        "POST",
+                        "/s/t4",
+                        "",
+                        Some(json!({"password": "wrong"})),
+                        None,
+                    );
+                    r.headers
+                        .insert(bytehive_core::http::CLIENT_IP_HEADER.into(), "9.9.9.9".into());
+                    app.handle_http(&r).unwrap().status
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let ok = statuses.iter().filter(|s| **s == 200).count();
+    let limited = statuses.iter().filter(|s| **s == 429).count();
+    assert_eq!(
+        (ok, limited),
+        (5, 1),
+        "exactly five attempts may pass atomically; statuses={statuses:?}"
+    );
+}
+
+#[test]
+fn legacy_prefix_path_mismatch_requires_read_on_both() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("public.txt"), b"public body").unwrap();
+    std::fs::write(tmp.path().join("secret.txt"), b"TOP_SECRET_BODY").unwrap();
+    let cfg = cfg_one_share(
+        tmp.path(),
+        vec![
+            grant("s1", "user", "bob", "viewer", ""),
+            grant("s1", "user", "bob", "none", "secret.txt"),
+        ],
+    );
+    let app = make_app(tmp.path(), cfg);
+    let bob = user_ctx("bob", &["user"]);
+    let insert = |token: &str, prefix: &str, path: &str| {
+        app.shares.write().insert(
+            token.into(),
+            PublicLink {
+                token: token.into(),
+                share_id: "s1".into(),
+                prefix: prefix.into(),
+                path: path.into(),
+                is_dir: false,
+                name: path.into(),
+                password_protected: false,
+                password_hash: None,
+                expires_ms: None,
+                created_by: "bob".into(),
+                created_user_id: String::new(),
+                created_ms: bytehive_filebrowser::now_ms(),
+                download_count: 0,
+            },
+        );
+    };
+
+    // Prefix readable, served path denied -> must fail closed.
+    insert("mismatch_path", "public.txt", "secret.txt");
+    let resp = app
+        .handle_http(&req("GET", "/s/mismatch_path", "", None, None))
+        .unwrap();
+    assert_eq!(resp.status, 404);
+    assert!(!String::from_utf8_lossy(&resp.body).contains("TOP_SECRET_BODY"));
+
+    // Served path readable, prefix denied -> must fail closed too.
+    insert("mismatch_prefix", "secret.txt", "public.txt");
+    let resp = app
+        .handle_http(&req("GET", "/s/mismatch_prefix", "", None, None))
+        .unwrap();
+    assert_eq!(resp.status, 404);
+    assert!(!String::from_utf8_lossy(&resp.body).contains("public body"));
+
+    // Both readable -> allowed.
+    insert("both_readable", "public.txt", "public.txt");
+    let resp = app
+        .handle_http(&req("GET", "/s/both_readable", "", None, None))
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(body_bytes(resp), b"public body");
+
+    // Listing applies the same both-path check.
+    let resp = app
+        .handle_http(&req("GET", "/shares", "", None, Some(bob)))
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let shares = body_json(&resp)["shares"].as_array().unwrap().clone();
+    let tokens: Vec<&str> = shares
+        .iter()
+        .map(|s| s["token"].as_str().unwrap())
+        .collect();
+    assert!(tokens.contains(&"both_readable"), "tokens: {tokens:?}");
+    assert!(!tokens.contains(&"mismatch_path"), "tokens: {tokens:?}");
+    assert!(!tokens.contains(&"mismatch_prefix"), "tokens: {tokens:?}");
+}
+
+#[test]
+fn zip_pre_scan_ignores_hidden_huge_and_many_files_public_share() {
+    use bytehive_filebrowser::fs_util::MAX_ZIP_UNCOMPRESSED_BYTES;
+    use std::fs::File;
+
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("dir/secret/many")).unwrap();
+    std::fs::write(tmp.path().join("dir/visible.txt"), b"visible").unwrap();
+    let huge = File::create(tmp.path().join("dir/secret/huge.bin")).unwrap();
+    huge.set_len(MAX_ZIP_UNCOMPRESSED_BYTES + 1).unwrap();
+    let many_count = bytehive_filebrowser::fs_util::MAX_ZIP_FILE_COUNT + 1;
+    for i in 0..many_count {
+        File::create(tmp.path().join(format!("dir/secret/many/f{i}"))).unwrap();
+    }
+    let cfg = cfg_one_share(
+        tmp.path(),
+        vec![
+            grant("s1", "user", "bob", "viewer", ""),
+            grant("s1", "user", "bob", "none", "dir/secret"),
+        ],
+    );
+    let app = make_app(tmp.path(), cfg);
+    let bob = user_ctx("bob", &["user"]);
+    app.shares.write().insert(
+        "bobdir".into(),
+        PublicLink {
+            token: "bobdir".into(),
+            share_id: "s1".into(),
+            prefix: "dir".into(),
+            path: "dir".into(),
+            is_dir: true,
+            name: "dir".into(),
+            password_protected: false,
+            password_hash: None,
+            expires_ms: None,
+            created_by: "bob".into(),
+            created_user_id: String::new(),
+            created_ms: bytehive_filebrowser::now_ms(),
+            download_count: 0,
+        },
+    );
+    let names = |body: &[u8]| -> Vec<String> {
+        let mut ar = zip::ZipArchive::new(std::io::Cursor::new(body.to_vec())).unwrap();
+        (0..ar.len())
+            .map(|i| ar.by_index(i).unwrap().name().to_string())
+            .collect()
+    };
+
+    // Public link directory zip: hidden oversized/many entries don't trip
+    // guards and don't appear in the archive.
+    let resp = app
+        .handle_http(&req("GET", "/s/bobdir", "", None, None))
+        .unwrap();
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let archive = names(&body_bytes(resp));
+    assert!(archive.iter().any(|n| n == "visible.txt"), "names: {archive:?}");
+    assert!(
+        !archive.iter().any(|n| n.contains("secret") || n.contains("huge") || n.contains("many")),
+        "leaked hidden entries: {archive:?}"
+    );
+
+    // Authenticated multi-path zip applies the same filtered pre-scan.
+    let resp = app
+        .handle_http(&req(
+            "POST",
+            "/download-zip",
+            "share=s1",
+            Some(json!({"paths": ["dir"]})),
+            Some(bob),
+        ))
+        .unwrap();
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let archive = names(&body_bytes(resp));
+    assert!(archive.iter().any(|n| n == "dir/visible.txt"), "names: {archive:?}");
+    assert!(
+        !archive.iter().any(|n| n.contains("secret") || n.contains("huge") || n.contains("many")),
+        "leaked hidden entries: {archive:?}"
+    );
 }

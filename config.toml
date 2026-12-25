@@ -14,15 +14,6 @@
 # Ops:     http://<host>:<port>/admin  (admin group required)
 http_addr = "0.0.0.0:9000"
 
-# Optional static admin bearer token.  Prefer named [[api_keys]] instead —
-# they have per-key labels, optional expiry, and can be revoked individually.
-# Leave empty to disable static-token auth entirely.
-http_token = ""
-
-# Optional custom web root for static file serving (/web/*).
-# Leave empty to use the built-in embedded SPA assets.
-web_root = ""
-
 log_level = "info"
 
 

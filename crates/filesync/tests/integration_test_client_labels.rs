@@ -447,7 +447,7 @@ fn label_survives_user_creation() {
 
     // Startup: snapshot taken here, as main.rs does.
     let snapshot = std::fs::read_to_string(&path).unwrap();
-    let store = UserStore::new(vec![], vec![], vec![], "", Some(path.clone()), snapshot);
+    let store = UserStore::new(vec![], vec![], vec![], Some(path.clone()), snapshot);
 
     // Client is seen and labelled after startup.
     let mut kc = KnownClients::load_from_config(&path);
@@ -461,6 +461,8 @@ fn label_survives_user_creation() {
             username: "bob".into(),
             password_hash: UserStore::hash_password("pw"),
             display_name: "Bob".into(),
+
+            id: String::new(),
         })
         .unwrap();
 
@@ -479,7 +481,7 @@ fn user_and_client_changes_both_survive_interleaved_writes() {
     let path = dir.join("config.toml");
     std::fs::write(&path, "[framework]\nhttp_addr = \"127.0.0.1:9000\"\n").unwrap();
     let snapshot = std::fs::read_to_string(&path).unwrap();
-    let store = UserStore::new(vec![], vec![], vec![], "", Some(path.clone()), snapshot);
+    let store = UserStore::new(vec![], vec![], vec![], Some(path.clone()), snapshot);
     let mut kc = KnownClients::load_from_config(&path);
     kc.upsert_pending(NODE, FP, "10.0.0.5:4000");
 
@@ -488,6 +490,8 @@ fn user_and_client_changes_both_survive_interleaved_writes() {
             username: "carol".into(),
             password_hash: UserStore::hash_password("pw"),
             display_name: String::new(),
+
+            id: String::new(),
         })
         .unwrap();
     kc.set_label(FP, "Carol's phone");
@@ -525,7 +529,7 @@ fn concurrent_user_and_known_client_writes_do_not_clobber() {
     let path = dir.join("config.toml");
     std::fs::write(&path, "[framework]\nhttp_addr = \"127.0.0.1:9000\"\n").unwrap();
     let snapshot = std::fs::read_to_string(&path).unwrap();
-    let store = UserStore::new(vec![], vec![], vec![], "", Some(path.clone()), snapshot);
+    let store = UserStore::new(vec![], vec![], vec![], Some(path.clone()), snapshot);
     let mut kc = KnownClients::load_from_config(&path);
     kc.upsert_pending(NODE, FP, "10.0.0.5:4000");
 
@@ -537,6 +541,8 @@ fn concurrent_user_and_known_client_writes_do_not_clobber() {
                     username: format!("u{i}"),
                     password_hash: "x".into(),
                     display_name: String::new(),
+
+                    id: String::new(),
                 })
                 .unwrap();
         }

@@ -44,6 +44,8 @@ fn file_bundle(rel: &str, content: &[u8]) -> FileBundle {
             },
             content: content.to_vec(),
             action_ms: None,
+
+            base_hash: None,
         }],
         bundle_id: 1,
     }
@@ -91,6 +93,7 @@ fn bundler_skips_symlink_paths() {
         &tx,
         None,
         &|_, _| None,
+        &|_| None,
     );
     drop(tx);
     let msgs: Vec<Message> = rx.iter().collect();

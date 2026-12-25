@@ -33,6 +33,7 @@ fn watcher_skips_bh_filesync_and_symlink_events() {
                         vec![p.clone()]
                     }
                     FsEvent::Renamed(a, b) => vec![a.clone(), b.clone()],
+                    FsEvent::RescanRequired => Vec::new(),
                 };
                 if paths.iter().any(|p| p == &PathBuf::from("after.txt")) {
                     got_after = true;
@@ -86,4 +87,22 @@ fn remap_dir_rename_prefix() {
         remap_path_for_rename(&root.join("other"), &from_abs, &to_abs),
         None
     );
+}
+
+#[test]
+fn watch_failure_reports_rescan_needed() {
+    let root = tempfile::tempdir().unwrap();
+    let safe = SafeRoot::open(root.path()).unwrap();
+    let mut inotify = Inotify::init().unwrap();
+    let mut wd_map = HashMap::new();
+    let missing = RelPath::parse("missing-dir").unwrap();
+    let needed = add_watch_recursive(
+        &mut inotify,
+        &mut wd_map,
+        &safe,
+        &missing,
+        WatchMask::CREATE,
+    );
+    assert!(needed, "failed watch add must signal rescan-needed");
+    assert!(wd_map.is_empty());
 }

@@ -8,9 +8,11 @@ use crate::manifest;
 use crate::protocol::*;
 use crate::sync_engine::{ScanTripwireReport, SyncEngine};
 use crate::tripwire::{
-    chunk_paths, hold_id, sample_of, trips, HoldDecision, HoldOrigin, HoldRecord, HoldRegistry,
+    chunk_paths, load_share as load_holds, sample_of, save_share as save_holds, threshold, trips,
+    validate_client_report, DeleteWindowTable, HoldDecision, HoldOrigin, HoldRecord,
+    HoldRegistry,
 };
-use crate::transport::{Connection, Frame, HEARTBEAT_POLL_SECS};
+use crate::transport::{Connection, Frame, HANDSHAKE_TIMEOUT_SECS, HEARTBEAT_POLL_SECS};
 use crate::watcher::{self, FsEvent};
 
 use bytehive_core::config::{FrameworkConfig, ShareDef};
@@ -22,14 +24,34 @@ use log::{debug, error, info, warn};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub use crate::protocol::PRE_BIND_TIMEOUT_SECS;
+
+/// Maximum concurrent TCP connections accepted from one IP address.
+pub const MAX_CONNECTIONS_PER_IP: usize = 32;
+
+struct IpConnGuard {
+    conns: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for IpConnGuard {
+    fn drop(&mut self) {
+        let mut map = self.conns.lock();
+        if let Some(n) = map.get_mut(&self.ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.ip);
+            }
+        }
+    }
+}
 
 /// Per-share server engines, keyed by share id.
 pub type ShareRegistry = HashMap<ShareId, Arc<SyncEngine>>;
@@ -40,7 +62,6 @@ pub const SINGLE_SHARE_ID: &str = "s1";
 struct Peer {
     broadcast_tx: Sender<Option<Frame>>,
     conn: Arc<Connection>,
-    #[allow(dead_code)]
     fingerprint: String,
     access: Arc<RwLock<AccessView>>,
 }
@@ -63,6 +84,270 @@ struct Shared {
     peers: Arc<RwLock<HashMap<ShareId, HashMap<String, Peer>>>>,
     sent_bundles: Arc<RwLock<HashMap<u64, BundleTracking>>>,
     holds: Arc<Mutex<HoldRegistry>>,
+    /// Serializes hold-registry snapshots + `holds.json` writes so concurrent
+    /// mutations cannot persist a stale snapshot over a newer one.
+    holds_persist_lock: Arc<Mutex<()>>,
+    /// Transient sliding delete windows per (share, device fingerprint).
+    delete_windows: Arc<Mutex<DeleteWindowTable>>,
+    /// `(client_id, hold_id)` pairs already sent `TripwireHold` on a connection.
+    live_hold_notified: Arc<Mutex<HashSet<(String, String)>>>,
+    conns_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    conns_by_fp: Arc<Mutex<HashMap<String, Vec<Arc<Connection>>>>>,
+}
+
+struct FingerprintConnGuard {
+    conns: Arc<Mutex<HashMap<String, Vec<Arc<Connection>>>>>,
+    fingerprint: String,
+    conn: Arc<Connection>,
+}
+
+impl Drop for FingerprintConnGuard {
+    fn drop(&mut self) {
+        let mut map = self.conns.lock();
+        if let Some(list) = map.get_mut(&self.fingerprint) {
+            list.retain(|c| !Arc::ptr_eq(c, &self.conn));
+            if list.is_empty() {
+                map.remove(&self.fingerprint);
+            }
+        }
+    }
+}
+
+/// Locate a share root without holding the registry lock while doing IO.
+fn share_root(shared: &Shared, share_id: &str) -> Option<PathBuf> {
+    if let Some(engine) = shared.registry.read().get(share_id) {
+        return Some(engine.root().to_path_buf());
+    }
+    shared
+        .shares
+        .get_share(share_id)
+        .map(|s| PathBuf::from(s.path))
+}
+
+/// Persist a share's holds atomically. Acquires the persistence mutex first so
+/// snapshot + write are serialized in mutation order; snapshots under the
+/// holds lock, releases all other locks, then does file IO (never hold the
+/// holds lock or registry lock during IO). Write errors are logged; memory
+/// state is kept.
+fn persist_holds(shared: &Shared, share_id: &str) {
+    let Some(root) = share_root(shared, share_id) else {
+        return;
+    };
+    let _persist_guard = shared.holds_persist_lock.lock();
+    let records = {
+        let reg = shared.holds.lock();
+        reg.persist_records(share_id)
+    };
+    if let Err(e) = save_holds(&root, share_id, &records) {
+        error!("filesync: failed to persist holds for share {share_id}: {e}");
+    }
+}
+
+/// Restore persisted holds for a share at startup. Corrupt/missing files keep
+/// the share working: errors are logged (with a forensic backup made by
+/// `load_share`) and legacy `Held` tombstones are reconciled into a synthetic
+/// server-rescan hold so an admin can Confirm/Discard them.
+fn restore_holds_for_share(shared: &Shared, share_id: &str) {
+    let Some(root) = share_root(shared, share_id) else {
+        return;
+    };
+    let loaded = match load_holds(&root, share_id) {
+        Ok(records) => records,
+        Err(e) => {
+            error!(
+                "filesync: failed to load holds for share {share_id}: {e} — reconciling from Held tombstones"
+            );
+            Vec::new()
+        }
+    };
+    let has_active = loaded.iter().any(|r| r.is_active());
+    {
+        let mut reg = shared.holds.lock();
+        reg.restore_share(share_id, loaded);
+    }
+    if has_active {
+        return;
+    }
+    let Some(engine) = shared.registry.read().get(share_id).cloned() else {
+        return;
+    };
+    let infos = engine.held_tombstone_infos();
+    if infos.is_empty() {
+        return;
+    }
+    let mut paths: Vec<PathBuf> = infos.into_iter().map(|(p, _, _)| p).collect();
+    paths.sort();
+    paths.dedup();
+    let count = paths.len() as u64;
+    let sample = sample_of(&paths);
+    let rec = {
+        let mut reg = shared.holds.lock();
+        reg.register_server_hold(share_id, paths, count, sample, now_ms())
+    };
+    warn!(
+        "filesync: reconciled {} legacy Held tombstone(s) into server-rescan hold {} on share {share_id}",
+        rec.count, rec.hold_id
+    );
+    persist_holds(shared, share_id);
+}
+
+/// Expand wire delete paths against the current manifest to count effective
+/// deletes: a directory path covers every manifest entry at/under it; a path
+/// with no manifest entry still counts itself (minimum 1). Returns the sorted
+/// distinct effective keys plus a per-wire-path effective count.
+fn expand_effective_deletes(
+    manifest: &Manifest,
+    paths: &[PathBuf],
+) -> (Vec<PathBuf>, HashMap<PathBuf, u64>) {
+    let mut effective = Vec::new();
+    let mut counts = HashMap::new();
+    let mut seen = HashSet::new();
+    for p in paths {
+        let matched: Vec<PathBuf> = manifest
+            .files
+            .keys()
+            .filter(|m| *m == p || m.starts_with(p))
+            .cloned()
+            .collect();
+        counts.insert(p.clone(), matched.len().max(1) as u64);
+        if matched.is_empty() {
+            if seen.insert(p.clone()) {
+                effective.push(p.clone());
+            }
+        } else {
+            for m in matched {
+                if seen.insert(m.clone()) {
+                    effective.push(m);
+                }
+            }
+        }
+    }
+    effective.sort();
+    (effective, counts)
+}
+
+fn grant_prefix_for_path(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// ACL maintenance for applied deletes: revoke grants equal to or beneath the
+/// deleted paths. Failures are logged and never fail the sync operation.
+fn revoke_grants_for_paths(shares: &Arc<ShareStore>, share_id: &str, paths: &[PathBuf]) {
+    let prefixes: Vec<String> = paths
+        .iter()
+        .filter_map(|p| grant_prefix_for_path(p))
+        .collect();
+    if prefixes.is_empty() {
+        return;
+    }
+    match shares.revoke_prefixes(share_id, &prefixes) {
+        Ok(removed) => {
+            if removed > 0 {
+                info!(
+                    "filesync: revoked {removed} grant(s) under deleted path(s) on share {share_id}"
+                );
+            }
+        }
+        Err(e) => warn!(
+            "filesync: failed to revoke grants under deleted paths on share {share_id}: {e}"
+        ),
+    }
+}
+
+/// Publish the standard cross-app delete event for server-side delete commits
+/// (share-relative paths; normal client Delete messages already emit their
+/// own event via `common::handle_recv_delete_with_meta`).
+fn publish_file_deleted(
+    bus: &Option<Arc<MessageBus>>,
+    share_id: &str,
+    node: &str,
+    paths: &[PathBuf],
+) {
+    let mut paths: Vec<PathBuf> = paths.to_vec();
+    paths.sort();
+    paths.dedup();
+    if paths.is_empty() {
+        return;
+    }
+    if let Some(bus) = bus {
+        bus.publish(
+            "filesync",
+            "filesync.file_deleted",
+            serde_json::json!({
+                "paths": paths,
+                "share_id": share_id,
+                "node": node,
+            }),
+        );
+    }
+}
+
+/// ACL maintenance for applied renames: move grants equal to or beneath the
+/// old path to the new path. Failures are logged and never fail sync.
+fn rename_grants_for_path(shares: &Arc<ShareStore>, share_id: &str, from: &Path, to: &Path) {
+    let (Some(from_rel), Some(to_rel)) = (grant_prefix_for_path(from), grant_prefix_for_path(to))
+    else {
+        return;
+    };
+    if from_rel == to_rel {
+        return;
+    }
+    match shares.rename_prefixes(share_id, &from_rel, &to_rel) {
+        Ok(report) => {
+            if report.moved > 0 {
+                info!(
+                    "filesync: moved {} grant(s) for rename {from_rel:?} → {to_rel:?} on share {share_id}",
+                    report.moved
+                );
+            }
+        }
+        Err(e) => warn!(
+            "filesync: failed to move grants for rename {from_rel:?} → {to_rel:?} on share {share_id}: {e}"
+        ),
+    }
+}
+
+fn client_identity(shared: &Shared, fingerprint: &str) -> (Option<String>, Option<String>) {
+    let kc = shared.known_clients.lock();
+    let c = kc.get(fingerprint);
+    (
+        c.map(|c| c.node_id.clone()).filter(|s| !s.is_empty()),
+        c.and_then(|c| c.bound_user.clone()),
+    )
+}
+
+/// Send `TripwireHold` to `conn` at most once per `(client connection, hold)`
+/// so a burst of absorbed deletes does not spam duplicate notices.
+fn send_tripwire_hold_once(
+    shared: &Shared,
+    conn: &Connection,
+    client_id: &str,
+    hold_id: &str,
+    count: u64,
+) -> io::Result<()> {
+    let key = (client_id.to_string(), hold_id.to_string());
+    {
+        let mut sent = shared.live_hold_notified.lock();
+        if !sent.insert(key.clone()) {
+            return Ok(());
+        }
+    }
+    match conn.send(&Message::TripwireHold {
+        hold_id: hold_id.to_string(),
+        count,
+    }) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            shared.live_hold_notified.lock().remove(&key);
+            Err(e)
+        }
+    }
 }
 
 pub struct Server {
@@ -129,19 +414,24 @@ fn check_scan_report_shared(
     engine.record_deletes_batch(&entries, stamp, engine.node_id(), TombstoneOrigin::Held);
     let count = report.deleted_paths.len() as u64;
     let sample = sample_of(&report.deleted_paths);
-    let mut reg = shared.holds.lock();
-    let rec = reg
-        .register(
+    let rec = {
+        let mut reg = shared.holds.lock();
+        let mut rec = reg.register_server_hold(
             share_id,
-            HoldOrigin::ServerRescan,
             report.deleted_paths.clone(),
             count,
             sample,
-            None,
-            Some(engine.node_id().to_string()),
-            None,
-        )
-        .clone();
+            now_ms(),
+        );
+        // Server-rescan holds have no target device but keep the node id for
+        // admin display.
+        if let Some(r) = reg.get_mut(&rec.hold_id) {
+            r.node_id = Some(engine.node_id().to_string());
+            rec = r.clone();
+        }
+        rec
+    };
+    persist_holds(shared, share_id);
     Some(rec)
 }
 
@@ -181,60 +471,116 @@ fn send_resolved_direct(
     Ok(())
 }
 
-/// Handle a client `TripwireReport` on `conn`: register (or re-detect) the
-/// client-rescan hold, or replay an existing admin resolution.
+fn send_report_ack(
+    conn: &Connection,
+    client_ref: &str,
+    hold_id: Option<String>,
+    count: u64,
+    reason: Option<String>,
+) -> io::Result<()> {
+    conn.send(&Message::TripwireReportAck {
+        client_ref: client_ref.to_string(),
+        hold_id,
+        count,
+        reason,
+    })
+}
+
+/// Handle a client `TripwireReport` on `conn`: validate the untrusted report,
+/// require editor access, register/dedup a server-generated hold, or deliver a
+/// matching resolved-but-undelivered hold once.
 #[allow(clippy::too_many_arguments)]
 fn handle_tripwire_report(
     shared: &Shared,
     share_id: &str,
     fingerprint: &str,
+    node_id: Option<String>,
+    bound_user: Option<String>,
+    access: &Arc<RwLock<AccessView>>,
     conn: &Connection,
-    hold_id: String,
+    client_ref: String,
     count: u64,
     sample: Vec<PathBuf>,
 ) -> io::Result<()> {
-    if hold_id.trim().is_empty() {
-        warn!("filesync: ignoring TripwireReport with empty hold_id from {fingerprint}");
+    shared
+        .delete_windows
+        .lock()
+        .prune_all_expired(crate::ledger::now_ms());
+    let reject = |reason: String| -> io::Result<()> {
+        warn!(
+            "filesync: rejecting TripwireReport from {fingerprint} on share {share_id}: {reason}"
+        );
+        send_report_ack(conn, &client_ref, None, count, Some(reason))
+    };
+    let normalized_sample = match validate_client_report(&client_ref, count, &sample) {
+        Ok(s) => s,
+        Err(reason) => return reject(reason),
+    };
+    let access_err: Option<String> = {
+        let view = access.read();
+        if view.share_id != share_id {
+            Some("share does not match connection access".into())
+        } else if !view.has_any_editor() {
+            Some("tripwire report requires editor access".into())
+        } else {
+            normalized_sample
+                .iter()
+                .find(|p| !view.can_write_path(p))
+                .map(|p| format!("tripwire report requires editor access on {p:?}"))
+        }
+    };
+    if let Some(reason) = access_err {
+        return reject(reason);
+    }
+
+    // A resolved-but-undelivered hold for this device/client_ref is delivered
+    // once (ack + resolution), then marked delivered and expired.
+    let resolved_undelivered = {
+        let reg = shared.holds.lock();
+        reg.find_resolved_undelivered_client_hold(share_id, fingerprint, &client_ref)
+            .cloned()
+    };
+    if let Some(rec) = resolved_undelivered {
+        let dec = rec.resolution.unwrap();
+        send_report_ack(conn, &client_ref, Some(rec.hold_id.clone()), count, None)?;
+        send_resolved_direct(conn, &rec, dec)?;
+        {
+            let mut reg = shared.holds.lock();
+            reg.mark_delivered_and_remove(&rec.hold_id, now_ms());
+        }
+        persist_holds(shared, share_id);
+        debug!(
+            "filesync: delivered resolved hold {} to client_ref {client_ref} from {fingerprint} ({} deletes) — expiring",
+            rec.hold_id, rec.count
+        );
         return Ok(());
     }
-    let existing = shared.holds.lock().get(&hold_id).cloned();
-    if let Some(rec) = existing {
-        if let Some(dec) = rec.resolution {
-            debug!(
-                "filesync: TripwireReport for already-resolved hold {hold_id} ({origin}) — replaying {dec:?}",
-                origin = rec.origin
-            );
-            send_resolved_direct(conn, &rec, dec)?;
-            return Ok(());
-        }
-    }
-    let (node_id, bound_user) = {
-        let kc = shared.known_clients.lock();
-        let c = kc.get(fingerprint);
-        (
-            c.map(|c| c.node_id.clone()).filter(|s| !s.is_empty()),
-            c.and_then(|c| c.bound_user.clone()),
+
+    let result = {
+        let mut reg = shared.holds.lock();
+        reg.register_client_report(
+            share_id,
+            fingerprint,
+            node_id,
+            bound_user,
+            &client_ref,
+            normalized_sample,
+            count,
+            now_ms(),
         )
     };
-    let mut reg = shared.holds.lock();
-    let rec = reg.register_with_id(
-        &hold_id,
-        share_id,
-        HoldOrigin::ClientRescan,
-        sample.clone(),
-        count,
-        sample,
-        Some(fingerprint.to_string()),
-        node_id,
-        bound_user,
-    );
-    debug!(
-        "filesync: registered client-rescan hold {} on share {share_id} (count={}, paths={})",
-        rec.hold_id,
-        rec.count,
-        rec.paths.len()
-    );
-    Ok(())
+    match result {
+        Ok(rec) => {
+            persist_holds(shared, share_id);
+            send_report_ack(conn, &client_ref, Some(rec.hold_id.clone()), count, None)?;
+            debug!(
+                "filesync: registered client-rescan hold {} on share {share_id} for {fingerprint} (count={}, paths={})",
+                rec.hold_id, rec.count, rec.paths.len()
+            );
+            Ok(())
+        }
+        Err(reason) => reject(reason),
+    }
 }
 
 struct ConnGuard {
@@ -292,18 +638,34 @@ impl Server {
         known_clients: Arc<Mutex<KnownClients>>,
         tls_config: Arc<rustls::ServerConfig>,
     ) -> Self {
+        let shared = Shared {
+            registry,
+            shares,
+            user_store,
+            node_id,
+            bus: Some(bus),
+            known_clients,
+            peers: Arc::new(RwLock::new(HashMap::new())),
+            sent_bundles: Arc::new(RwLock::new(HashMap::new())),
+            holds: Arc::new(Mutex::new(HoldRegistry::new())),
+            holds_persist_lock: Arc::new(Mutex::new(())),
+            delete_windows: Arc::new(Mutex::new(DeleteWindowTable::new())),
+            live_hold_notified: Arc::new(Mutex::new(HashSet::new())),
+            conns_per_ip: Arc::new(Mutex::new(HashMap::new())),
+            conns_by_fp: Arc::new(Mutex::new(HashMap::new())),
+        };
+        // Restore persisted holds (and reconcile legacy Held tombstones) for
+        // every configured/registered share before connections are served.
+        let mut share_ids: HashSet<String> =
+            shared.registry.read().keys().cloned().collect();
+        for s in shared.shares.shares() {
+            share_ids.insert(s.id);
+        }
+        for share_id in share_ids {
+            restore_holds_for_share(&shared, &share_id);
+        }
         Self {
-            shared: Shared {
-                registry,
-                shares,
-                user_store,
-                node_id,
-                bus: Some(bus),
-                known_clients,
-                peers: Arc::new(RwLock::new(HashMap::new())),
-                sent_bundles: Arc::new(RwLock::new(HashMap::new())),
-                holds: Arc::new(Mutex::new(HoldRegistry::new())),
-            },
+            shared,
             bind_addr,
             stopped: Arc::new(AtomicBool::new(false)),
             active_conns: Arc::new(RwLock::new(Vec::new())),
@@ -367,6 +729,14 @@ impl Server {
         Arc::clone(&self.shared.holds)
     }
 
+    pub fn known_clients_handle(&self) -> Arc<Mutex<KnownClients>> {
+        Arc::clone(&self.shared.known_clients)
+    }
+
+    pub fn delete_windows_handle(&self) -> Arc<Mutex<DeleteWindowTable>> {
+        Arc::clone(&self.shared.delete_windows)
+    }
+
     pub fn connected_peers(&self, share_id: &str) -> usize {
         self.shared
             .peers
@@ -405,13 +775,26 @@ impl Server {
     ///   Discard sends `TripwireResolved{discard:true,paths}` chunks of 500.
     /// * inbound-ledger: Confirm merges/propagates held entries + delete
     ///   actions; Discard drops them and sends chunked `TripwireResolved`.
+    /// * live-delete: Confirm applies each held delete batch + broadcasts it;
+    ///   Discard drops them; both clear held data and deliver one resolution.
     pub fn resolve_hold(
         &self,
         share_id: &str,
         hold_id: &str,
         decision: HoldDecision,
     ) -> Result<HoldRecord, String> {
-        let rec = {
+        if let Some(engine) = self.shared.registry.read().get(share_id) {
+            if let Some(err) = engine.ledger_error() {
+                return Err(format!(
+                    "sync_suspended: ledger unreadable or corrupt: {err} — resolve the ledger before holds"
+                ));
+            }
+        }
+        self.shared
+            .delete_windows
+            .lock()
+            .prune_all_expired(now_ms());
+        let mut rec = {
             let mut reg = self.shared.holds.lock();
             let Some(existing) = reg.get(hold_id) else {
                 return Err(format!("no hold {hold_id}"));
@@ -430,18 +813,135 @@ impl Server {
         match rec.origin {
             HoldOrigin::ServerRescan => match decision {
                 HoldDecision::Confirm => {
-                    if let Some(engine) = &engine {
-                        engine.set_tombstone_origin(&rec.paths, TombstoneOrigin::Other);
+                    let broadcast_stamp = now_ms();
+                    let mut broadcast_paths: Vec<PathBuf> = rec.paths.clone();
+                    for (paths, _, _) in &rec.held_deletes {
+                        broadcast_paths.extend(paths.iter().cloned());
                     }
+                    for e in &rec.ledger_entries {
+                        if !e.alive {
+                            broadcast_paths.push(e.path.clone());
+                        }
+                    }
+                    broadcast_paths.sort();
+                    broadcast_paths.dedup();
+                    if let Some(engine) = &engine {
+                        let ledger_snapshot = engine.ledger_snapshot();
+                        let manifest_snapshot = engine.get_manifest();
+                        // Newest absorbed delete stamp/deleter per path.
+                        let mut extras: HashMap<PathBuf, (u64, String)> = HashMap::new();
+                        for (paths, stamp, deleter) in &rec.held_deletes {
+                            for p in paths {
+                                let entry = extras
+                                    .entry(p.clone())
+                                    .or_insert_with(|| (0, String::new()));
+                                if *stamp >= entry.0 {
+                                    *entry = (*stamp, deleter.clone());
+                                }
+                            }
+                        }
+                        for e in &rec.ledger_entries {
+                            if e.alive {
+                                continue;
+                            }
+                            let entry = extras
+                                .entry(e.path.clone())
+                                .or_insert_with(|| (0, String::new()));
+                            if e.deleted_at_ms >= entry.0 {
+                                *entry = (e.deleted_at_ms, e.deleter_node.clone());
+                            }
+                        }
+                        // Original Held tombstone stamps (preserved when no
+                        // newer absorbed delete and nothing was recreated).
+                        let mut held_stamps: HashMap<PathBuf, u64> = HashMap::new();
+                        for p in &broadcast_paths {
+                            if let Some(t) = ledger_snapshot.get_including_held(p) {
+                                if t.is_held() {
+                                    held_stamps.insert(p.clone(), t.deleted_at_ms);
+                                }
+                            }
+                        }
+                        // Release Held -> Other before applying so newer
+                        // confirm stamps can update the tombstones.
+                        engine.set_tombstone_origin(&broadcast_paths, TombstoneOrigin::Other);
+                        let node = engine.node_id().to_string();
+                        let mut groups: HashMap<(u64, String), Vec<PathBuf>> =
+                            HashMap::new();
+                        for p in &broadcast_paths {
+                            let existing = held_stamps.get(p).copied();
+                            let extra = extras.get(p).cloned();
+                            let candidate_stamp = match (&extra, existing) {
+                                (Some((s, _)), Some(h)) => (*s).max(h),
+                                (Some((s, _)), None) => *s,
+                                (None, Some(h)) => h,
+                                (None, None) => broadcast_stamp,
+                            };
+                            let deleter = extra
+                                .map(|(_, d)| d)
+                                .filter(|d| !d.is_empty())
+                                .unwrap_or_else(|| node.clone());
+                            let alive = ledger_snapshot.alive_since(p);
+                            let exists_now = manifest_snapshot.files.contains_key(p)
+                                || engine.path_exists(p);
+                            // Recreated/current paths need a stamp newer than
+                            // their live action; otherwise preserve the held
+                            // stamp.
+                            let stamp = if exists_now || alive >= candidate_stamp {
+                                broadcast_stamp
+                                    .max(candidate_stamp)
+                                    .max(alive.saturating_add(1))
+                            } else {
+                                candidate_stamp
+                            };
+                            groups
+                                .entry((stamp, deleter))
+                                .or_default()
+                                .push(p.clone());
+                        }
+                        for ((stamp, deleter), paths) in groups {
+                            match engine.apply_deletes(&paths, stamp, &deleter) {
+                                Ok(_) => {}
+                                Err(e) => {
+                                    error!(
+                                        "filesync: server-rescan hold {} apply_deletes failed: {e}",
+                                        rec.hold_id
+                                    );
+                                }
+                            }
+                        }
+                        // Ensure all target tombstones end up visible/Other.
+                        engine.set_tombstone_origin(&broadcast_paths, TombstoneOrigin::Other);
+                    }
+                    revoke_grants_for_paths(
+                        &self.shared.shares,
+                        share_id,
+                        &broadcast_paths,
+                    );
+                    let event_node = engine
+                        .as_ref()
+                        .map(|e| e.node_id())
+                        .unwrap_or(self.shared.node_id.as_str());
+                    publish_file_deleted(
+                        &self.shared.bus,
+                        share_id,
+                        event_node,
+                        &broadcast_paths,
+                    );
                     let msg = Message::Delete {
-                        paths: rec.paths.clone(),
-                        deleted_at_ms: now_ms(),
+                        paths: broadcast_paths,
+                        deleted_at_ms: broadcast_stamp,
                         deleter: engine
                             .as_ref()
                             .map(|e| e.node_id().to_string())
                             .unwrap_or_default(),
                     };
                     self.broadcast_to_share(share_id, &msg);
+                    if let Some(r) = self.shared.holds.lock().get_mut(hold_id) {
+                        r.ledger_entries.clear();
+                        r.held_deletes.clear();
+                    }
+                    rec.ledger_entries.clear();
+                    rec.held_deletes.clear();
                 }
                 HoldDecision::Discard => {
                     if let Some(engine) = &engine {
@@ -450,23 +950,35 @@ impl Server {
                 }
             },
             HoldOrigin::ClientRescan => {
-                self.send_resolved_to_share(share_id, &rec, decision);
+                // Resolution is delivered to the owning device (below) once
+                // connected; never broadcast to every peer.
             }
             HoldOrigin::InboundLedger => match decision {
                 HoldDecision::Confirm => {
                     if let Some(engine) = &engine {
                         engine.merge_ledger(rec.ledger_entries.clone());
                         let mut covered: Vec<PathBuf> = Vec::new();
+                        let mut applied_paths: Vec<PathBuf> = Vec::new();
                         for (paths, stamp, deleter) in &rec.held_deletes {
-                            let _ = engine.apply_deletes(paths, *stamp, deleter);
-                            self.broadcast_to_share(
-                                share_id,
-                                &Message::Delete {
-                                    paths: paths.clone(),
-                                    deleted_at_ms: *stamp,
-                                    deleter: deleter.clone(),
-                                },
-                            );
+                            match engine.apply_deletes(paths, *stamp, deleter) {
+                                Ok(_) => {
+                                    applied_paths.extend(paths.iter().cloned());
+                                    self.broadcast_to_share(
+                                        share_id,
+                                        &Message::Delete {
+                                            paths: paths.clone(),
+                                            deleted_at_ms: *stamp,
+                                            deleter: deleter.clone(),
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    error!(
+                                        "filesync: inbound hold {} apply_deletes failed: {e}",
+                                        rec.hold_id
+                                    );
+                                }
+                            }
                             covered.extend(paths.iter().cloned());
                         }
                         let remaining: Vec<PathBuf> = rec
@@ -491,39 +1003,155 @@ impl Server {
                                 .first()
                                 .map(|e| e.deleter_node.clone())
                                 .unwrap_or_else(|| engine.node_id().to_string());
-                            let _ = engine.apply_deletes(&remaining, stamp, &deleter);
-                            self.broadcast_to_share(
-                                share_id,
-                                &Message::Delete {
-                                    paths: remaining,
-                                    deleted_at_ms: stamp,
-                                    deleter,
-                                },
-                            );
+                            match engine.apply_deletes(&remaining, stamp, &deleter) {
+                                Ok(_) => {
+                                    applied_paths.extend(remaining.iter().cloned());
+                                    self.broadcast_to_share(
+                                        share_id,
+                                        &Message::Delete {
+                                            paths: remaining,
+                                            deleted_at_ms: stamp,
+                                            deleter,
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    error!(
+                                        "filesync: inbound hold {} remaining apply_deletes failed: {e}",
+                                        rec.hold_id
+                                    );
+                                }
+                            }
                         }
+                        revoke_grants_for_paths(
+                            &self.shared.shares,
+                            share_id,
+                            &applied_paths,
+                        );
+                        publish_file_deleted(
+                            &self.shared.bus,
+                            share_id,
+                            engine.node_id(),
+                            &applied_paths,
+                        );
                     }
                     if let Some(r) = self.shared.holds.lock().get_mut(hold_id) {
                         r.ledger_entries.clear();
                         r.held_deletes.clear();
                     }
-                    self.send_resolved_to_share(share_id, &rec, decision);
+                    rec.ledger_entries.clear();
+                    rec.held_deletes.clear();
                 }
                 HoldDecision::Discard => {
                     if let Some(r) = self.shared.holds.lock().get_mut(hold_id) {
                         r.ledger_entries.clear();
                         r.held_deletes.clear();
                     }
-                    self.send_resolved_to_share(share_id, &rec, decision);
+                    rec.ledger_entries.clear();
+                    rec.held_deletes.clear();
+                }
+            },
+            HoldOrigin::LiveDelete => match decision {
+                HoldDecision::Confirm => {
+                    if let Some(engine) = &engine {
+                        let mut applied_paths: Vec<PathBuf> = Vec::new();
+                        for (paths, stamp, deleter) in &rec.held_deletes {
+                            match engine.apply_deletes(paths, *stamp, deleter) {
+                                Ok(_) => {
+                                    applied_paths.extend(paths.iter().cloned());
+                                    self.broadcast_to_share(
+                                        share_id,
+                                        &Message::Delete {
+                                            paths: paths.clone(),
+                                            deleted_at_ms: *stamp,
+                                            deleter: deleter.clone(),
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    error!(
+                                        "filesync: live-delete hold {} apply_deletes failed: {e}",
+                                        rec.hold_id
+                                    );
+                                }
+                            }
+                        }
+                        revoke_grants_for_paths(
+                            &self.shared.shares,
+                            share_id,
+                            &applied_paths,
+                        );
+                        publish_file_deleted(
+                            &self.shared.bus,
+                            share_id,
+                            engine.node_id(),
+                            &applied_paths,
+                        );
+                    } else {
+                        error!(
+                            "filesync: live-delete hold {} confirmed without share engine",
+                            rec.hold_id
+                        );
+                    }
+                    if let Some(r) = self.shared.holds.lock().get_mut(hold_id) {
+                        r.ledger_entries.clear();
+                        r.held_deletes.clear();
+                    }
+                    rec.ledger_entries.clear();
+                    rec.held_deletes.clear();
+                }
+                HoldDecision::Discard => {
+                    if let Some(r) = self.shared.holds.lock().get_mut(hold_id) {
+                        r.ledger_entries.clear();
+                        r.held_deletes.clear();
+                    }
+                    rec.ledger_entries.clear();
+                    rec.held_deletes.clear();
                 }
             },
         }
-        Ok(self
-            .shared
-            .holds
-            .lock()
-            .get(hold_id)
-            .cloned()
-            .unwrap_or(rec))
+
+        // Deliver `TripwireResolved` to the target device once when connected.
+        // Server-rescan/device-less holds have no target and expire immediately.
+        // A disconnected target keeps the resolved hold persisted for one
+        // replay on its next connection.
+        let now = now_ms();
+        let delivered = match rec.fingerprint.as_deref() {
+            None => true,
+            Some(fp) => {
+                let conns: Vec<Arc<Connection>> = {
+                    let peers = self.shared.peers.read();
+                    peers
+                        .get(share_id)
+                        .map(|bucket| {
+                            bucket
+                                .values()
+                                .filter(|p| p.fingerprint == fp)
+                                .map(|p| Arc::clone(&p.conn))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                if conns.is_empty() {
+                    false
+                } else {
+                    let mut any_ok = false;
+                    for conn in conns {
+                        if send_resolved_direct(&conn, &rec, decision).is_ok() {
+                            any_ok = true;
+                        }
+                    }
+                    any_ok
+                }
+            }
+        };
+        if delivered {
+            let mut reg = self.shared.holds.lock();
+            reg.mark_delivered_and_remove(hold_id, now);
+            rec.mark_delivered(now);
+        }
+        persist_holds(&self.shared, share_id);
+        Ok(rec)
     }
 
     fn broadcast_to_share(&self, share_id: &str, msg: &Message) {
@@ -534,22 +1162,11 @@ impl Server {
         broadcast_to_others(&engine, &self.shared.peers, share_id, "", msg);
     }
 
-    fn send_resolved_to_share(
-        &self,
-        share_id: &str,
-        rec: &HoldRecord,
-        decision: HoldDecision,
-    ) {
-        for msg in resolved_messages(rec, decision) {
-            self.send_message_to_peers(share_id, &msg);
-        }
-    }
-
     fn send_message_to_peers(&self, share_id: &str, msg: &Message) {
         let frame = match crate::protocol::serialise_message(msg) {
             Ok(f) => Arc::new(f),
             Err(e) => {
-                error!("filesync: serialise resolved message: {e}");
+                error!("filesync: serialise message: {e}");
                 return;
             }
         };
@@ -595,6 +1212,7 @@ impl Server {
             .registry
             .write()
             .insert(share_id.clone(), engine);
+        restore_holds_for_share(&self.shared, &share_id);
         self.start_share_runtime(&share_id);
     }
 
@@ -602,6 +1220,7 @@ impl Server {
     /// revoke/disconnect connected peers.
     pub fn unregister_share(&self, share_id: &str) {
         self.shared.registry.write().remove(share_id);
+        self.shared.delete_windows.lock().clear_share(share_id);
         self.stop_share_runtime(share_id);
         let removed = self.shared.peers.write().remove(share_id);
         if let Some(bucket) = removed {
@@ -613,6 +1232,39 @@ impl Server {
                 peer.conn.shutdown();
             }
         }
+    }
+
+    /// Disconnect every active peer connection with `fingerprint` (used when
+    /// a client is rejected or revoked). Returns the number disconnected.
+    pub fn disconnect_fingerprint(&self, fingerprint: &str, reason: &str) -> usize {
+        let conns: Vec<Arc<Connection>> = {
+            let mut map = self.shared.conns_by_fp.lock();
+            map.remove(fingerprint).unwrap_or_default()
+        };
+        {
+            let mut peers = self.shared.peers.write();
+            for bucket in peers.values_mut() {
+                let ids: Vec<String> = bucket
+                    .iter()
+                    .filter(|(_, p)| p.fingerprint == fingerprint)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in ids {
+                    if let Some(peer) = bucket.remove(&id) {
+                        let _ = peer.broadcast_tx.try_send(None);
+                    }
+                }
+            }
+            peers.retain(|_, bucket| !bucket.is_empty());
+        }
+        let count = conns.len();
+        for conn in conns {
+            let _ = conn.send(&Message::AccessRevoked {
+                reason: reason.to_string(),
+            });
+            conn.shutdown();
+        }
+        count
     }
 
     /// Recompute connected peers' access views on `grant_added`/`grant_revoked`
@@ -745,6 +1397,28 @@ impl Server {
             }
             match listener.accept() {
                 Ok((stream, addr)) => {
+                    let ip = addr.ip();
+                    let admitted = {
+                        let mut map = self.shared.conns_per_ip.lock();
+                        let count = map.entry(ip).or_insert(0);
+                        if *count >= MAX_CONNECTIONS_PER_IP {
+                            false
+                        } else {
+                            *count += 1;
+                            true
+                        }
+                    };
+                    if !admitted {
+                        warn!(
+                            "filesync: rejecting connection from {addr}: per-IP connection cap ({MAX_CONNECTIONS_PER_IP}) reached"
+                        );
+                        drop(stream);
+                        continue;
+                    }
+                    let guard = IpConnGuard {
+                        conns: Arc::clone(&self.shared.conns_per_ip),
+                        ip,
+                    };
                     info!("filesync: new connection from {addr}");
                     debug!(
                         "filesync: accepted TCP connection from {addr}, spawning handler thread"
@@ -756,6 +1430,7 @@ impl Server {
                     thread::Builder::new()
                         .name(format!("srv-client-{addr}"))
                         .spawn(move || {
+                            let _ip_guard = guard;
                             if let Err(e) = handle_client(
                                 stream,
                                 addr.to_string(),
@@ -858,7 +1533,12 @@ fn visible_shares(shared: &Shared, bound_user: Option<&str>) -> Vec<ShareListIte
     let auth = auth_for_bound_user(user, &shared.user_store);
     let mut out = Vec::new();
     for share in shared.shares.shares() {
-        let view = AccessView::new(Arc::clone(&shared.shares), auth.clone(), share.id.clone());
+        let view = AccessView::new_with_users(
+            Arc::clone(&shared.shares),
+            Arc::clone(&shared.user_store),
+            auth.clone(),
+            share.id.clone(),
+        );
         if !view.has_any_read() {
             continue;
         }
@@ -912,7 +1592,12 @@ fn resolve_bind(
         ));
     };
     let auth = auth_for_bound_user(&bound_user, &shared.user_store);
-    let view = AccessView::new(Arc::clone(&shared.shares), auth, share.id.clone());
+    let view = AccessView::new_with_users(
+        Arc::clone(&shared.shares),
+        Arc::clone(&shared.user_store),
+        auth,
+        share.id.clone(),
+    );
     if !view.has_any_read() {
         return Err((
             RejectCode::Forbidden,
@@ -928,6 +1613,15 @@ fn resolve_bind(
             ))
         }
     };
+    if let Some(err) = engine.ledger_error() {
+        return Err((
+            RejectCode::Offline,
+            format!(
+                "share '{}' is offline: sync suspended — ledger unreadable or corrupt: {err}",
+                share.name
+            ),
+        ));
+    }
     if let Err(e) = engine.check_marker() {
         return Err((
             RejectCode::Offline,
@@ -959,6 +1653,8 @@ fn handle_client(
     tls_config: Arc<rustls::ServerConfig>,
     bind_timeout: Duration,
 ) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(HANDSHAKE_TIMEOUT_SECS)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(HANDSHAKE_TIMEOUT_SECS)))?;
     let conn = Arc::new(Connection::new_server(stream, tls_config)?);
     let notified = AtomicBool::new(false);
     let result = handle_client_session(
@@ -1021,6 +1717,18 @@ fn handle_client_session(
     };
     debug!("filesync: client cert fingerprint: {}…", &client_fp[..16]);
 
+    {
+        let mut map = shared.conns_by_fp.lock();
+        map.entry(client_fp.clone())
+            .or_default()
+            .push(conn.clone());
+    }
+    let _fingerprint_guard = FingerprintConnGuard {
+        conns: Arc::clone(&shared.conns_by_fp),
+        fingerprint: client_fp.clone(),
+        conn: conn.clone(),
+    };
+
     active_conns.write().push(conn.clone());
     let _conn_guard = ConnGuard {
         conn: conn.clone(),
@@ -1046,6 +1754,40 @@ fn handle_client_session(
                 return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
             }
             debug!("filesync: received Hello from {node_id} proto={protocol_version}");
+
+            // Stale-device gate: evaluate before upsert_pending updates
+            // last_seen (the stable sync baseline is `last_sync_ms`, migrated
+            // once at load for legacy records).
+            let now = now_ms();
+            let stale_needs_resync = {
+                let kc = shared.known_clients.lock();
+                kc.needs_resync(&client_fp, now)
+            };
+            if stale_needs_resync {
+                let label = {
+                    let mut kc = shared.known_clients.lock();
+                    // Still record presence/address, then persist the sticky
+                    // resync flag so later handshakes stay blocked even though
+                    // last_seen is now recent.
+                    let _ = kc.upsert_pending(&node_id, &client_fp, &addr);
+                    kc.mark_resync_required(&client_fp);
+                    kc.get(&client_fp).map(|c| c.label.clone()).unwrap_or_default()
+                };
+                let who = crate::known_hosts::client_ref(&node_id, &label);
+                warn!(
+                    "filesync: client {who} (fp: {}…) requires admin resync approval",
+                    &client_fp[..16]
+                );
+                notified.store(true, Ordering::SeqCst);
+                let _ = conn.send(&Message::Rejected {
+                    code: RejectCode::ResyncRequired,
+                    reason: "offline longer than the 90-day deletion-ledger retention; admin approval required to resync".into(),
+                });
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("filesync: resync required for client {who}"),
+                ));
+            }
 
             let (status, is_new, label, requested_user) = {
                 let mut kc = shared.known_clients.lock();
@@ -1209,6 +1951,8 @@ fn handle_client_session(
         engine,
         access,
     } = bound;
+    // Post-bind phase uses the full frame/decompressed limits.
+    conn.set_default_limits();
     let conn_id = format!("conn-{:x}", crate::timestamp_id());
     let client_id = conn_id.clone();
     debug!(
@@ -1222,20 +1966,24 @@ fn handle_client_session(
         entries: outbound_entries,
     })?;
     debug!("filesync: sent LedgerExchange to {client_id}");
-    let peer_ledger_entries = loop {
+    let mut peer_ledger_entries = loop {
         match recv_with_heartbeat(&conn)? {
             Message::LedgerExchange { entries } => break entries,
             Message::TripwireReport {
-                hold_id,
+                client_ref,
                 count,
                 sample,
             } => {
+                let (node_id_known, bound_user) = client_identity(&shared, &client_fp);
                 handle_tripwire_report(
                     &shared,
                     &share_id,
                     &client_fp,
+                    node_id_known,
+                    bound_user,
+                    &access,
                     &conn,
-                    hold_id,
+                    client_ref,
                     count,
                     sample,
                 )?;
@@ -1257,6 +2005,8 @@ fn handle_client_session(
             }
         }
     };
+    // Clamp far-future ledger timestamps before ACL/threshold/known logic.
+    common::clamp_ledger_entries(&mut peer_ledger_entries, &client_id, "filesync");
     let dropped_paths: Vec<PathBuf> = {
         let view = access.read();
         peer_ledger_entries
@@ -1309,27 +2059,82 @@ fn handle_client_session(
         })
         .cloned()
         .collect();
-    let delete_paths_all: Vec<PathBuf> = {
-        let mut v: Vec<PathBuf> = new_delete_entries
+    let all_delete_paths: Vec<PathBuf> = {
+        let mut v: Vec<PathBuf> = kept_entries
             .iter()
+            .filter(|e| !e.alive)
             .map(|e| e.path.clone())
             .collect();
         v.sort();
         v.dedup();
         v
     };
-    let candidate_id = if delete_paths_all.is_empty() {
+    let active_live_delete = {
+        let reg = shared.holds.lock();
+        reg.find_active_live_delete_hold(&share_id, &client_fp)
+            .cloned()
+    };
+    let resolved_live_delete = {
+        let reg = shared.holds.lock();
+        reg.find_resolved_undelivered_live_delete_hold(&share_id, &client_fp)
+            .cloned()
+    };
+    let matched_resolved = if all_delete_paths.is_empty() {
         None
     } else {
-        Some(hold_id(&share_id, HoldOrigin::InboundLedger, &delete_paths_all))
-    };
-    let resolved = candidate_id.as_ref().and_then(|hid| {
         let reg = shared.holds.lock();
-        reg.get(hid)
-            .filter(|r| r.origin == HoldOrigin::InboundLedger && r.resolution.is_some())
+        reg.find_resolved_undelivered_inbound_hold(&share_id, &client_fp, &all_delete_paths)
             .cloned()
-    });
-    if let Some(rec) = resolved {
+    };
+    let mut feed_window = true;
+    let mut window_record_paths: Vec<PathBuf> = Vec::new();
+    if let Some(active) = active_live_delete {
+        // A live-delete hold from this device is active: keep its ledger
+        // delete entries held (dedup per path), merge alive records, and do
+        // not merge replayed client tombstones into the server ledger or
+        // feed the window.
+        let alive_only: Vec<TombstoneDto> =
+            kept_entries.iter().filter(|e| e.alive).cloned().collect();
+        engine.merge_ledger(alive_only);
+        let updated = {
+            let mut reg = shared.holds.lock();
+            for e in &new_delete_entries {
+                reg.absorb_live_delete(
+                    &active.hold_id,
+                    std::slice::from_ref(&e.path),
+                    e.deleted_at_ms,
+                    &e.deleter_node,
+                );
+            }
+            reg.get(&active.hold_id).cloned().unwrap_or_else(|| active.clone())
+        };
+        persist_holds(&shared, &share_id);
+        send_tripwire_hold_once(
+            &shared,
+            &conn,
+            &client_id,
+            &updated.hold_id,
+            updated.count,
+        )?;
+        debug!(
+            "filesync: ledger deletes from {client_id} held by active live-delete hold {} (count={})",
+            updated.hold_id, updated.count
+        );
+        feed_window = false;
+    } else if let Some(resolved) = resolved_live_delete {
+        // Resolution pending delivery: do not leak the device's staged
+        // tombstones into the server ledger before the client learns the
+        // admin decision (Confirm already applied held batches; Discard must
+        // drop them). Alive records still merge.
+        let alive_only: Vec<TombstoneDto> =
+            kept_entries.iter().filter(|e| e.alive).cloned().collect();
+        engine.merge_ledger(alive_only);
+        debug!(
+            "filesync: holding ledger deletes from {client_id} pending resolved live-delete hold {}",
+            resolved.hold_id
+        );
+        feed_window = false;
+    } else if let Some(rec) = matched_resolved {
         let dec = rec.resolution.unwrap();
         match dec {
             HoldDecision::Confirm => {
@@ -1344,77 +2149,200 @@ fn handle_client_session(
                 send_resolved_direct(&conn, &rec, HoldDecision::Discard)?;
             }
         }
-    } else if !new_delete_entries.is_empty()
-        && trips(
-            HoldOrigin::InboundLedger,
-            manifest_entries,
-            new_delete_entries.len() as u64,
-        )
-    {
-        let hid = candidate_id.clone().unwrap_or_default();
-        let active = shared
-            .holds
-            .lock()
-            .get(&hid)
-            .filter(|r| r.origin == HoldOrigin::InboundLedger && r.resolution.is_none())
-            .cloned();
-        if let Some(rec) = active {
-            let alive_only: Vec<TombstoneDto> =
-                kept_entries.iter().filter(|e| e.alive).cloned().collect();
-            engine.merge_ledger(alive_only);
-            conn.send(&Message::TripwireHold {
-                hold_id: rec.hold_id.clone(),
-                count: rec.count,
-            })?;
-            debug!(
-                "filesync: re-detected inbound ledger hold {} on share {share_id} for {client_id} (count={})",
-                rec.hold_id, rec.count
-            );
-        } else {
-            let alive_only: Vec<TombstoneDto> =
-                kept_entries.iter().filter(|e| e.alive).cloned().collect();
-            engine.merge_ledger(alive_only);
-            let (node_id_known, bound_user) = {
-                let kc = shared.known_clients.lock();
-                let c = kc.get(&client_fp);
-                (
-                    c.map(|c| c.node_id.clone()).filter(|s| !s.is_empty()),
-                    c.and_then(|c| c.bound_user.clone()),
-                )
-            };
-            let count = new_delete_entries.len() as u64;
-            let sample = sample_of(&delete_paths_all);
-            let (hold_id_v, count_v) = {
-                let mut reg = shared.holds.lock();
-                let rec = reg.register_with_id(
-                    &hid,
-                    &share_id,
-                    HoldOrigin::InboundLedger,
-                    delete_paths_all.clone(),
-                    count,
-                    sample,
-                    Some(client_fp.clone()),
-                    node_id_known,
-                    bound_user,
-                );
-                let id = rec.hold_id.clone();
-                let count = rec.count;
-                if let Some(r) = reg.get_mut(&id) {
-                    r.ledger_entries = new_delete_entries.clone();
-                }
-                (id, count)
-            };
-            conn.send(&Message::TripwireHold {
-                hold_id: hold_id_v.clone(),
-                count: count_v,
-            })?;
-            warn!(
-                "filesync: inbound ledger tripwire held {count_v} delete(s) from {client_id} on share {share_id} (hold {hold_id_v})"
-            );
+        {
+            let mut reg = shared.holds.lock();
+            reg.mark_delivered_and_remove(&rec.hold_id, now_ms());
         }
+        persist_holds(&shared, &share_id);
+        feed_window = false;
+        debug!(
+            "filesync: delivered resolved inbound hold {} to {client_id} on share {share_id} — expiring",
+            rec.hold_id
+        );
     } else {
-        let merged = engine.merge_ledger(kept_entries);
-        debug!("filesync: merged {merged} tombstone(s) from {client_id}");
+        // Absorb incoming non-held tombstones that target an active hold or a
+        // Held tombstone (instead of silently dropping them in
+        // merge_remote/record_with_origin). The newest entry/stamp is stored
+        // on the active hold so Confirm applies it.
+        let (absorbed_ledger_paths, touched_holds) = {
+            let mut reg = shared.holds.lock();
+            reg.absorb_ledger_entries_into_active_holds(&share_id, &kept_entries)
+        };
+        let engine_held_paths: HashSet<PathBuf> = kept_entries
+            .iter()
+            .filter(|e| !e.alive && engine.is_path_held(&e.path))
+            .map(|e| e.path.clone())
+            .collect();
+        if !touched_holds.is_empty() {
+            for e in kept_entries.iter().filter(|e| {
+                !e.alive && engine_held_paths.contains(&e.path)
+            }) {
+                engine.record_deletes_batch(
+                    &[(e.path.clone(), e.prev_hash.clone(), e.prev_mtime_ms)],
+                    e.deleted_at_ms,
+                    &e.deleter_node,
+                    TombstoneOrigin::Held,
+                );
+            }
+            persist_holds(&shared, &share_id);
+            for rec in &touched_holds {
+                let _ = send_tripwire_hold_once(
+                    &shared,
+                    &conn,
+                    &client_id,
+                    &rec.hold_id,
+                    rec.count,
+                );
+            }
+        }
+        let absorbed_set: HashSet<PathBuf> = absorbed_ledger_paths.into_iter().collect();
+        let remaining_kept: Vec<TombstoneDto> = kept_entries
+            .into_iter()
+            .filter(|e| {
+                e.alive
+                    || (!absorbed_set.contains(&e.path)
+                        && !engine_held_paths.contains(&e.path))
+            })
+            .collect();
+        let new_deletes: Vec<TombstoneDto> = remaining_kept
+            .iter()
+            .filter(|e| {
+                !e.alive
+                    && !known
+                        .get(&e.path)
+                        .map(|t| t.deleted_at_ms >= e.deleted_at_ms)
+                        .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        let delete_paths: Vec<PathBuf> = {
+            let mut v: Vec<PathBuf> = new_deletes.iter().map(|e| e.path.clone()).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let manifest_now = engine.get_manifest();
+        let (window_delete_paths, _) =
+            expand_effective_deletes(&manifest_now, &delete_paths);
+        let now = now_ms();
+        let live_thresh = threshold(HoldOrigin::LiveDelete, manifest_entries);
+        let live_window_trip = if !new_deletes.is_empty() && feed_window {
+            let mut windows = shared.delete_windows.lock();
+            windows.prune_all_expired(now);
+            let count = windows.count_with(&share_id, &client_fp, &window_delete_paths);
+            if count as u64 > live_thresh {
+                windows.clear(&share_id, &client_fp);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let inbound_trip = !new_deletes.is_empty()
+            && trips(
+                HoldOrigin::InboundLedger,
+                manifest_entries,
+                new_deletes.len() as u64,
+            );
+        if inbound_trip || live_window_trip {
+            // Held ledger deletes must not also feed the live window.
+            feed_window = false;
+            let active = {
+                let reg = shared.holds.lock();
+                reg.find_active_inbound_hold(&share_id, &client_fp, &delete_paths)
+                    .cloned()
+            };
+            if let Some(rec) = active {
+                let alive_only: Vec<TombstoneDto> =
+                    remaining_kept.iter().filter(|e| e.alive).cloned().collect();
+                engine.merge_ledger(alive_only);
+                let updated = {
+                    let mut reg = shared.holds.lock();
+                    let updated = if let Some(r) = reg.get_mut(&rec.hold_id) {
+                        r.paths.extend(delete_paths.iter().cloned());
+                        r.paths.sort();
+                        r.paths.dedup();
+                        r.count = r
+                            .count
+                            .max(new_deletes.len() as u64)
+                            .max(r.paths.len() as u64);
+                        r.sample = sample_of(&r.paths);
+                        r.ledger_entries.extend(new_deletes.iter().cloned());
+                        r.ledger_entries.sort_by(|a, b| {
+                            a.path
+                                .cmp(&b.path)
+                                .then(a.deleted_at_ms.cmp(&b.deleted_at_ms))
+                        });
+                        r.ledger_entries.dedup_by(|a, b| {
+                            a.path == b.path && a.deleted_at_ms == b.deleted_at_ms
+                        });
+                        r.clone()
+                    } else {
+                        rec.clone()
+                    };
+                    updated
+                };
+                persist_holds(&shared, &share_id);
+                conn.send(&Message::TripwireHold {
+                    hold_id: updated.hold_id.clone(),
+                    count: updated.count,
+                })?;
+                debug!(
+                    "filesync: re-detected inbound ledger hold {} on share {share_id} for {client_id} (count={})",
+                    updated.hold_id, updated.count
+                );
+            } else {
+                let alive_only: Vec<TombstoneDto> =
+                    remaining_kept.iter().filter(|e| e.alive).cloned().collect();
+                engine.merge_ledger(alive_only);
+                let (node_id_known, bound_user) = client_identity(&shared, &client_fp);
+                let count = new_deletes.len() as u64;
+                let sample = sample_of(&delete_paths);
+                let (hold_id_v, count_v) = {
+                    let mut reg = shared.holds.lock();
+                    let rec = reg.register_inbound_hold(
+                        &share_id,
+                        &client_fp,
+                        node_id_known,
+                        bound_user,
+                        delete_paths.clone(),
+                        count,
+                        sample,
+                        now_ms(),
+                    );
+                    let id = rec.hold_id.clone();
+                    if let Some(r) = reg.get_mut(&id) {
+                        r.ledger_entries = new_deletes.clone();
+                    }
+                    let count = reg.get(&id).map(|r| r.count).unwrap_or(rec.count);
+                    (id, count)
+                };
+                persist_holds(&shared, &share_id);
+                conn.send(&Message::TripwireHold {
+                    hold_id: hold_id_v.clone(),
+                    count: count_v,
+                })?;
+                warn!(
+                    "filesync: inbound ledger tripwire held {count_v} delete(s) from {client_id} on share {share_id} (hold {hold_id_v})"
+                );
+            }
+        } else {
+            let merged = engine.merge_ledger(remaining_kept);
+            debug!("filesync: merged {merged} tombstone(s) from {client_id}");
+            window_record_paths = window_delete_paths;
+        }
+    }
+    // Feed below-threshold ledger-exchange new delete paths into the transient
+    // sliding window so a follow-up delete burst from this device trips
+    // sooner. Held/resolved ledger deletes never feed the window.
+    if feed_window && !window_record_paths.is_empty() {
+        shared.delete_windows.lock().record_paths(
+            &share_id,
+            &client_fp,
+            &window_record_paths,
+            now_ms(),
+        );
     }
     // NOTE: LedgerAck intentionally not sent — no side reads it.
 
@@ -1525,6 +2453,7 @@ fn handle_client_session(
     {
         let view = access.read();
         let send_set: HashSet<&PathBuf> = to_client.iter().collect();
+        let mut converged: Vec<PathBuf> = Vec::new();
         for path in raw_to_client.iter().filter(|p| !send_set.contains(p)) {
             if !view.can_write_path(path) {
                 continue;
@@ -1532,7 +2461,12 @@ fn handle_client_session(
             if let Some(tomb) = snap.get(path) {
                 debug!("filesync: tombstone wins for {path:?} — deleting local stale copy");
                 engine.apply_deletes(&[path.clone()], tomb.deleted_at_ms, &tomb.deleter_node)?;
+                converged.push(path.clone());
             }
+        }
+        if !converged.is_empty() {
+            revoke_grants_for_paths(&shared.shares, &share_id, &converged);
+            publish_file_deleted(&shared.bus, &share_id, engine.node_id(), &converged);
         }
     }
     // Refresh: veto step changed disk + manifest.
@@ -1594,8 +2528,9 @@ fn handle_client_session(
             | Message::Delete { .. }
             | Message::Rename { .. }) => {
                 let view = access.read().clone();
-                let applied =
-                    apply_client_action(&engine, &conn, &shared, &share_id, &view, &client_id, msg);
+                let applied = apply_client_action(
+                    &engine, &conn, &shared, &share_id, &view, &client_fp, &client_id, msg,
+                );
                 if applied.ok {
                     files_received += applied.files;
                     bytes_received += applied.bytes;
@@ -1657,6 +2592,18 @@ fn handle_client_session(
         }
     }
 
+    // Initial sync completed: poll last successful sync time and consume any
+    // one-shot resync approval. Failed/aborted handshakes never reach here.
+    {
+        let mut kc = shared.known_clients.lock();
+        if kc.mark_synced(&client_fp, now_ms()) {
+            debug!(
+                "filesync: recorded successful sync for client fp={}…",
+                &client_fp[..16]
+            );
+        }
+    }
+
     let peer_count = {
         let peers = shared.peers.read();
         peers.get(&share_id).map(|b| b.len()).unwrap_or(0) + 1
@@ -1694,23 +2641,48 @@ fn handle_client_session(
     debug!("filesync: bus events published for {client_id} (peer_count={peer_count})");
 
     let (bcast_tx, bcast_rx) = bounded::<Option<Frame>>(CLIENT_BROADCAST_DEPTH);
-    // Replay any resolved holds for this share to the freshly live connection
-    // (covers resolutions that landed while the peer was still handshaking).
-    {
+    // Deliver resolved-but-undelivered holds for this share + connection
+    // fingerprint exactly once. Previously delivered resolutions are removed
+    // and never replay. Records stay persistent until their send succeeds.
+    let replay: Vec<(HoldRecord, HoldDecision)> = {
         let reg = shared.holds.lock();
-        let mut resolved: Vec<(&HoldRecord, HoldDecision)> = reg
-            .list_all(&share_id)
+        reg.resolved_undelivered(&share_id, &client_fp)
             .into_iter()
-            .filter_map(|h| h.resolution.map(|d| (h, d)))
-            .collect();
-        resolved.sort_by(|a, b| a.0.hold_id.cmp(&b.0.hold_id));
-        for (rec, dec) in resolved {
-            for msg in resolved_messages(rec, dec) {
-                if let Ok(frame) = crate::protocol::serialise_message(&msg) {
-                    let _ = bcast_tx.try_send(Some(Arc::new(frame)));
+            .filter_map(|h| h.resolution.map(|d| (h.clone(), d)))
+            .collect()
+    };
+    let mut delivered_ids: Vec<String> = Vec::new();
+    for (rec, dec) in replay {
+        match send_resolved_direct(&conn, &rec, dec) {
+            Ok(()) => delivered_ids.push(rec.hold_id),
+            Err(e) => {
+                if !delivered_ids.is_empty() {
+                    let now = now_ms();
+                    {
+                        let mut reg = shared.holds.lock();
+                        for id in &delivered_ids {
+                            reg.mark_delivered_and_remove(id, now);
+                        }
+                    }
+                    persist_holds(&shared, &share_id);
                 }
+                return Err(e);
             }
         }
+    }
+    if !delivered_ids.is_empty() {
+        let now = now_ms();
+        {
+            let mut reg = shared.holds.lock();
+            for id in &delivered_ids {
+                reg.mark_delivered_and_remove(id, now);
+            }
+        }
+        persist_holds(&shared, &share_id);
+        debug!(
+            "filesync: delivered {} resolved hold(s) once to {client_id} — expired",
+            delivered_ids.len()
+        );
     }
     let bcast_tx_peer = bcast_tx.clone();
     shared
@@ -1791,6 +2763,14 @@ fn handle_client_session(
     conn.shutdown();
     recv_handle.join().ok();
     fwd_handle.join().ok();
+    shared
+        .live_hold_notified
+        .lock()
+        .retain(|(cid, _)| cid != &client_id);
+    shared
+        .delete_windows
+        .lock()
+        .prune_all_expired(now_ms());
 
     Ok(())
 }
@@ -1818,16 +2798,20 @@ fn recv_action_drain(
         match recv_with_heartbeat(conn)? {
             Message::ManifestExchange(m) => return Ok(m),
             Message::TripwireReport {
-                hold_id,
+                client_ref,
                 count,
                 sample,
             } => {
+                let (node_id_known, bound_user) = client_identity(shared, client_fp);
                 handle_tripwire_report(
                     shared,
                     share_id,
                     client_fp,
+                    node_id_known,
+                    bound_user,
+                    access,
                     conn,
-                    hold_id,
+                    client_ref,
                     count,
                     sample,
                 )?;
@@ -1885,7 +2869,7 @@ fn recv_action_drain(
             | Message::Rename { .. }) => {
                 let view = access.read().clone();
                 let applied = apply_client_action(
-                    engine, conn, shared, share_id, &view, client_id, msg,
+                    engine, conn, shared, share_id, &view, client_fp, client_id, msg,
                 );
                 if !applied.ok {
                     chunk_failed = true;
@@ -1915,6 +2899,7 @@ fn apply_client_action(
     shared: &Shared,
     share_id: &str,
     view: &AccessView,
+    fingerprint: &str,
     client_id: &str,
     msg: Message,
 ) -> Applied {
@@ -1967,6 +2952,7 @@ fn apply_client_action(
             metadata,
             total_chunks,
             action_ms,
+            base_hash,
         } => {
             debug!(
                 "filesync: recv LargeFileStart from {client_id}: path={:?} size={} B chunks={}",
@@ -1987,6 +2973,7 @@ fn apply_client_action(
                 metadata.clone(),
                 total_chunks,
                 action_ms,
+                base_hash,
                 client_id,
                 "filesync",
             ) {
@@ -2000,6 +2987,7 @@ fn apply_client_action(
                             metadata,
                             total_chunks,
                             action_ms,
+                            base_hash,
                         },
                     );
                     Applied::ok()
@@ -2114,28 +3102,245 @@ fn apply_client_action(
             }
             let deleted_at_ms =
                 common::clamp_future_stamp(deleted_at_ms, client_id, "delete", "filesync");
-            let held_active = shared.holds.lock().active_inbound_paths(share_id);
-            let absorbed: Vec<PathBuf> = if held_active.is_empty() {
-                Vec::new()
+
+            // (a) An active LiveDelete hold for this device absorbs every
+            // allowed delete batch (dedup by held paths), notifies the
+            // connection once, and blocks apply/broadcast.
+            let active_live = {
+                let reg = shared.holds.lock();
+                reg.find_active_live_delete_hold(share_id, fingerprint)
+                    .cloned()
+            };
+            if let Some(active) = active_live {
+                let manifest_before = engine.get_manifest();
+                let mut added_effective = 0u64;
+                let mut seen_effective: HashSet<PathBuf> = HashSet::new();
+                for p in &allowed {
+                    if active.paths.iter().any(|h| h == p) {
+                        continue;
+                    }
+                    let mut matched = false;
+                    for m in manifest_before.files.keys() {
+                        if m == p || m.starts_with(p) {
+                            matched = true;
+                            if seen_effective.insert(m.clone()) {
+                                added_effective = added_effective.saturating_add(1);
+                            }
+                        }
+                    }
+                    if !matched && seen_effective.insert(p.clone()) {
+                        added_effective = added_effective.saturating_add(1);
+                    }
+                }
+                let updated = {
+                    let mut reg = shared.holds.lock();
+                    let base_count = reg
+                        .get(&active.hold_id)
+                        .map(|h| h.count)
+                        .unwrap_or(active.count);
+                    let updated = reg
+                        .absorb_live_delete(&active.hold_id, &allowed, deleted_at_ms, &deleter)
+                        .unwrap_or_else(|| active.clone());
+                    if let Some(r) = reg.get_mut(&active.hold_id) {
+                        r.count = base_count
+                            .saturating_add(added_effective)
+                            .max(r.paths.len() as u64);
+                        r.clone()
+                    } else {
+                        updated
+                    }
+                };
+                persist_holds(shared, share_id);
+                if let Err(e) = send_tripwire_hold_once(
+                    shared,
+                    conn,
+                    client_id,
+                    &updated.hold_id,
+                    updated.count,
+                ) {
+                    warn!(
+                        "filesync: failed to send TripwireHold {} to {client_id}: {e}",
+                        updated.hold_id
+                    );
+                }
+                debug!(
+                    "filesync: held {} delete path(s) from {client_id} under active live-delete hold {}",
+                    allowed.len(),
+                    updated.hold_id
+                );
+                return Applied::failed();
+            }
+
+            // Pending Discard resolution for a LiveDelete hold: ignore its
+            // held paths (never re-trip/apply) until the client receives the
+            // discard resolution; keep the journal unacked in the meantime.
+            let discard_hold_paths: Vec<PathBuf> = {
+                let reg = shared.holds.lock();
+                reg.find_resolved_undelivered_live_delete_hold(share_id, fingerprint)
+                    .filter(|h| h.resolution == Some(HoldDecision::Discard))
+                    .map(|h| h.paths.clone())
+                    .unwrap_or_default()
+            };
+            let mut discarded_ignored = 0usize;
+            let allowed: Vec<PathBuf> = if discard_hold_paths.is_empty() {
+                allowed
             } else {
-                shared.holds.lock().absorb_inbound_delete(
+                allowed
+                    .into_iter()
+                    .filter(|p| {
+                        let hit = discard_hold_paths.iter().any(|h| {
+                            p == h || p.starts_with(h) || h.starts_with(p)
+                        });
+                        if hit {
+                            discarded_ignored += 1;
+                        }
+                        !hit
+                    })
+                    .collect()
+            };
+            if discarded_ignored > 0 && allowed.is_empty() {
+                debug!(
+                    "filesync: ignoring {discarded_ignored} delete path(s) under pending live-delete discard from {client_id}"
+                );
+                return Applied::failed();
+            }
+
+            // Dedup retries/echoes: a delete already covered by an equally or
+            // more recent server tombstone was applied earlier; do not count
+            // it toward the window or hold it again.
+            let (allowed, echo_count): (Vec<PathBuf>, usize) = {
+                let mut fresh = Vec::with_capacity(allowed.len());
+                let mut echoes = 0usize;
+                for p in allowed {
+                    if engine.has_tombstone_at_least(&p, deleted_at_ms) {
+                        echoes += 1;
+                    } else {
+                        fresh.push(p);
+                    }
+                }
+                (fresh, echoes)
+            };
+            if echo_count > 0 {
+                debug!(
+                    "filesync: ignoring {echo_count} already-applied delete echo(es) from {client_id}"
+                );
+            }
+            if allowed.is_empty() {
+                return Applied::ok();
+            }
+
+            // (b) Gate against ANY active hold (server-rescan, inbound-ledger,
+            // live-delete, client-rescan) and engine-held tombstones before
+            // the live window/threshold can apply anything. Held paths are
+            // absorbed into the matching hold, persisted, notified, and stop
+            // the action-batch ack prefix.
+            let manifest_before = engine.get_manifest();
+            let (effective_paths, effective_counts) =
+                expand_effective_deletes(&manifest_before, &allowed);
+            let engine_held: Vec<PathBuf> = allowed
+                .iter()
+                .filter(|p| engine.is_path_held(p))
+                .cloned()
+                .collect();
+            let (absorbed, touched) = {
+                let mut reg = shared.holds.lock();
+                reg.absorb_delete_into_active_holds(
                     share_id,
                     &allowed,
+                    &effective_counts,
                     deleted_at_ms,
                     &deleter,
                 )
             };
-            let allowed: Vec<PathBuf> = allowed
-                .into_iter()
-                .filter(|p| !absorbed.contains(p))
-                .collect();
-            if allowed.is_empty() {
+            if !absorbed.is_empty() || !engine_held.is_empty() {
+                if !touched.is_empty() {
+                    persist_holds(shared, share_id);
+                    for rec in &touched {
+                        if let Err(e) = send_tripwire_hold_once(
+                            shared,
+                            conn,
+                            client_id,
+                            &rec.hold_id,
+                            rec.count,
+                        ) {
+                            warn!(
+                                "filesync: failed to send TripwireHold {} to {client_id}: {e}",
+                                rec.hold_id
+                            );
+                        }
+                    }
+                }
                 debug!(
-                    "filesync: held {} delete path(s) from {client_id} under inbound tripwire",
-                    absorbed.len()
+                    "filesync: held delete(s) from {client_id} under active hold(s): {} absorbed, {} engine-held",
+                    absorbed.len(),
+                    engine_held.len()
                 );
-                return Applied::ok();
+                return Applied::failed();
             }
+
+            // Sliding-window check before applying: the prospective distinct
+            // effective count includes paths applied earlier within the window
+            // plus this batch. On trip, hold only the currently held batch
+            // (wire paths for apply + effective count for admin semantics) and
+            // clear the window so earlier applied paths are not forgotten on
+            // resolve.
+            let now = now_ms();
+            let manifest_entries = manifest_before.files.len() as u64;
+            let thresh = threshold(HoldOrigin::LiveDelete, manifest_entries);
+            let window_count = {
+                let mut windows = shared.delete_windows.lock();
+                windows.prune_all_expired(now);
+                let count = windows.count_with(share_id, fingerprint, &effective_paths);
+                if count as u64 >= thresh {
+                    windows.clear(share_id, fingerprint);
+                }
+                count
+            };
+            if window_count as u64 >= thresh {
+                let mut hold_paths = allowed.clone();
+                hold_paths.sort();
+                hold_paths.dedup();
+                let count = (effective_paths.len() as u64).max(hold_paths.len() as u64);
+                let sample = sample_of(&hold_paths);
+                let held_deletes =
+                    vec![(hold_paths.clone(), deleted_at_ms, deleter.clone())];
+                let (node_id_known, bound_user) = client_identity(shared, fingerprint);
+                let rec = {
+                    let mut reg = shared.holds.lock();
+                    reg.register_live_delete_hold(
+                        share_id,
+                        fingerprint,
+                        node_id_known,
+                        bound_user,
+                        hold_paths,
+                        count,
+                        sample,
+                        held_deletes,
+                        now,
+                    )
+                };
+                persist_holds(shared, share_id);
+                if let Err(e) = send_tripwire_hold_once(
+                    shared,
+                    conn,
+                    client_id,
+                    &rec.hold_id,
+                    rec.count,
+                ) {
+                    warn!(
+                        "filesync: failed to send TripwireHold {} to {client_id}: {e}",
+                        rec.hold_id
+                    );
+                }
+                warn!(
+                    "filesync: live-delete tripwire held {} delete(s) from {client_id} on share {share_id} (hold {})",
+                    rec.count, rec.hold_id
+                );
+                return Applied::failed();
+            }
+
+            // Below threshold: apply normally, then record effective paths in
+            // the window only after a successful apply.
             match common::handle_recv_delete_with_meta(
                 engine,
                 &allowed,
@@ -2144,8 +3349,21 @@ fn apply_client_action(
                 client_id,
                 bus,
                 "filesync",
+                Some(share_id),
             ) {
                 Ok(_) => {
+                    let revoked_paths: Vec<PathBuf> = allowed
+                        .iter()
+                        .filter(|p| !engine.is_excluded(p) && !engine.path_exists(p))
+                        .cloned()
+                        .collect();
+                    revoke_grants_for_paths(&shared.shares, share_id, &revoked_paths);
+                    shared.delete_windows.lock().record_paths(
+                        share_id,
+                        fingerprint,
+                        &effective_paths,
+                        now_ms(),
+                    );
                     broadcast_to_others(
                         engine,
                         &shared.peers,
@@ -2181,9 +3399,19 @@ fn apply_client_action(
             let action_ms =
                 common::clamp_future_stamp(action_ms, client_id, "rename", "filesync");
             match common::handle_recv_rename(
-                engine, &from, &to, action_ms, client_id, bus, "filesync",
+                engine,
+                &from,
+                &to,
+                action_ms,
+                client_id,
+                bus,
+                "filesync",
+                Some(share_id),
             ) {
                 Ok(()) => {
+                    if !engine.is_excluded(&from) && !engine.is_excluded(&to) {
+                        rename_grants_for_path(&shared.shares, share_id, &from, &to);
+                    }
                     broadcast_to_others(
                         engine,
                         &shared.peers,
@@ -2222,16 +3450,20 @@ fn client_recv_loop(
     loop {
         match recv_with_heartbeat(&conn) {
             Ok(Message::TripwireReport {
-                hold_id,
+                client_ref,
                 count,
                 sample,
             }) => {
+                let (node_id_known, bound_user) = client_identity(&shared, &client_fp);
                 if let Err(e) = handle_tripwire_report(
                     &shared,
                     &share_id,
                     &client_fp,
+                    node_id_known,
+                    bound_user,
+                    &access,
                     &conn,
-                    hold_id,
+                    client_ref,
                     count,
                     sample,
                 ) {
@@ -2247,7 +3479,7 @@ fn client_recv_loop(
             | Message::Rename { .. })) => {
                 let view = access.read().clone();
                 let applied = apply_client_action(
-                    &engine, &conn, &shared, &share_id, &view, &client_id, msg,
+                    &engine, &conn, &shared, &share_id, &view, &client_fp, &client_id, msg,
                 );
                 if !applied.ok {
                     chunk_failed = true;
@@ -2491,11 +3723,13 @@ fn local_change_broadcaster(
                 &bus,
                 &mut pending,
                 &sent_bundles,
+                &shared.shares,
             );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_local_changes(
     engine: &Arc<SyncEngine>,
     peers: &Arc<RwLock<HashMap<ShareId, HashMap<String, Peer>>>>,
@@ -2503,6 +3737,7 @@ fn flush_local_changes(
     bus: &Option<Arc<MessageBus>>,
     pending: &mut PendingChanges,
     sent_bundles: &Arc<RwLock<HashMap<u64, BundleTracking>>>,
+    shares: &Arc<ShareStore>,
 ) {
     // Local live actions become live-action records before anything is relayed,
     // so relays carry a stamp newer than any tombstone the peers may hold.
@@ -2518,6 +3753,8 @@ fn flush_local_changes(
     }
     for (from, to) in renames {
         log::info!("filesync: server broadcast rename {from:?} → {to:?}");
+        engine.clear_synced_prefixes(&[from.clone(), to.clone()]);
+        rename_grants_for_path(shares, share_id, &from, &to);
         if let Some(ref bus) = bus {
             bus.publish(
                 "filesync",
@@ -2567,6 +3804,11 @@ fn flush_local_changes(
             pending.deletes.len()
         );
         let (paths, _, deleted_at_ms) = pending.take_deletes_with_engine(engine);
+        if paths.is_empty() {
+            // All pending deletes were excluded or covered by a held
+            // tripwire tombstone; do not broadcast an empty Delete.
+        } else {
+        revoke_grants_for_paths(shares, share_id, &paths);
         if let Some(ref bus) = bus {
             bus.publish(
                 "filesync",
@@ -2595,6 +3837,7 @@ fn flush_local_changes(
                 deleter: engine.node_id().to_string(),
             },
         );
+        }
     }
 
     pending.reset_timer();
@@ -2633,18 +3876,22 @@ fn broadcast_paths(
             let stamp = move |rel: &std::path::Path, mtime: u64| {
                 stamp_engine.wire_action_stamp(rel, mtime)
             };
+            let base_engine = engine_for_thread.clone();
+            let base = move |rel: &std::path::Path| base_engine.synced_hash(rel);
             bundler::stream_messages(
                 &root,
                 &paths_for_thread,
                 &msg_tx,
                 Some(engine_for_thread),
                 &stamp,
+                &base,
             )
         })
         .expect("spawn broadcast-reader");
 
     let mut total_files = 0usize;
     let mut total_bytes = 0u64;
+    let mut sent_hashes: Vec<(PathBuf, [u8; 32])> = Vec::new();
 
     for msg in msg_rx {
         match &msg {
@@ -2700,8 +3947,22 @@ fn broadcast_paths(
             }
             _ => {}
         }
+        match &msg {
+            Message::Bundle(bundle) => {
+                for fd in &bundle.files {
+                    if !fd.metadata.is_dir {
+                        sent_hashes.push((fd.metadata.rel_path.clone(), fd.metadata.hash));
+                    }
+                }
+            }
+            Message::LargeFileStart { metadata, .. } => {
+                sent_hashes.push((metadata.rel_path.clone(), metadata.hash));
+            }
+            _ => {}
+        }
         broadcast_to_others(engine, peers, share_id, "", &msg);
     }
+    engine.note_synced_batch(sent_hashes);
 
     if total_files > 0 {
         debug!(
@@ -2733,6 +3994,7 @@ fn compute_deletes_to_push(
     ledger: &DeletionLedger,
 ) -> Vec<(PathBuf, u64, String)> {
     let mut out: Vec<(PathBuf, u64, String)> = Vec::with_capacity(ledger.len());
+    // `iter()` hides Held tombstones so held deletes are never pushed.
     for (path, tomb) in ledger.iter() {
         if local.files.contains_key(path) {
             continue;
@@ -2805,3 +4067,7 @@ fn broadcast_to_others(
 #[cfg(test)]
 #[path = "../tests/unit/unit_test_server_chunk_guard.rs"]
 mod chunk_guard_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/unit_test_server_persist.rs"]
+mod persist_tests;

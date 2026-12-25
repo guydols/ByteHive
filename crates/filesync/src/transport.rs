@@ -1,4 +1,7 @@
-use crate::protocol::{self, Message, MAX_FRAME_BYTES, SEND_QUEUE_DEPTH};
+use crate::protocol::{
+    self, Message, MAX_DECOMPRESSED_BYTES, MAX_FRAME_BYTES, PRE_APPROVAL_MAX_DECOMPRESSED_BYTES,
+    PRE_APPROVAL_MAX_FRAME_BYTES, SEND_QUEUE_DEPTH,
+};
 use crossbeam_channel::{
     SendTimeoutError, bounded, Receiver, Sender, TryRecvError, TrySendError,
 };
@@ -8,6 +11,7 @@ use rustls::{ClientConnection, ServerConnection, StreamOwned};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -32,6 +36,9 @@ pub const HEARTBEAT_TIMEOUT_SECS: u64 = 30;
 /// Blocking recv loops poll with this timeout so heartbeat maintenance runs
 /// even while idle (also keeps suspend-resume detection latency ≤ 2 s).
 pub const HEARTBEAT_POLL_SECS: u64 = 2;
+/// TCP read/write timeout applied during the TLS handshake so an unapproved
+/// or stalled peer cannot pin a handler thread forever before Hello.
+pub const HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 
 /// Grace window where recent outbound progress suppresses the recv timeout.
 ///
@@ -152,6 +159,15 @@ impl FrameReader {
     }
 
     fn poll(&mut self, r: &mut impl Read) -> io::Result<Option<Message>> {
+        self.poll_with_limits(r, MAX_FRAME_BYTES, MAX_DECOMPRESSED_BYTES)
+    }
+
+    fn poll_with_limits(
+        &mut self,
+        r: &mut impl Read,
+        max_frame: usize,
+        max_decompressed: usize,
+    ) -> io::Result<Option<Message>> {
         while self.hdr_pos < 4 {
             match r.read(&mut self.hdr[self.hdr_pos..]) {
                 Ok(0) => {
@@ -168,10 +184,10 @@ impl FrameReader {
 
         if self.body.is_empty() {
             let len = u32::from_be_bytes(self.hdr) as usize;
-            if len > MAX_FRAME_BYTES {
+            if len > max_frame {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("incoming frame {len} B > MAX_FRAME_BYTES {MAX_FRAME_BYTES} B"),
+                    format!("incoming frame {len} B > MAX_FRAME_BYTES {max_frame} B"),
                 ));
             }
             self.body_len = len;
@@ -193,7 +209,7 @@ impl FrameReader {
             }
         }
 
-        let msg = protocol::decode_frame_body(&self.body)?;
+        let msg = protocol::decode_frame_body_with_limit(&self.body, max_decompressed)?;
 
         self.hdr_pos = 0;
         self.body.clear();
@@ -218,6 +234,8 @@ fn io_loop(
     send_rx: Receiver<Option<Frame>>,
     last_recv_wall: Arc<Mutex<SystemTime>>,
     last_send_wall: Arc<Mutex<SystemTime>>,
+    frame_limit: Arc<AtomicUsize>,
+    decompressed_limit: Arc<AtomicUsize>,
 ) {
     debug!(
         "tls-io: thread started (send_depth={SEND_QUEUE_DEPTH} recv_depth={RECV_CHANNEL_DEPTH})"
@@ -248,7 +266,9 @@ fn io_loop(
             }
         }
 
-        match reader.poll(&mut tls) {
+        let max_frame = frame_limit.load(Ordering::Relaxed);
+        let max_decompressed = decompressed_limit.load(Ordering::Relaxed);
+        match reader.poll_with_limits(&mut tls, max_frame, max_decompressed) {
             Ok(Some(msg)) => {
                 // Wall-clock liveness: ANY inbound frame (data, Ping, Pong)
                 // proves the peer path is alive. Instant can't be used here —
@@ -298,6 +318,8 @@ pub struct Connection {
     send_tx: Sender<Option<Frame>>,
     last_send_wall: Arc<Mutex<SystemTime>>,
     last_recv_wall: Arc<Mutex<SystemTime>>,
+    frame_limit: Arc<AtomicUsize>,
+    decompressed_limit: Arc<AtomicUsize>,
     pub peer_cert: Option<Vec<u8>>,
 }
 
@@ -308,7 +330,11 @@ impl Connection {
     ) -> io::Result<Self> {
         let tls_conn = ServerConnection::new(tls_config)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-        Self::from_tls(TlsStream::Server(StreamOwned::new(tls_conn, stream)))
+        Self::from_tls_with_limits(
+            TlsStream::Server(StreamOwned::new(tls_conn, stream)),
+            PRE_APPROVAL_MAX_FRAME_BYTES,
+            PRE_APPROVAL_MAX_DECOMPRESSED_BYTES,
+        )
     }
 
     pub fn new_client(
@@ -318,11 +344,43 @@ impl Connection {
     ) -> io::Result<Self> {
         let tls_conn = ClientConnection::new(tls_config, server_name)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-        Self::from_tls(TlsStream::Client(StreamOwned::new(tls_conn, stream)))
+        Self::from_tls_with_limits(
+            TlsStream::Client(StreamOwned::new(tls_conn, stream)),
+            MAX_FRAME_BYTES,
+            MAX_DECOMPRESSED_BYTES,
+        )
     }
 
-    fn from_tls(mut tls: TlsStream) -> io::Result<Self> {
+    /// Client connection starting with the small pre-approval frame limits;
+    /// callers raise them with [`Connection::set_default_limits`] after bind.
+    pub fn new_client_pre_approval(
+        stream: TcpStream,
+        tls_config: Arc<rustls::ClientConfig>,
+        server_name: rustls::pki_types::ServerName<'static>,
+    ) -> io::Result<Self> {
+        let tls_conn = ClientConnection::new(tls_config, server_name)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        Self::from_tls_with_limits(
+            TlsStream::Client(StreamOwned::new(tls_conn, stream)),
+            PRE_APPROVAL_MAX_FRAME_BYTES,
+            PRE_APPROVAL_MAX_DECOMPRESSED_BYTES,
+        )
+    }
+
+    fn from_tls_with_limits(
+        mut tls: TlsStream,
+        initial_frame_limit: usize,
+        initial_decompressed_limit: usize,
+    ) -> io::Result<Self> {
         debug!("tls: completing TLS handshake (blocking)");
+        // Pre-handshake timeouts are set by the caller; keep them bounded here
+        // as a belt-and-braces default too.
+        let _ = tls
+            .tcp()
+            .set_read_timeout(Some(Duration::from_secs(HANDSHAKE_TIMEOUT_SECS)));
+        let _ = tls
+            .tcp()
+            .set_write_timeout(Some(Duration::from_secs(HANDSHAKE_TIMEOUT_SECS)));
         tls.flush()?;
         debug!(
             "tls: TLS handshake complete, setting read poll timeout to {} ms",
@@ -331,6 +389,10 @@ impl Connection {
 
         tls.tcp()
             .set_read_timeout(Some(Duration::from_millis(READ_POLL_MS)))?;
+        tls.tcp()
+            .set_write_timeout(Some(Duration::from_secs(HEARTBEAT_TIMEOUT_SECS)))?;
+        let frame_limit = Arc::new(AtomicUsize::new(initial_frame_limit));
+        let decompressed_limit = Arc::new(AtomicUsize::new(initial_decompressed_limit));
 
         let peer_cert: Option<Vec<u8>> = match &tls {
             TlsStream::Server(s) => s
@@ -353,6 +415,8 @@ impl Connection {
         let last_recv_wall_io = last_recv_wall.clone();
         let last_send_wall = Arc::new(Mutex::new(now));
         let last_send_wall_io = last_send_wall.clone();
+        let frame_limit_io = Arc::clone(&frame_limit);
+        let decompressed_limit_io = Arc::clone(&decompressed_limit);
         thread::Builder::new()
             .name("tls-io".into())
             .spawn(move || {
@@ -362,6 +426,8 @@ impl Connection {
                     send_rx,
                     last_recv_wall_io,
                     last_send_wall_io,
+                    frame_limit_io,
+                    decompressed_limit_io,
                 )
             })
             .expect("spawn tls-io thread");
@@ -374,8 +440,29 @@ impl Connection {
             send_tx,
             last_send_wall,
             last_recv_wall,
+            frame_limit,
+            decompressed_limit,
             peer_cert,
         })
+    }
+
+    /// Replace the per-connection frame/decompressed limits (e.g. raise from
+    /// pre-approval limits to the full post-bind limits).
+    pub fn set_frame_limits(&self, max_frame: usize, max_decompressed: usize) {
+        self.frame_limit.store(max_frame, Ordering::Relaxed);
+        self.decompressed_limit
+            .store(max_decompressed, Ordering::Relaxed);
+    }
+
+    pub fn set_pre_approval_limits(&self) {
+        self.set_frame_limits(
+            PRE_APPROVAL_MAX_FRAME_BYTES,
+            PRE_APPROVAL_MAX_DECOMPRESSED_BYTES,
+        );
+    }
+
+    pub fn set_default_limits(&self) {
+        self.set_frame_limits(MAX_FRAME_BYTES, MAX_DECOMPRESSED_BYTES);
     }
 
     fn record_send(&self) {

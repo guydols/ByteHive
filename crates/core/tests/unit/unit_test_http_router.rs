@@ -21,13 +21,11 @@ use tower::ServiceExt;
 fn router_with(
     tmp: &tempfile::TempDir,
     users: Arc<UserStore>,
-    web_root: &str,
     configure: impl FnOnce(&Arc<AppRegistry>),
 ) -> (Router, ApiState, Arc<MessageBus>, Arc<ShareStore>) {
     router_with_config(
         tmp,
         users,
-        web_root,
         Arc::new(FrameworkConfig::default()),
         configure,
     )
@@ -36,7 +34,6 @@ fn router_with(
 fn router_with_config(
     tmp: &tempfile::TempDir,
     users: Arc<UserStore>,
-    web_root: &str,
     config: Arc<FrameworkConfig>,
     configure: impl FnOnce(&Arc<AppRegistry>),
 ) -> (Router, ApiState, Arc<MessageBus>, Arc<ShareStore>) {
@@ -54,11 +51,17 @@ fn router_with_config(
     let state = ApiState {
         registry,
         bus: bus.clone(),
-        auth: Arc::new(Auth::new("test-secret")),
         users,
         shares: shares.clone(),
         settings: SettingsStore::new(tmp.path()),
-        web_root: web_root.to_string(),
+        login_limiter: Arc::new(crate::ratelimit::AttemptLimiter::new(
+            crate::ratelimit::LOGIN_MAX_ATTEMPTS,
+            crate::ratelimit::LOGIN_WINDOW_MS,
+        )),
+        login_ip_limiter: Arc::new(crate::ratelimit::AttemptLimiter::new(
+            crate::ratelimit::LOGIN_IP_MAX_ATTEMPTS,
+            crate::ratelimit::LOGIN_IP_WINDOW_MS,
+        )),
     };
     let router = build_router(state.clone());
     (router, state, bus, shares)
@@ -75,7 +78,6 @@ fn users_with_roles() -> Arc<UserStore> {
         vec![],
         vec![],
         vec![],
-        "admin-token-xyz",
         None,
         String::new(),
     );
@@ -88,6 +90,7 @@ fn users_with_roles() -> Arc<UserStore> {
                 username: username.into(),
                 display_name: display_name.into(),
                 password_hash: UserStore::hash_password(password),
+                id: String::new(),
             })
             .unwrap();
     }
@@ -124,6 +127,14 @@ fn with_bearer(mut req: Request, token: &str) -> Request {
         header::AUTHORIZATION,
         format!("Bearer {token}").parse().unwrap(),
     );
+    req
+}
+
+fn with_peer(mut req: Request, ip: &str) -> Request {
+    let ip: std::net::IpAddr = ip.parse().expect("valid peer ip");
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        std::net::SocketAddr::new(ip, 12345),
+    ));
     req
 }
 
@@ -185,6 +196,7 @@ struct EchoApp {
     fail_start: AtomicBool,
     start_count: AtomicUsize,
     stop_count: AtomicUsize,
+    handle_count: AtomicUsize,
 }
 
 impl EchoApp {
@@ -196,6 +208,7 @@ impl EchoApp {
             fail_start: AtomicBool::new(false),
             start_count: AtomicUsize::new(0),
             stop_count: AtomicUsize::new(0),
+            handle_count: AtomicUsize::new(0),
         })
     }
 }
@@ -229,6 +242,7 @@ impl App for EchoApp {
     }
 
     fn handle_http(&self, req: &HttpRequest) -> Option<HttpResponse> {
+        self.handle_count.fetch_add(1, Ordering::SeqCst);
         if req.path.contains("panic") {
             panic!("intentional handler panic");
         }
@@ -238,6 +252,7 @@ impl App for EchoApp {
                 content_type: "text/plain".into(),
                 headers: HashMap::from([("x-echo-app".to_string(), self.name.to_string())]),
                 body: b"short and stout".to_vec(),
+                stream: None,
             });
         }
         Some(HttpResponse::ok_json(json!({
@@ -250,6 +265,7 @@ impl App for EchoApp {
             "auth_method": req.auth.as_ref().map(|a| format!("{:?}", a.method)),
             "user_header": req.headers.get("x-bytehive-user"),
             "role_header": req.headers.get("x-bytehive-role"),
+            "client_ip": req.headers.get("x-bytehive-client-ip"),
         })))
     }
 }
@@ -259,9 +275,9 @@ impl App for EchoApp {
 // ───────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn cors_headers_allow_preflight_and_cross_origin_requests() {
+async fn cors_is_same_origin_only_no_acao_headers() {
     let tmp = tempfile::tempdir().unwrap();
-    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), "", |_| {});
+    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), |_| {});
 
     let preflight = Request::builder()
         .method(Method::OPTIONS)
@@ -272,22 +288,10 @@ async fn cors_headers_allow_preflight_and_cross_origin_requests() {
         .body(Body::empty())
         .unwrap();
     let resp = send(&router, preflight).await;
-    assert!(
-        resp.status().is_success(),
-        "preflight should succeed, got {}",
-        resp.status()
-    );
-    assert_eq!(header_str(&resp, header::ACCESS_CONTROL_ALLOW_ORIGIN), "*");
-    let methods = header_str(&resp, header::ACCESS_CONTROL_ALLOW_METHODS);
-    assert!(
-        methods == "*" || methods.contains("POST"),
-        "allow-methods: {methods}"
-    );
-    let allowed_headers = header_str(&resp, header::ACCESS_CONTROL_ALLOW_HEADERS);
-    assert!(
-        allowed_headers == "*" || allowed_headers.to_ascii_lowercase().contains("content-type"),
-        "allow-headers: {allowed_headers}"
-    );
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_METHODS).is_none());
+    assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_HEADERS).is_none());
 
     let actual = Request::builder()
         .method(Method::GET)
@@ -297,7 +301,7 @@ async fn cors_headers_allow_preflight_and_cross_origin_requests() {
         .unwrap();
     let resp = send(&router, actual).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(header_str(&resp, header::ACCESS_CONTROL_ALLOW_ORIGIN), "*");
+    assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -308,7 +312,7 @@ async fn cors_headers_allow_preflight_and_cross_origin_requests() {
 async fn setup_redirects_setup_flow_and_portal_pages() {
     let tmp = tempfile::tempdir().unwrap();
     let users = UserStore::empty();
-    let (router, _state, _bus, _shares) = router_with(&tmp, users.clone(), "", |_| {});
+    let (router, _state, _bus, _shares) = router_with(&tmp, users.clone(), |_| {});
 
     let resp = send(&router, request(Method::GET, "/")).await;
     assert_eq!(resp.status(), StatusCode::FOUND);
@@ -422,7 +426,7 @@ async fn setup_redirects_setup_flow_and_portal_pages() {
 async fn login_logout_me_settings_and_auth_error_shapes() {
     let tmp = tempfile::tempdir().unwrap();
     let users = users_with_roles();
-    let (router, _state, _bus, _shares) = router_with(&tmp, users, "", |_| {});
+    let (router, _state, _bus, _shares) = router_with(&tmp, users, |_| {});
 
     // Unauthenticated /me is rejected by auth_middleware.
     let resp = send(&router, request(Method::GET, "/api/auth/me")).await;
@@ -650,7 +654,7 @@ async fn login_logout_me_settings_and_auth_error_shapes() {
 async fn admin_middleware_unauthorized_forbidden_and_admin_access() {
     let tmp = tempfile::tempdir().unwrap();
     let users = users_with_roles();
-    let (router, _state, _bus, _shares) = router_with(&tmp, users, "", |_| {});
+    let (router, _state, _bus, _shares) = router_with(&tmp, users, |_| {});
 
     // Unauthenticated: nested admin routes see "/" (prefix stripped), so
     // /admin yields 401 JSON; the "/admin/" variant is not matched (404).
@@ -705,17 +709,22 @@ async fn admin_middleware_unauthorized_forbidden_and_admin_access() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(response_text(resp).await.to_ascii_lowercase().contains("<html"));
 
-    // Admin credential forms: static admin token bearer/query, session token
-    // as bearer, and invalid cookie falling back to a valid bearer token.
+    // Removed static admin token and query-token auth are rejected; a
+    // session token works as bearer, and invalid cookies fall back to it.
     for req in [
         with_bearer(request(Method::GET, "/api/core/status"), "admin-token-xyz"),
         request(Method::GET, "/api/core/status?token=admin-token-xyz"),
+    ] {
+        let resp = send(&router, req).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    for req in [
         with_bearer(
             request(Method::GET, "/api/core/status"),
             &admin_session,
         ),
         with_cookie(
-            with_bearer(request(Method::GET, "/api/core/status"), "admin-token-xyz"),
+            with_bearer(request(Method::GET, "/api/core/status"), &admin_session),
             "cc_session=bogus",
         ),
     ] {
@@ -732,7 +741,7 @@ async fn admin_middleware_unauthorized_forbidden_and_admin_access() {
 async fn core_users_groups_apikeys_and_config_export_routes() {
     let tmp = tempfile::tempdir().unwrap();
     let users = admin_users();
-    let (router, _state, _bus, _shares) = router_with(&tmp, users.clone(), "", |_| {});
+    let (router, _state, _bus, _shares) = router_with(&tmp, users.clone(), |_| {});
     let (cookie, _, _) = login(&router, "admin", "adminpass123").await;
 
     // Users: list, create default-group user, conflict, explicit groups.
@@ -1052,7 +1061,7 @@ async fn apps_lifecycle_proxy_injection_share_and_panic_routes() {
     let users = users_with_roles();
     let mock = EchoApp::new("mock", "/api/mock", "/apps/mock");
     let fb = EchoApp::new("fb", "/api/filebrowser", "/apps/fb");
-    let (router, _state, _bus, _shares) = router_with(&tmp, users, "", |reg| {
+    let (router, _state, _bus, _shares) = router_with(&tmp, users, |reg| {
         reg.register(mock.clone()).unwrap();
         reg.register(fb.clone()).unwrap();
     });
@@ -1317,7 +1326,7 @@ async fn apps_lifecycle_proxy_injection_share_and_panic_routes() {
 async fn onboarding_get_legacy_heuristic_and_explicit_marker() {
     let tmp = tempfile::tempdir().unwrap();
     let config_path = tmp.path().join("config.toml");
-    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), "", |_| {});
+    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), |_| {});
     let (cookie, _, _) = login(&router, "admin", "adminpass123").await;
 
     let get_completed = |router: Router, cookie: String| async move {
@@ -1376,7 +1385,7 @@ async fn onboarding_complete_preserves_config_and_requires_admin() {
     std::fs::write(&config_path, initial).unwrap();
 
     let users = users_with_roles();
-    let (router, _state, _bus, _shares) = router_with(&tmp, users, "", |_| {});
+    let (router, _state, _bus, _shares) = router_with(&tmp, users, |_| {});
     let (bob_cookie, _, _) = login(&router, "bob", "bobpass123").await;
     let (admin_cookie, _, _) = login(&router, "admin", "adminpass123").await;
 
@@ -1460,7 +1469,7 @@ async fn catalog_app_http_routes_available_config_start_failure_retry() {
     let tmp = tempfile::tempdir().unwrap();
     let mock = EchoApp::new("catalogmock", "/api/catalogmock", "/apps/catalogmock");
     let factory_mock = mock.clone();
-    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), "", |reg| {
+    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), |reg| {
         let factory: AppFactory = Arc::new(move |_fw: &FrameworkConfig| -> Arc<dyn App> {
             let app: Arc<dyn App> = factory_mock.clone();
             app
@@ -1659,7 +1668,7 @@ async fn core_spaces_routes_admin_only_validate_and_persist() {
     std::fs::write(&config_path, initial).unwrap();
 
     let users = users_with_roles();
-    let (router, _state, _bus, _shares) = router_with(&tmp, users, "", |_| {});
+    let (router, _state, _bus, _shares) = router_with(&tmp, users, |_| {});
     let (bob_cookie, _, _) = login(&router, "bob", "bobpass123").await;
     let (admin_cookie, _, _) = login(&router, "admin", "adminpass123").await;
 
@@ -1798,7 +1807,7 @@ async fn core_shares_routes_create_adopt_delete_persist_and_publish() {
     std::fs::write(&config_path, initial).unwrap();
 
     let users = users_with_roles();
-    let (router, _state, bus, _shares) = router_with(&tmp, users, "", |_| {});
+    let (router, _state, bus, _shares) = router_with(&tmp, users, |_| {});
     let (bob_cookie, _, _) = login(&router, "bob", "bobpass123").await;
     let (admin_cookie, _, _) = login(&router, "admin", "adminpass123").await;
 
@@ -2068,7 +2077,7 @@ async fn delete_app_config_route_admin_only_stops_slot_and_preserves_other_confi
     std::fs::write(&config_path, initial).unwrap();
     let mock = EchoApp::new("mock", "/api/mock", "/apps/mock");
     let users = users_with_roles();
-    let (router, state, _bus, _shares) = router_with(&tmp, users, "", |reg| {
+    let (router, state, _bus, _shares) = router_with(&tmp, users, |reg| {
         reg.register(mock.clone()).unwrap();
     });
     let (bob_cookie, _, _) = login(&router, "bob", "bobpass123").await;
@@ -2158,13 +2167,20 @@ async fn delete_app_config_route_admin_only_stops_slot_and_preserves_other_confi
 #[tokio::test]
 async fn static_files_icons_not_found_and_method_validation() {
     let tmp = tempfile::tempdir().unwrap();
-    let web_root = tmp.path().join("web");
-    std::fs::create_dir_all(&web_root).unwrap();
-    std::fs::write(web_root.join("hello.txt"), b"hi there").unwrap();
-    let web_root_str = web_root.to_string_lossy().into_owned();
+    // A legacy `web_root` key is ignored on load and /web/* is not served.
+    let web_dir = tmp.path().join("web");
+    std::fs::create_dir_all(&web_dir).unwrap();
+    std::fs::write(web_dir.join("hello.txt"), b"hi there").unwrap();
+    std::fs::write(
+        tmp.path().join("config.toml"),
+        format!(
+            "[framework]\nhttp_addr = \"127.0.0.1:0\"\nweb_root = {:?}\n",
+            web_dir.to_string_lossy()
+        ),
+    )
+    .unwrap();
 
-    let (router, _state, _bus, _shares) =
-        router_with(&tmp, admin_users(), &web_root_str, |_| {});
+    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), |_| {});
     let (cookie, _, _) = login(&router, "admin", "adminpass123").await;
 
     // Embedded icons.
@@ -2180,15 +2196,11 @@ async fn static_files_icons_not_found_and_method_validation() {
         assert!(!response_bytes(resp).await.is_empty(), "path {path}");
     }
 
-    // Static files and missing file.
-    let resp = send(&router, request(Method::GET, "/web/hello.txt")).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(header_str(&resp, header::CONTENT_TYPE), "text/plain");
-    assert_eq!(response_bytes(resp).await, b"hi there");
-
-    let resp = send(&router, request(Method::GET, "/web/missing.txt")).await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    assert!(response_text(resp).await.contains("not found: missing.txt"));
+    // The old unauthenticated /web route is gone entirely.
+    for path in ["/web/hello.txt", "/web/missing.txt", "/web/anything.txt"] {
+        let resp = send(&router, request(Method::GET, path)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path {path}");
+    }
 
     // Admin dashboard HTML (authenticated).
     let resp = send(
@@ -2206,13 +2218,6 @@ async fn static_files_icons_not_found_and_method_validation() {
     let resp = send(&router, request(Method::GET, "/api/auth/login")).await;
     assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert!(header_str(&resp, header::ALLOW).contains("POST"));
-
-    // No web_root configured -> 404 text response.
-    let tmp2 = tempfile::tempdir().unwrap();
-    let (router2, _state2, _bus2, _shares2) = router_with(&tmp2, admin_users(), "", |_| {});
-    let resp = send(&router2, request(Method::GET, "/web/anything.txt")).await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    assert!(response_text(resp).await.contains("no web_root configured"));
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -2222,7 +2227,7 @@ async fn static_files_icons_not_found_and_method_validation() {
 #[tokio::test]
 async fn events_sse_requires_auth_and_streams_bus_messages() {
     let tmp = tempfile::tempdir().unwrap();
-    let (router, _state, bus, _shares) = router_with(&tmp, admin_users(), "", |_| {});
+    let (router, _state, bus, _shares) = router_with(&tmp, admin_users(), |_| {});
     let (cookie, _, _) = login(&router, "admin", "adminpass123").await;
 
     let resp = send(&router, request(Method::GET, "/api/core/events")).await;
@@ -2288,7 +2293,7 @@ async fn user_events_sse_requires_auth_and_filters_by_share_acl() {
         ..Default::default()
     });
     let (router, _state, bus, _shares) =
-        router_with_config(&tmp, users_with_roles(), "", config, |_| {});
+        router_with_config(&tmp, users_with_roles(), config, |_| {});
     let (cookie, _, _) = login(&router, "bob", "bobpass123").await;
 
     let resp = send(&router, request(Method::GET, "/api/events")).await;
@@ -2414,7 +2419,7 @@ async fn logs_endpoints_auth_validation_filters_pagination_and_rotated_files() {
     )
     .unwrap();
 
-    let (router, _state, _bus, _shares) = router_with(&tmp, users_with_roles(), "", |_| {});
+    let (router, _state, _bus, _shares) = router_with(&tmp, users_with_roles(), |_| {});
 
     // Unauthenticated -> 401 JSON.
     for path in ["/api/core/logs/events", "/api/core/logs/server"] {
@@ -2607,7 +2612,7 @@ async fn logs_endpoints_missing_logs_dir_return_empty_lists() {
     let tmp = tempfile::tempdir().unwrap();
     let missing = tmp.path().join("no-such-logs-dir");
     write_logging_config(&tmp, &missing);
-    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), "", |_| {});
+    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), |_| {});
     let (cookie, _, _) = login(&router, "admin", "adminpass123").await;
 
     let resp = send(
@@ -2718,7 +2723,7 @@ async fn core_mutations_publish_audit_events_and_audit_logs() {
     let base_str = base.to_string_lossy().into_owned();
 
     let mock = EchoApp::new("mock", "/api/mock", "/apps/mock");
-    let (router, _state, bus, _shares) = router_with(&tmp, users_with_roles(), "", |reg| {
+    let (router, _state, bus, _shares) = router_with(&tmp, users_with_roles(), |reg| {
         reg.register(mock.clone()).unwrap();
     });
     let rx = bus.subscribe("*", 4096);
@@ -2874,9 +2879,7 @@ async fn core_mutations_publish_audit_events_and_audit_logs() {
                 "/api/core/framework/config",
                 json!({
                     "http_addr": "0.0.0.0:9101",
-                    "web_root": "/srv/web",
-                    "log_level": "debug",
-                    "http_token": "new-secret-token"
+                    "log_level": "debug"
                 }),
             ),
             &admin_cookie,
@@ -2892,9 +2895,7 @@ async fn core_mutations_publish_audit_events_and_audit_logs() {
                 "/api/core/framework/config",
                 json!({
                     "http_addr": "0.0.0.0:9101",
-                    "web_root": "/srv/web",
-                    "log_level": "debug",
-                    "http_token": null
+                    "log_level": "debug"
                 }),
             ),
             &admin_cookie,
@@ -3045,7 +3046,7 @@ async fn core_mutations_publish_audit_events_and_audit_logs() {
     // Setup completion on a fresh instance (public route).
     let tmp_setup = tempfile::tempdir().unwrap();
     let (setup_router, _state2, setup_bus, _shares2) =
-        router_with(&tmp_setup, UserStore::empty(), "", |_| {});
+        router_with(&tmp_setup, UserStore::empty(), |_| {});
     let setup_rx = setup_bus.subscribe("*", 256);
     let resp = send(
         &setup_router,
@@ -3133,12 +3134,11 @@ async fn core_mutations_publish_audit_events_and_audit_logs() {
         .collect();
     assert_eq!(framework_events.len(), 2);
     assert_eq!(framework_events[0].payload["http_addr"], "0.0.0.0:9101");
-    assert_eq!(framework_events[0].payload["web_root"], "/srv/web");
     assert_eq!(framework_events[0].payload["log_level"], "debug");
-    assert_eq!(framework_events[0].payload["http_token_changed"], true);
-    assert_eq!(framework_events[1].payload["http_token_changed"], false);
     for ev in &framework_events {
+        assert!(ev.payload.get("web_root").is_none());
         assert!(ev.payload.get("http_token").is_none());
+        assert!(ev.payload.get("http_token_changed").is_none());
     }
 
     let onboarding = find_event(&events, "core.onboarding.completed", |_| true);
@@ -3217,7 +3217,7 @@ async fn core_mutations_publish_audit_events_and_audit_logs() {
     assert_audit_log(&["actor=admin", "topic=core.group.deleted", "audit_team"], log::Level::Info);
     assert_audit_log(&["actor=admin", "topic=security.apikey.created", "audit_key"], log::Level::Info);
     assert_audit_log(&["actor=admin", "topic=security.apikey.revoked", "audit_key"], log::Level::Info);
-    assert_audit_log(&["actor=admin", "topic=core.framework.config_updated", "http_token_changed"], log::Level::Info);
+    assert_audit_log(&["actor=admin", "topic=core.framework.config_updated"], log::Level::Info);
     assert_audit_log(&["actor=admin", "topic=core.onboarding.completed"], log::Level::Info);
     assert_audit_log(&["actor=admin", "topic=core.spaces.updated"], log::Level::Info);
     assert_audit_log(&["actor=admin", "topic=share.created", "Audit Docs"], log::Level::Info);
@@ -3240,5 +3240,652 @@ async fn core_mutations_publish_audit_events_and_audit_logs() {
         raw_key.as_str(),
     ] {
         assert_no_audit_log_contains(secret);
+    }
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// Login rate limiting, secure cookies, client IP forwarding
+// ───────────────────────────────────────────────────────────────────────────
+
+fn login_request(username: &str, password: &str) -> Request {
+    json_request(
+        Method::POST,
+        "/api/auth/login",
+        json!({"username": username, "password": password}),
+    )
+}
+
+#[tokio::test]
+async fn login_rate_limit_blocks_after_five_attempts_and_is_keyed_by_ip_and_user() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), |_| {});
+
+    for _ in 0..5 {
+        let resp = send(&router, login_request("admin", "wrongpass")).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    // Even the correct password is rejected while the key is locked.
+    let resp = send(&router, login_request("admin", "adminpass123")).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry: u64 = header_str(&resp, HeaderName::from_static("retry-after"))
+        .parse()
+        .unwrap();
+    assert!(retry > 0 && retry <= 900, "retry-after={retry}");
+    let body = response_json(resp).await;
+    assert_eq!(body["ok"], false);
+    assert!(body["error"].as_str().unwrap().contains("too many"));
+
+    // Different username from same IP is independent.
+    let resp = send(&router, login_request("other", "whatever")).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Different client IP for the same username is independent. Only a
+    // trusted proxy peer (loopback by default) may supply forwarding headers.
+    let mut req = with_peer(login_request("admin", "adminpass123"), "127.0.0.1");
+    req.headers_mut()
+        .insert("x-forwarded-for", "203.0.113.9, 127.0.0.1".parse().unwrap());
+    let resp = send(&router, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // A client-supplied internal IP header is overwritten by the middleware,
+    // so it cannot bypass the lock on the original IP.
+    let mut req = login_request("admin", "adminpass123");
+    req.headers_mut()
+        .insert("x-bytehive-client-ip", "198.51.100.77".parse().unwrap());
+    let resp = send(&router, req).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Usernames are trimmed and lowercased for keying.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let (router2, _state2, _bus2, _shares2) = router_with(&tmp2, admin_users(), |_| {});
+    for _ in 0..5 {
+        let resp = send(&router2, login_request(" ADMIN ", "wrongpass")).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let resp = send(&router2, login_request("admin", "adminpass123")).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn login_rate_limit_success_clears_attempts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), |_| {});
+
+    for _ in 0..4 {
+        let resp = send(&router, login_request("admin", "wrongpass")).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let resp = send(&router, login_request("admin", "adminpass123")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Counter was cleared: five more failures are allowed before locking.
+    for _ in 0..5 {
+        let resp = send(&router, login_request("admin", "wrongpass")).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    let resp = send(&router, login_request("admin", "adminpass123")).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn login_rate_limit_ignores_spoofed_headers_from_untrusted_peer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), |_| {});
+
+    for i in 0..5 {
+        let mut req = with_peer(login_request("admin", "wrongpass"), "198.51.100.10");
+        req.headers_mut().insert(
+            "x-forwarded-for",
+            format!("203.0.113.{i}").parse().unwrap(),
+        );
+        let resp = send(&router, req).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // Changing forwarding headers and spoofing the internal IP header from an
+    // untrusted public peer must not bypass the per-account lock.
+    let mut req = with_peer(login_request("admin", "adminpass123"), "198.51.100.10");
+    req.headers_mut()
+        .insert("x-forwarded-for", "203.0.113.200, 10.0.0.1".parse().unwrap());
+    req.headers_mut()
+        .insert("x-bytehive-client-ip", "192.0.2.99".parse().unwrap());
+    let resp = send(&router, req).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn login_ip_aggregate_limit_bounds_rotating_usernames() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (router, state, _bus, _shares) = router_with(&tmp, admin_users(), |_| {});
+    let ip_limit = crate::ratelimit::LOGIN_IP_MAX_ATTEMPTS as usize;
+
+    for i in 0..ip_limit {
+        let req = with_peer(
+            login_request(&format!("random-user-{i}"), "wrongpass"),
+            "127.0.0.1",
+        );
+        let resp = send(&router, req).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "attempt {i}");
+    }
+
+    // Rotating to a brand-new username still hits the per-IP aggregate cap.
+    let resp = send(
+        &router,
+        with_peer(login_request("another-new-user", "wrongpass"), "127.0.0.1"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry: u64 = header_str(&resp, HeaderName::from_static("retry-after"))
+        .parse()
+        .unwrap();
+    assert!(retry > 0 && retry <= 900, "retry-after={retry}");
+
+    // Even valid credentials for an existing user are blocked by the IP cap.
+    let resp = send(
+        &router,
+        with_peer(login_request("admin", "adminpass123"), "127.0.0.1"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    assert!(
+        state.login_ip_limiter.len() <= 1,
+        "per-IP limiter should track only the single peer IP, got {}",
+        state.login_ip_limiter.len()
+    );
+    assert!(
+        state.login_limiter.len() <= ip_limit,
+        "per-account limiter grew beyond IP ceiling: {}",
+        state.login_limiter.len()
+    );
+}
+
+#[tokio::test]
+async fn login_rejects_invalid_usernames_before_limiting_or_hashing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (router, state, _bus, _shares) = router_with(&tmp, admin_users(), |_| {});
+
+    let oversized = "a".repeat(129);
+    for username in [
+        oversized.as_str(),
+        "bad\nname",
+        "bad\0name",
+        "bad\tname",
+        "   ",
+        "",
+    ] {
+        let resp = send(
+            &router,
+            with_peer(login_request(username, "adminpass123"), "127.0.0.1"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "username {username:?}");
+    }
+
+    // No limiter entries or hashing work were recorded for invalid usernames.
+    assert_eq!(state.login_limiter.len(), 0);
+    assert_eq!(state.login_ip_limiter.len(), 0);
+
+    let resp = send(
+        &router,
+        with_peer(login_request("admin", "adminpass123"), "127.0.0.1"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(state.login_ip_limiter.len(), 1);
+    assert!(state.login_limiter.len() <= 1);
+}
+
+#[tokio::test]
+async fn session_cookie_max_age_reflects_absolute_lifetime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), |_| {});
+
+    let resp = send(&router, login_request("admin", "adminpass123")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cookie = header_str(&resp, header::SET_COOKIE);
+    let max_age: u64 = cookie
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("Max-Age="))
+        .expect("Max-Age attribute")
+        .parse()
+        .unwrap();
+    let seven_days = crate::users::SESSION_ABSOLUTE_TTL_MS / 1000;
+    assert!(
+        max_age <= seven_days && max_age + 120 >= seven_days,
+        "login cookie Max-Age={max_age}, expected ~{seven_days}s"
+    );
+
+    // Setup auto-login issues the same absolute-lifetime cookie.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let (router2, _state2, _bus2, _shares2) =
+        router_with(&tmp2, UserStore::empty(), |_| {});
+    let resp = send(
+        &router2,
+        json_request(
+            Method::POST,
+            "/api/auth/setup",
+            json!({"password": "adminpass123"}),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cookie = header_str(&resp, header::SET_COOKIE);
+    let max_age: u64 = cookie
+        .split(';')
+        .find_map(|part| part.trim().strip_prefix("Max-Age="))
+        .expect("Max-Age attribute")
+        .parse()
+        .unwrap();
+    assert!(
+        max_age <= seven_days && max_age + 120 >= seven_days,
+        "setup cookie Max-Age={max_age}, expected ~{seven_days}s"
+    );
+}
+
+#[tokio::test]
+async fn secure_cookie_flag_follows_forwarded_https_on_login_and_logout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), |_| {});
+
+    // Plain HTTP login: no Secure attribute.
+    let resp = send(&router, login_request("admin", "adminpass123")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let plain_cookie = header_str(&resp, header::SET_COOKIE);
+    assert!(plain_cookie.contains("HttpOnly"), "{plain_cookie}");
+    assert!(plain_cookie.contains("SameSite=Lax"), "{plain_cookie}");
+    assert!(!plain_cookie.contains("Secure"), "{plain_cookie}");
+
+    // X-Forwarded-Proto: https adds Secure.
+    let mut req = login_request("admin", "adminpass123");
+    req.headers_mut()
+        .insert("x-forwarded-proto", "https".parse().unwrap());
+    let resp = send(&router, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let https_cookie = header_str(&resp, header::SET_COOKIE);
+    assert!(https_cookie.contains("; Secure"), "{https_cookie}");
+
+    // RFC 7239 Forwarded: proto=https also adds Secure.
+    let mut req = login_request("admin", "adminpass123");
+    req.headers_mut()
+        .insert("forwarded", "for=203.0.113.1;proto=https".parse().unwrap());
+    let resp = send(&router, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(header_str(&resp, header::SET_COOKIE).contains("; Secure"));
+
+    // Plain HTTP logout clear cookie has no Secure attribute.
+    let resp = send(
+        &router,
+        with_cookie(request(Method::POST, "/api/auth/logout"), &plain_cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let clear = header_str(&resp, header::SET_COOKIE);
+    assert!(clear.contains("cc_session=;"), "{clear}");
+    assert!(!clear.contains("Secure"), "{clear}");
+
+    // Secure-request logout clear cookie carries Secure.
+    let resp = send(&router, login_request("admin", "adminpass123")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let fresh_cookie = header_str(&resp, header::SET_COOKIE);
+    let mut req = with_cookie(request(Method::POST, "/api/auth/logout"), &fresh_cookie);
+    req.headers_mut()
+        .insert("x-forwarded-proto", "https".parse().unwrap());
+    let resp = send(&router, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let clear = header_str(&resp, header::SET_COOKIE);
+    assert!(clear.contains("cc_session=;"), "{clear}");
+    assert!(clear.contains("; Secure"), "{clear}");
+}
+
+#[tokio::test]
+async fn secure_cookie_flag_on_setup_auto_login() {
+    let tmp = tempfile::tempdir().unwrap();
+    let users = UserStore::empty();
+    let (router, _state, _bus, _shares) = router_with(&tmp, users, |_| {});
+    let resp = send(
+        &router,
+        json_request(
+            Method::POST,
+            "/api/auth/setup",
+            json!({"password": "adminpass123"}),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cookie = header_str(&resp, header::SET_COOKIE);
+    assert!(cookie.contains("HttpOnly"), "{cookie}");
+    assert!(cookie.contains("SameSite=Lax"), "{cookie}");
+    assert!(!cookie.contains("Secure"), "{cookie}");
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let (router2, _state2, _bus2, _shares2) =
+        router_with(&tmp2, UserStore::empty(), |_| {});
+    let mut req = json_request(
+        Method::POST,
+        "/api/auth/setup",
+        json!({"password": "adminpass123"}),
+    );
+    req.headers_mut()
+        .insert("x-forwarded-proto", "https".parse().unwrap());
+    let resp = send(&router2, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        header_str(&resp, header::SET_COOKIE).contains("; Secure"),
+        "setup cookie should be Secure behind https proxy"
+    );
+}
+
+#[test]
+fn request_is_https_detection() {
+    let mut h = HeaderMap::new();
+    assert!(!request_is_https(&h));
+
+    h.insert("x-forwarded-proto", "https".parse().unwrap());
+    assert!(request_is_https(&h));
+    h.insert("x-forwarded-proto", "HTTPS, http".parse().unwrap());
+    assert!(request_is_https(&h));
+    h.insert("x-forwarded-proto", "http".parse().unwrap());
+    assert!(!request_is_https(&h));
+
+    let mut h = HeaderMap::new();
+    h.insert("forwarded", "for=1.2.3.4;proto=https;host=example.test".parse().unwrap());
+    assert!(request_is_https(&h));
+    let mut h = HeaderMap::new();
+    h.insert("forwarded", "for=1.2.3.4;proto=\"https\"".parse().unwrap());
+    assert!(request_is_https(&h));
+    let mut h = HeaderMap::new();
+    h.insert("forwarded", "for=1.2.3.4;proto=http".parse().unwrap());
+    assert!(!request_is_https(&h));
+}
+
+#[tokio::test]
+async fn query_token_auth_is_rejected_and_client_ip_header_is_injected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let echo = EchoApp::new("mock", "/api/mock", "/apps/mock");
+    let (router, _state, _bus, _shares) = router_with(&tmp, admin_users(), |reg| {
+        reg.register(echo.clone()).unwrap();
+    });
+    let (cookie, session_token, _) = login(&router, "admin", "adminpass123").await;
+
+    // Session token via ?token= no longer authenticates.
+    let resp = send(
+        &router,
+        request(
+            Method::GET,
+            &format!("/api/auth/me?token={session_token}"),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Default test router has no ConnectInfo/proxy headers -> "unknown".
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/mock/ip"), &cookie),
+    )
+    .await;
+    assert_eq!(response_json(resp).await["client_ip"], "unknown");
+
+    // Public peer: forwarding headers are ignored and the peer is canonical.
+    let mut req = with_cookie(request(Method::GET, "/api/mock/ip"), &cookie);
+    req.headers_mut()
+        .insert("x-bytehive-client-ip", "6.6.6.6".parse().unwrap());
+    req.headers_mut()
+        .insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+    req.headers_mut()
+        .insert("x-real-ip", "198.51.100.4".parse().unwrap());
+    let resp = send(&router, with_peer(req, "198.51.100.33")).await;
+    assert_eq!(response_json(resp).await["client_ip"], "198.51.100.33");
+
+    // Loopback peer (trusted proxy): walk XFF right-to-left skipping trusted
+    // proxy IPs and invalid entries; inbound internal header is overwritten.
+    let mut req = with_cookie(request(Method::GET, "/api/mock/ip"), &cookie);
+    req.headers_mut()
+        .insert("x-bytehive-client-ip", "6.6.6.6".parse().unwrap());
+    req.headers_mut().insert(
+        "x-forwarded-for",
+        "6.6.6.6, 203.0.113.7, not-an-ip, 127.0.0.1".parse().unwrap(),
+    );
+    let resp = send(&router, with_peer(req, "127.0.0.1")).await;
+    assert_eq!(response_json(resp).await["client_ip"], "203.0.113.7");
+
+    // Invalid XFF entries are ignored; fall back to valid X-Real-IP.
+    let mut req = with_cookie(request(Method::GET, "/api/mock/ip"), &cookie);
+    req.headers_mut()
+        .insert("x-forwarded-for", "garbage, also-bad".parse().unwrap());
+    req.headers_mut()
+        .insert("x-real-ip", "198.51.100.4".parse().unwrap());
+    let resp = send(&router, with_peer(req, "127.0.0.1")).await;
+    assert_eq!(response_json(resp).await["client_ip"], "198.51.100.4");
+
+    // Trusted proxy with only invalid forwarding headers falls back to peer.
+    let mut req = with_cookie(request(Method::GET, "/api/mock/ip"), &cookie);
+    req.headers_mut()
+        .insert("x-forwarded-for", "not-an-ip".parse().unwrap());
+    req.headers_mut()
+        .insert("x-real-ip", "also not an ip".parse().unwrap());
+    let resp = send(&router, with_peer(req, "127.0.0.1")).await;
+    assert_eq!(response_json(resp).await["client_ip"], "127.0.0.1");
+
+    // IPv6 forwarding addresses are validated and canonicalized.
+    let mut req = with_cookie(request(Method::GET, "/api/mock/ip"), &cookie);
+    req.headers_mut()
+        .insert("x-forwarded-for", "2001:0db8::1, 127.0.0.1".parse().unwrap());
+    let resp = send(&router, with_peer(req, "127.0.0.1")).await;
+    assert_eq!(response_json(resp).await["client_ip"], "2001:db8::1");
+
+    // A spoofed internal header alone is overwritten with "unknown".
+    let mut req = with_cookie(request(Method::GET, "/api/mock/ip"), &cookie);
+    req.headers_mut()
+        .insert("x-bytehive-client-ip", "6.6.6.6".parse().unwrap());
+    let resp = send(&router, req).await;
+    assert_eq!(response_json(resp).await["client_ip"], "unknown");
+}
+
+#[test]
+fn trusted_proxy_list_parses_valid_addresses_only() {
+    let parsed = parse_trusted_proxy_list(" 10.0.0.1, not-an-ip, fd00::1 ,, 192.168.1.5 ");
+    assert_eq!(
+        parsed,
+        vec![
+            "10.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+            "fd00::1".parse::<std::net::IpAddr>().unwrap(),
+            "192.168.1.5".parse::<std::net::IpAddr>().unwrap(),
+        ]
+    );
+    assert!(!is_trusted_proxy_with(
+        "10.0.0.1".parse().unwrap(),
+        &[]
+    ));
+    assert!(is_trusted_proxy_with(
+        "127.0.0.1".parse().unwrap(),
+        &[]
+    ));
+    assert!(is_trusted_proxy_with(
+        "10.0.0.1".parse().unwrap(),
+        &parsed
+    ));
+}
+
+#[tokio::test]
+async fn user_ids_flow_through_export_and_delete_event() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (router, state, bus, _shares) = router_with(&tmp, admin_users(), |_| {});
+    let (cookie, _, _) = login(&router, "admin", "adminpass123").await;
+
+    let admin_id = state.users.user_id_for_username("admin").unwrap();
+    assert!(!admin_id.trim().is_empty());
+
+    // Export includes the stable id for existing users.
+    let resp = send(
+        &router,
+        with_cookie(request(Method::GET, "/api/core/config/export"), &cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_text(resp).await;
+    let parsed: toml::Value = toml::from_str(&body).expect("valid export TOML");
+    assert_eq!(parsed["users"][0]["id"].as_str(), Some(admin_id.as_str()));
+
+    // Created users receive ids that appear in the deletion audit event.
+    let resp = send(
+        &router,
+        with_cookie(
+            json_request(
+                Method::POST,
+                "/api/core/users",
+                json!({
+                    "username": "alice",
+                    "password": "alicepass123",
+                    "display_name": "Alice",
+                    "groups": ["user"]
+                }),
+            ),
+            &cookie,
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let alice_id = state.users.user_id_for_username("alice").unwrap();
+    assert!(!alice_id.trim().is_empty());
+    assert_ne!(alice_id, admin_id);
+
+    let rx = bus.subscribe("core.user.deleted", 8);
+    let resp = send(
+        &router,
+        with_cookie(request(Method::DELETE, "/api/core/users/alice"), &cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let msg = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("deleted event");
+    assert_eq!(msg.payload["username"], "alice");
+    assert_eq!(msg.payload["user_id"], alice_id);
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// SSE bridge lifecycle (audit item 24g)
+// ───────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn sse_bridge_exits_promptly_and_drops_subscription_without_bus_messages() {
+    let bus = MessageBus::new();
+    let rx = bus.sub("*");
+    let (tx, rx_tok) = tokio::sync::mpsc::unbounded_channel::<Arc<BusMessage>>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let bus_for_bridge = bus.clone();
+    let handle = std::thread::spawn(move || {
+        bridge_bus_to_tokio(bus_for_bridge, rx, tx, |msg| Some(msg));
+        let _ = done_tx.send(());
+    });
+
+    // Drop the tokio receiver with no bus traffic: the bridge must notice
+    // closure via its timeout poll, exit promptly, and prune the subscription.
+    drop(rx_tok);
+    done_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("SSE bridge did not exit after receiver drop");
+    handle.join().expect("bridge thread panicked");
+
+    // Bridge cleanup released the BusReceiver and called bus.gc() itself.
+    assert!(
+        bus.patterns().is_empty(),
+        "bus subscription leaked: {:?}",
+        bus.patterns()
+    );
+}
+
+#[tokio::test]
+async fn sse_bridge_preserves_order_and_filtering() {
+    let bus = MessageBus::new();
+    let rx = bus.sub("*");
+    let (tx, mut rx_tok) =
+        tokio::sync::mpsc::unbounded_channel::<(u64, String)>();
+    let handle = spawn_sse_bridge(
+        bus.clone(),
+        "test-sse-bridge",
+        rx,
+        tx,
+        |msg: Arc<BusMessage>| {
+            if msg.topic == "drop.me" {
+                return None;
+            }
+            Some((msg.id, msg.topic.clone()))
+        },
+    )
+    .expect("spawn bridge");
+
+    bus.publish("src", "drop.me", json!({}));
+    bus.publish("src", "keep.one", json!({}));
+    bus.publish("src", "keep.two", json!({}));
+
+    let first = tokio::time::timeout(Duration::from_secs(2), rx_tok.recv())
+        .await
+        .expect("timed out")
+        .expect("channel closed");
+    let second = tokio::time::timeout(Duration::from_secs(2), rx_tok.recv())
+        .await
+        .expect("timed out")
+        .expect("channel closed");
+    assert_eq!(first.1, "keep.one");
+    assert_eq!(second.1, "keep.two");
+    assert!(first.0 < second.0, "order not preserved: {first:?} {second:?}");
+    assert!(rx_tok.try_recv().is_err());
+
+    drop(rx_tok);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        // No manual bus.gc(): bridge cleanup must prune the subscription.
+        if bus.patterns().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "subscription not released: {:?}",
+            bus.patterns()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    handle.join().expect("bridge thread panicked");
+}
+
+#[tokio::test]
+async fn sse_handlers_release_bus_subscriptions_after_client_drop() {
+    for path in ["/api/core/events", "/api/events"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (router, _state, bus, _shares) = router_with(&tmp, admin_users(), |_| {});
+        let (cookie, _, _) = login(&router, "admin", "adminpass123").await;
+        assert!(bus.patterns().is_empty(), "unexpected subs for {path}");
+
+        let resp = send(
+            &router,
+            with_cookie(request(Method::GET, path), &cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "path {path}");
+        assert!(
+            bus.patterns().iter().any(|p| p == "*"),
+            "SSE handler did not subscribe for {path}"
+        );
+
+        // Simulate the client disconnecting: drop the response/body stream.
+        drop(resp);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            // No manual bus.gc(): the bridge cleanup must prune the entry.
+            if bus.patterns().is_empty() {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "SSE bridge for {path} did not release subscription: {:?}",
+                    bus.patterns()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

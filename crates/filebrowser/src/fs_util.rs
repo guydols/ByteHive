@@ -1,8 +1,11 @@
+use crate::response::user_content_headers;
+use bytehive_core::http::{content_disposition, DispositionKind};
 use bytehive_core::safefs::{EntryKind, RelPath, SafeRoot};
 use bytehive_core::HttpResponse;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
+use std::io::{Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -590,8 +593,9 @@ fn copy_tree_rel(safe: &SafeRoot, from: &RelPath, to: &RelPath) -> Result<(), St
             if let Some(parent) = to.parent() {
                 safe.create_dir_all(&parent).map_err(|e| e.to_string())?;
             }
-            let bytes = safe.read(from).map_err(|e| e.to_string())?;
-            safe.write_atomic(to, &bytes).map_err(|e| e.to_string())
+            safe.copy_file_atomic(from, to)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
         }
     }
 }
@@ -686,6 +690,72 @@ fn dir_size_rel(safe: &SafeRoot, root_rel: Option<&RelPath>, max_entries: usize)
     (total_bytes, file_count)
 }
 
+/// ACL-aware pre-scan for archive sizing: walks only entries permitted by
+/// `allow` (receiving `prefix` joined with the safe-root-relative path) and
+/// skips hidden/disallowed subtrees rather than statting them. Mirrors the
+/// guards of [`dir_size_rel`] (skips `.bh_filesync` and symlinks, caps entries).
+fn dir_size_rel_filtered(
+    safe: &SafeRoot,
+    root_rel: Option<&RelPath>,
+    prefix: &Path,
+    allow: &dyn Fn(&Path) -> bool,
+    max_entries: usize,
+) -> (u64, u64) {
+    let mut total_bytes: u64 = 0;
+    let mut file_count: u64 = 0;
+    let mut seen: usize = 0;
+    let mut stack: Vec<Option<RelPath>> = vec![root_rel.cloned()];
+    while let Some(dir) = stack.pop() {
+        let entries = match &dir {
+            Some(rp) => safe.read_dir(rp),
+            None => safe.read_dir_root(),
+        };
+        let Ok(entries) = entries else {
+            continue;
+        };
+        for entry in entries {
+            let name = entry.name.to_string_lossy();
+            if name == ".bh_filesync" || entry.kind == EntryKind::Symlink {
+                continue;
+            }
+            let Some(child) = join_rel_path(dir.as_ref(), &entry.name) else {
+                continue;
+            };
+            let candidate = prefix.join(child.as_path());
+            if !allow(&candidate) {
+                // Hidden/disallowed entries never count toward guards or
+                // get statted, and hidden directories are not descended.
+                continue;
+            }
+            seen += 1;
+            if seen > max_entries {
+                log::warn!(
+                    "dir_size filtered truncated: cap={} bytes_so_far={} files_so_far={}",
+                    max_entries,
+                    total_bytes,
+                    file_count
+                );
+                return (total_bytes, file_count);
+            }
+            match entry.kind {
+                EntryKind::Dir => stack.push(Some(child)),
+                EntryKind::File => {
+                    file_count += 1;
+                    let len = safe
+                        .metadata(&child)
+                        .ok()
+                        .flatten()
+                        .map(|m| m.size)
+                        .unwrap_or(0);
+                    total_bytes = total_bytes.saturating_add(len);
+                }
+                EntryKind::Symlink | EntryKind::Other => {}
+            }
+        }
+    }
+    (total_bytes, file_count)
+}
+
 /// Recursively sum a directory: `(total_bytes, file_count)`.
 ///
 /// Walks with an explicit stack (no recursion depth risk), skips the internal
@@ -757,11 +827,12 @@ fn search_dir_rel(
     query: &str,
     max: usize,
     results: &mut Vec<Value>,
+    allow: &dyn Fn(&Path) -> bool,
+    truncated: &mut bool,
 ) {
-    if results.len() >= max {
+    if *truncated {
         return;
     }
-    results.reserve(max.saturating_sub(results.len()));
     let cur_rp = if cur_rel.as_os_str().is_empty() {
         None
     } else {
@@ -774,11 +845,12 @@ fn search_dir_rel(
         Some(rp) => safe.read_dir(rp),
         None => safe.read_dir_root(),
     };
-    let Ok(entries) = entries else {
+    let Ok(mut entries) = entries else {
         return;
     };
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
     for entry in entries {
-        if results.len() >= max {
+        if *truncated {
             return;
         }
         let name = entry.name.to_string_lossy().to_string();
@@ -790,10 +862,16 @@ fn search_dir_rel(
         };
         let child_rel = join_rel_buf(cur_rel, &entry.name);
         let rel = child_rel.to_string_lossy().to_string();
-        let meta = safe.metadata(&child_rp).ok().flatten();
         let is_dir = entry.kind == EntryKind::Dir;
 
-        if name.to_lowercase().contains(query) {
+        // Permission filtering happens before a match consumes the limit, so
+        // disallowed paths never hide allowed results.
+        if allow(&child_rel) && name.to_lowercase().contains(query) {
+            if results.len() >= max {
+                *truncated = true;
+                return;
+            }
+            let meta = safe.metadata(&child_rp).ok().flatten();
             let (size, total_size, file_count) = if is_dir {
                 let (bytes, count) = dir_size_rel(safe, Some(&child_rp), 5_000);
                 (bytes, bytes, count)
@@ -818,20 +896,34 @@ fn search_dir_rel(
         }
 
         if is_dir {
-            search_dir_rel(safe, &child_rel, query, max, results);
+            search_dir_rel(safe, &child_rel, query, max, results, allow, truncated);
         }
     }
 }
 
-pub fn search_dir(base: &Path, cur: &Path, query: &str, max: usize, results: &mut Vec<Value>) {
-    if results.len() >= max {
-        return;
-    }
+/// Search under `base`/`cur` with an ACL filter evaluated during traversal
+/// (before a match counts toward `max`). Returns `true` when an additional
+/// allowed match exists beyond the limit. `allow` receives the path relative
+/// to `base`.
+pub fn search_dir_filtered(
+    base: &Path,
+    cur: &Path,
+    query: &str,
+    max: usize,
+    results: &mut Vec<Value>,
+    allow: &dyn Fn(&Path) -> bool,
+) -> bool {
     let Ok(safe) = SafeRoot::open(base) else {
-        return;
+        return false;
     };
     let cur_rel = cur.strip_prefix(base).unwrap_or(Path::new("")).to_path_buf();
-    search_dir_rel(&safe, &cur_rel, query, max, results);
+    let mut truncated = false;
+    search_dir_rel(&safe, &cur_rel, query, max, results, allow, &mut truncated);
+    truncated
+}
+
+pub fn search_dir(base: &Path, cur: &Path, query: &str, max: usize, results: &mut Vec<Value>) {
+    let _ = search_dir_filtered(base, cur, query, max, results, &|_| true);
 }
 
 pub fn zip_directory(abs: &Path, rel: &str) -> HttpResponse {
@@ -847,8 +939,6 @@ pub fn zip_directory_filtered(
     filter_root: &Path,
     allow: &dyn Fn(&Path) -> bool,
 ) -> HttpResponse {
-    use std::io::Cursor;
-
     let start = Instant::now();
     log::info!("zip_directory start path={:?}", abs);
     let safe = match SafeRoot::open(abs) {
@@ -864,8 +954,11 @@ pub fn zip_directory_filtered(
         .to_path_buf();
 
     // Pre-scan so we can reject absurd selections with a clear 400 instead of
-    // buffering gigabytes and tripping a reverse-proxy timeout (504).
-    let (total_bytes, file_count) = dir_size_rel(&safe, None, DIR_SIZE_MAX_ENTRIES);
+    // buffering gigabytes and tripping a reverse-proxy timeout (504). Apply
+    // the ACL filter here too so hidden entries neither count toward guards
+    // nor cause hidden subtrees to be walked/statted.
+    let (total_bytes, file_count) =
+        dir_size_rel_filtered(&safe, None, &base_rel, allow, DIR_SIZE_MAX_ENTRIES);
     log::info!(
         "zip_directory scan path={:?} files={} uncompressed_bytes={}",
         abs,
@@ -896,14 +989,19 @@ pub fn zip_directory_filtered(
         ));
     }
 
-    let mut buf = Cursor::new(Vec::new());
+    let tmp = match tempfile::tempfile() {
+        Ok(f) => f,
+        Err(e) => {
+            return HttpResponse::internal_error(format!("zip failed: temp file: {e}"));
+        }
+    };
     let mut files_zipped: u64 = 0;
     let mut bytes_in: u64 = 0;
-    let build: Result<(), String> = (|| {
-        let mut zip = zip::ZipWriter::new(&mut buf);
+    let build: Result<std::fs::File, String> = (|| {
+        let mut zip = zip::ZipWriter::new(tmp);
 
         fn add_dir(
-            zip: &mut zip::ZipWriter<&mut Cursor<Vec<u8>>>,
+            zip: &mut zip::ZipWriter<std::fs::File>,
             safe: &SafeRoot,
             cur_rel: &Path,
             prefix: &Path,
@@ -1002,28 +1100,36 @@ pub fn zip_directory_filtered(
             let msg = format!("zip finish: {e}");
             log::error!("zip_directory {msg} path={:?}", abs);
             msg
-        })?;
-        Ok(())
+        })
     })();
 
-    if let Err(e) = build {
-        log::error!(
-            "zip_directory failed path={:?} files_so_far={} elapsed_ms={} error={}",
-            abs,
-            files_zipped,
-            start.elapsed().as_millis(),
-            e
-        );
+    let mut file = match build {
+        Ok(file) => file,
+        Err(e) => {
+            log::error!(
+                "zip_directory failed path={:?} files_so_far={} elapsed_ms={} error={}",
+                abs,
+                files_zipped,
+                start.elapsed().as_millis(),
+                e
+            );
+            return HttpResponse::internal_error(format!("zip failed: {e}"));
+        }
+    };
+
+    let out_len = match file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(e) => return HttpResponse::internal_error(format!("zip failed: {e}")),
+    };
+    if let Err(e) = file.seek(SeekFrom::Start(0)) {
         return HttpResponse::internal_error(format!("zip failed: {e}"));
     }
-
-    let out = buf.into_inner();
     log::info!(
         "zip_directory done path={:?} files={} bytes_in={} bytes_out={} elapsed_ms={}",
         abs,
         files_zipped,
         bytes_in,
-        out.len(),
+        out_len,
         start.elapsed().as_millis()
     );
 
@@ -1031,20 +1137,12 @@ pub fn zip_directory_filtered(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "download".to_string());
-
-    HttpResponse {
-        status: 200,
-        content_type: "application/zip".into(),
-        headers: {
-            let mut h = HashMap::with_capacity(1);
-            h.insert(
-                "content-disposition".into(),
-                format!("attachment; filename=\"{name}.zip\""),
-            );
-            h
-        },
-        body: out,
-    }
+    let mut headers = user_content_headers();
+    headers.insert(
+        "content-disposition".into(),
+        content_disposition(DispositionKind::Attachment, &format!("{name}.zip")),
+    );
+    HttpResponse::streaming_file(200, "application/zip", headers, file, Some(out_len))
 }
 
 /// Zip several root-relative paths into one archive.
@@ -1069,8 +1167,6 @@ pub fn zip_paths_filtered(
     rels: &[String],
     allow: &dyn Fn(&Path) -> bool,
 ) -> Result<HttpResponse, String> {
-    use std::io::Cursor;
-
     if rels.is_empty() {
         return Err("no paths selected".into());
     }
@@ -1102,7 +1198,14 @@ pub fn zip_paths_filtered(
         resolved.push((rp, rel.clone()));
     }
 
-    let mut buf = Cursor::new(Vec::new());
+    let tmp = match tempfile::tempfile() {
+        Ok(f) => f,
+        Err(e) => {
+            return Ok(HttpResponse::internal_error(format!(
+                "zip failed: temp file: {e}"
+            )));
+        }
+    };
     let start = Instant::now();
     log::info!("zip_paths start count={} paths={:?}", resolved.len(), rels);
 
@@ -1112,9 +1215,18 @@ pub fn zip_paths_filtered(
         let mut est_bytes: u64 = 0;
         let mut est_files: u64 = 0;
         for (rp, _rel) in &resolved {
+            if !allow(rp.as_path()) {
+                continue;
+            }
             let meta = safe.metadata(rp).ok().flatten();
             if meta.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
-                let (b, c) = dir_size_rel(&safe, Some(rp), DIR_SIZE_MAX_ENTRIES);
+                let (b, c) = dir_size_rel_filtered(
+                    &safe,
+                    Some(rp),
+                    Path::new(""),
+                    allow,
+                    DIR_SIZE_MAX_ENTRIES,
+                );
                 est_bytes = est_bytes.saturating_add(b);
                 est_files = est_files.saturating_add(c);
                 // Empty dirs contribute nothing; count the dir marker itself
@@ -1163,11 +1275,11 @@ pub fn zip_paths_filtered(
 
     let mut files_zipped: u64 = 0;
     let mut bytes_in: u64 = 0;
-    let build: Result<(), String> = (|| {
-        let mut zip = zip::ZipWriter::new(&mut buf);
+    let build: Result<std::fs::File, String> = (|| {
+        let mut zip = zip::ZipWriter::new(tmp);
 
         fn add_file(
-            zip: &mut zip::ZipWriter<&mut Cursor<Vec<u8>>>,
+            zip: &mut zip::ZipWriter<std::fs::File>,
             safe: &SafeRoot,
             rp: &RelPath,
             arcname: &str,
@@ -1198,7 +1310,7 @@ pub fn zip_paths_filtered(
         }
 
         fn add_dir_recursive(
-            zip: &mut zip::ZipWriter<&mut Cursor<Vec<u8>>>,
+            zip: &mut zip::ZipWriter<std::fs::File>,
             safe: &SafeRoot,
             dir_rp: &RelPath,
             prefix: &str,
@@ -1278,48 +1390,55 @@ pub fn zip_paths_filtered(
             let msg = format!("zip finish: {e}");
             log::error!("zip_paths {msg}");
             msg
-        })?;
-        Ok(())
+        })
     })();
 
-    if let Err(e) = build {
-        log::error!(
-            "zip_paths failed count={} files_so_far={} elapsed_ms={} error={}",
-            resolved.len(),
-            files_zipped,
-            start.elapsed().as_millis(),
-            e
-        );
-        // open/read failures for individual entries are client-visible (400),
-        // zip-stream failures already logged above; surface as 500 via caller.
-        // zip_paths returns Err -> caller maps to 400, so only return Err for
-        // selection problems; stream failures become Ok(500) here.
+    let mut file = match build {
+        Ok(file) => file,
+        Err(e) => {
+            log::error!(
+                "zip_paths failed count={} files_so_far={} elapsed_ms={} error={}",
+                resolved.len(),
+                files_zipped,
+                start.elapsed().as_millis(),
+                e
+            );
+            // open/read failures for individual entries are client-visible (400),
+            // zip-stream failures already logged above; surface as 500 via caller.
+            // zip_paths returns Err -> caller maps to 400, so only return Err for
+            // selection problems; stream failures become Ok(500) here.
+            return Ok(HttpResponse::internal_error(format!("zip failed: {e}")));
+        }
+    };
+
+    let out_len = match file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(e) => return Ok(HttpResponse::internal_error(format!("zip failed: {e}"))),
+    };
+    if let Err(e) = file.seek(SeekFrom::Start(0)) {
         return Ok(HttpResponse::internal_error(format!("zip failed: {e}")));
     }
-
-    let out = buf.into_inner();
     log::info!(
         "zip_paths done count={} files={} bytes_in={} bytes_out={} elapsed_ms={}",
         resolved.len(),
         files_zipped,
         bytes_in,
-        out.len(),
+        out_len,
         start.elapsed().as_millis()
     );
 
-    Ok(HttpResponse {
-        status: 200,
-        content_type: "application/zip".into(),
-        headers: {
-            let mut h = HashMap::with_capacity(1);
-            h.insert(
-                "content-disposition".into(),
-                "attachment; filename=\"multi-download.zip\"".to_string(),
-            );
-            h
-        },
-        body: out,
-    })
+    let mut headers = user_content_headers();
+    headers.insert(
+        "content-disposition".into(),
+        content_disposition(DispositionKind::Attachment, "multi-download.zip"),
+    );
+    Ok(HttpResponse::streaming_file(
+        200,
+        "application/zip",
+        headers,
+        file,
+        Some(out_len),
+    ))
 }
 
 /// Cache key for a root-relative path without touching the filesystem.
@@ -1378,6 +1497,7 @@ pub fn mime_for_file(path: &str) -> &'static str {
             "text/plain; charset=utf-8"
         }
         "html" | "htm" => "text/html; charset=utf-8",
+        "xhtml" => "application/xhtml+xml; charset=utf-8",
         "css" | "scss" | "sass" => "text/css; charset=utf-8",
         "js" | "mjs" | "cjs" | "jsx" => "application/javascript; charset=utf-8",
         "ts" | "tsx" | "mts" => "application/typescript; charset=utf-8",

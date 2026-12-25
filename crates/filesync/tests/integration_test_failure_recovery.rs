@@ -42,6 +42,7 @@ fn bundle_file(rel: &str, data: &[u8], action_ms: Option<u64>) -> FileData {
         metadata: metadata(rel, data, 1_000),
         content: data.to_vec(),
         action_ms,
+        base_hash: None,
     }
 }
 
@@ -116,7 +117,7 @@ fn apply_bundle_partial_failure_flushes_ledger_and_lifts_suppression() {
             .alive_since(Path::new("ok.txt")),
         1_234_567_890
     );
-    let persisted = DeletionLedger::load(root);
+    let persisted = DeletionLedger::load(root).unwrap();
     assert_eq!(
         persisted.alive_since(Path::new("ok.txt")),
         1_234_567_890,

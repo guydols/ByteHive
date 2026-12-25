@@ -19,7 +19,7 @@
    - [config.rs — Configuration Model](#45-configrs--configuration-model)
    - [config_store.rs — Single Config Writer](#46-config_storers--single-config-writer)
    - [users.rs — Users, Groups, Sessions & API Keys](#47-usersrs--users-groups-sessions--api-keys)
-   - [auth.rs — Static Token Helper](#48-authrs--static-token-helper)
+   - [ratelimit.rs — Brute-Force Protection & Hash Slots](#48-ratelimitrs--brute-force-protection--hash-slots)
    - [shares.rs — Shares, Spaces & ACL Grants](#49-sharesrs--shares-spaces--acl-grants)
    - [settings.rs — Per-User Settings](#410-settingsrs--per-user-settings)
    - [audit.rs — Audit Events](#411-auditrs--audit-events)
@@ -68,18 +68,18 @@ HTML UI: `/apps/filebrowser` redirects to `/#files`.
 ```text
 bytehive/
 |-- crates/
-|   |-- core/                  # Framework: App trait, bus, registry, HTTP, auth, shares, logging
+|   |-- core/                  # Framework: App trait, bus, registry, HTTP, ratelimit, shares, logging
 |   |   |-- assets/            # app.html, app-*.js, setup.html, notes.html, shared.css, share pages, icons
-|   |   |-- src/               # app, audit, auth, bus, config, config_store, crypto, error,
-|   |   |                      # html, http, log_query, logging, registry, safefs, settings,
-|   |   |                      # shares, trash, users
+|   |   |-- src/               # app, audit, bus, config, config_store, crypto, error,
+|   |   |                      # html, http, log_query, logging, ratelimit, registry,
+|   |   |                      # safefs, settings, shares, trash, users
 |   |   +-- tests/
 |   |-- filesync/              # Bidirectional sync, mTLS, known clients, standalone GUI
 |   |   |-- src/               # protocol, server, client, sync_engine, manifest, ledger,
 |   |   |                      # action_journal, tripwire, acl, policy, quarantine, watcher, gui/
 |   |   +-- tests/
 |   |-- filebrowser/           # Multi-share web file manager, public links, trash
-|   |   |-- src/               # app, config, crypto, file_type, fs_util, handlers, http_util, share
+|   |   |-- src/               # app, config, crypto, file_type, fs_util, handlers, http_util, response, share
 |   |   +-- tests/
 |   |-- notes/                 # Markdown notes app (share-backed or local JSON)
 |   |   |-- src/
@@ -109,7 +109,7 @@ graph TB
         REG["registry.rs<br/>AppRegistry + catalog"]
         BUS["bus.rs<br/>MessageBus"]
         USR["users.rs<br/>UserStore + sessions + API keys"]
-        AUTH["auth.rs<br/>static token helper"]
+        RATE["ratelimit.rs<br/>login limiter + hash slots"]
         SHARES["shares.rs<br/>ShareStore + ACL"]
         CFG["config.rs<br/>FrameworkConfig"]
         CSTORE["config_store.rs<br/>locked atomic writer"]
@@ -140,7 +140,6 @@ graph TB
     MAIN -->|init| LOG
     MAIN -->|creates| BUS
     MAIN -->|creates| USR
-    MAIN -->|creates| AUTH
     MAIN -->|creates| SHARES
     MAIN -->|creates| REG
     MAIN -->|defines catalog + registers| FS
@@ -151,6 +150,7 @@ graph TB
     REG -->|wires lifecycle + subscriptions| BUS
     REG -->|routes HTTP| HTTP
     HTTP -->|auth via| USR
+    HTTP -->|throttling via| RATE
     HTTP -->|SSE from| BUS
     HTTP -->|log queries| LQ
     LOG -->|rotates/logs| LQ
@@ -244,7 +244,7 @@ topic patterns.
 | `new()` | Empty bus |
 | `subscribe(pattern, queue)` | Subscribe with explicit queue depth |
 | `sub(pattern)` | Subscribe with `BUS_QUEUE_DEPTH` |
-| `publish(source, topic, payload)` | Create `BusMessage`, fan out to matching subscribers via non-blocking `try_send`; drops are counted per subscriber and logged at WARN |
+| `publish(source, topic, payload)` | Create `BusMessage`, fan out to matching subscribers via non-blocking `try_send`; drops are counted per subscriber and logged at WARN; disconnected subscribers are pruned automatically |
 | `patterns()` | List active subscription patterns |
 | `gc()` | Remove dead subscribers whose `Weak` token no longer upgrades |
 
@@ -258,7 +258,8 @@ Topic matching:
 
 Every published message is also consumed by the bus logger (queue depth
 65,536), persisted to `logs/bus/bus.jsonl` with credential-like values redacted.
-`/api/core/events` bridges a `"*"` subscription to SSE.
+`/api/core/events` bridges a `"*"` subscription to SSE; SSE bridge threads exit
+when the client disconnects, drop their receiver, and call `bus.gc()`.
 
 ---
 
@@ -307,13 +308,17 @@ messages (`app.on_message`) and the app's shutdown signal.
 `path_matches(prefix, path)` is true when the path starts with the prefix and
 the remainder is empty, begins with `/`, or begins with `?`.
 
+Framework/app config mutations (`update_config`, `clear_app_config`,
+`update_framework_config`) persist through `ConfigStore`'s process-wide lock,
+so concurrent saves cannot clobber each other.
+
 ---
 
 ### 4.4 `http.rs` — HTTP Server & Authentication
 
 Built on **Axum**. `ApiServer` holds the bind address, `AppRegistry` (shared),
-`MessageBus`, legacy `Auth`, `UserStore`, `ShareStore`, `SettingsStore`, and
-`web_root`. `ApiState` is the router state.
+`MessageBus`, `UserStore`, `ShareStore`, `SettingsStore`, and login/per-IP
+`AttemptLimiter`s. `ApiState` is the router state.
 
 - Spawns a thread named `"http-api"` with a Tokio multi-thread runtime;
   default **8 worker threads**, overridable via `BYTEHIVE_HTTP_WORKERS` (must
@@ -321,9 +326,25 @@ Built on **Axum**. `ApiServer` holds the bind address, `AppRegistry` (shared),
 - `dispatch_to_registry` offloads synchronous `registry.route_http()` calls
   via `tokio::task::spawn_blocking` so blocking filesystem/ZIP work cannot
   starve async workers.
-- CORS: allow any origin, method, and header.
-- Request body limit: **512 MiB**.
-- Cookie: `cc_session` (HttpOnly, SameSite=Lax; Max-Age from session TTL).
+- Same-origin only: **no CORS layer** is installed.
+- Request body limit: **512 MiB**. Body read errors return **413** for the
+  size limit and **400** for malformed/disconnected bodies without invoking
+  handlers.
+- Cookie: `cc_session` (HttpOnly, SameSite=Lax; `Secure` added when
+  `X-Forwarded-Proto: https` or `Forwarded: proto=https`; `Max-Age` is the
+  remaining absolute session lifetime, up to 7 days, while server-side idle
+  expiry stays 8 hours).
+- Client IP attribution: the TCP peer (`ConnectInfo`) is authoritative.
+  Forwarding headers are trusted only when the peer is loopback or listed in
+  the comma-separated `BYTEHIVE_TRUSTED_PROXIES` env var (invalid entries
+  ignored). For trusted peers, `X-Forwarded-For` is parsed right-to-left
+  skipping trusted-proxy entries and invalid values (first valid non-proxy IP
+  wins), with `X-Real-IP` fallback; untrusted peers' headers are ignored.
+  `client_ip_middleware` overwrites any client-supplied internal
+  `x-bytehive-client-ip` header with the resolved value (used for login and
+  public-link throttling).
+- Dispatch logs redact public share link tokens in `/api/filebrowser/s/<token>`
+  paths (only an 8-character prefix is logged).
 - `start`, `start_with_listener`, and graceful-shutdown variants are exposed;
   production binds a `TcpListener` synchronously and fails closed on bind
   errors.
@@ -343,10 +364,11 @@ proxy, `/apps/*` proxy):
 
 1. If `users.needs_setup()` (no users), redirect `302` to `/setup`.
 2. Resolve auth context: `cc_session` cookie session first, then
-   `Authorization: Bearer <token>` or `?token=<token>` via
-   `UserStore::authenticate_credential` (session, API key, or static
-   `http_token` admin token).
-3. Refresh session expiry on valid session-authenticated requests.
+   `Authorization: Bearer <token>` via `UserStore::authenticate_credential`
+   (session or API key). Query-string credentials (`?token=`) are **not**
+   accepted, and there is no static admin token.
+3. Refresh session expiry on valid session-authenticated requests (idle TTL
+   capped by the absolute TTL).
 4. Inject `x-bytehive-user` and `x-bytehive-role` (`admin` / `user` /
    `readonly`) headers and attach `AuthContext` to request extensions.
 5. If unauthenticated: `/apps/*` gets a `302` to `/?redirect=<path>`;
@@ -369,27 +391,39 @@ proxy, `/apps/*` proxy):
 - `GET /setup` → `SETUP_HTML` (`setup.html`); redirects to `/` once setup is
   complete. `setup.html` posts to `/api/auth/setup` and then redirects to `/`,
   where admins see the onboarding wizard.
-- `GET /web/*path` → files from `web_root` when configured (404 otherwise).
 - Embedded route assets: `/bytehive-icon.svg`, `/bytehive-logo-full.svg`,
   `/bytehive_icon_32x32.png`, `/bytehive_icon_64x64.png`,
   `/bytehive-app-core.js`, `/bytehive-app-ops.js`, `/bytehive-app-files.js`,
   `/bytehive-app-notes.js`.
 - `share_handler` maps `/s/:token` to the registry path
   `/api/filebrowser/s/:token` without authentication (public share links).
+- The former `/web/*` static route and `web_root` setting have been removed.
 
 #### SSE (`/api/core/events`)
 
 Subscribes to `"*"` on the bus, bridges crossbeam → Tokio MPSC on a
 `"sse-bridge"` thread, and streams each event as JSON data:
 `{"id","source","topic","payload","ts"}` (`ts` in epoch ms). Keep-alive is
-enabled.
+enabled. The bridge exits on client disconnect, drops its receiver, and calls
+`bus.gc()`; `MessageBus::publish` also prunes disconnected subscribers
+automatically.
 
 #### Auth endpoints
 
-- `POST /api/auth/login` `{username,password}` → creates 8 h session, sets
-  `cc_session`, emits `auth.login`; failures emit `auth.login_failed` (401).
-- `POST /api/auth/setup` `{password}` (public, only when no users) → creates
-  `admin` user in `admin`+`user` groups, auto-logs-in, emits
+- `POST /api/auth/login` `{username,password}` → username validation (non-empty,
+  ≤128 bytes, no control chars) before limiter/hashing; throttled with a
+  **per-IP aggregate 50 attempts / 15 min checked first** and **5 failed
+  attempts / 15 min per client IP + username** (atomic pre-verify counting:
+  blocked calls are not counted; 429 + `Retry-After`; success clears only the
+  per-account counter). Creates an 8 h idle / 7-day absolute session
+  (`cookie_max_age_secs` = remaining absolute lifetime), sets `cc_session`,
+  emits `auth.login`; failures emit `auth.login_failed` (401). Argon2
+  verification runs off the async workers under the process-wide hash-slot
+  cap (2 concurrent) and without holding user locks.
+- `POST /api/auth/setup` `{password}` (public, only when no users; concurrent
+  requests are serialized under the mutation lock with an emptiness re-check
+  so exactly one admin can be created; hashing offloaded and slot-capped) →
+  creates `admin` user in `admin`+`user` groups, auto-logs-in, emits
   `auth.setup_completed`.
 - `GET /api/auth/me` → current user `{ok,user:{username,display_name,groups}}`;
   `/api/auth/logout` POST clears cookie/session and emits `auth.logout`.
@@ -398,6 +432,10 @@ enabled.
 - `GET /api/auth/me/settings` / `PATCH /api/auth/me/settings` → per-user
   settings via `SettingsStore`; successful patch emits
   `core.settings.updated` with changed keys.
+- User/group/API-key mutation persistence failures return **HTTP 500** (other
+  validation/conflict/not-found errors keep 4xx); mutations restore the full
+  in-memory snapshot including sessions, and failed mutations never leave a
+  session from uncommitted credentials.
 
 #### Log query handlers
 
@@ -413,7 +451,7 @@ from `registry.current_framework_config().logging`, run `log_query` in
 
 | Section | Fields / types |
 |---------|----------------|
-| `[framework]` | `FrameworkSection { http_addr, http_token, web_root, log_level }` |
+| `[framework]` | `FrameworkSection { http_addr, log_level }` |
 | `[[users]]` | `UserEntry { username, password_hash, display_name }` |
 | `[[groups]]` | `Group { name, description, members }` |
 | `[[api_keys]]` | `ApiKey { name, key, as_user, expires_ms?, created_at }` |
@@ -430,11 +468,10 @@ from `registry.current_framework_config().logging`, run `log_query` in
 - `LoggingConfig` defaults: `dir = None` (`<binary dir>/logs`),
   `max_file_mb = 10`, `max_files = 5`, `retention_days = 14`,
   `max_total_mb = 500`, `cleanup_interval_secs = 3600`.
-- `FrameworkSection::normalized()` trims address/web_root/log_level but leaves
-  `http_token` verbatim; `validate()` enforces non-empty `host:port` (IPv4,
-  hostname, or bracketed IPv6; port 1..=65535), log level in
-  `trace|debug|info|warn|error`, and no control chars in `web_root`/
-  `http_token`.
+- `FrameworkSection::normalized()` trims `http_addr`/`log_level`;
+  `validate()` enforces non-empty `host:port` (IPv4, hostname, or bracketed
+  IPv6; port 1..=65535) and log level in `trace|debug|info|warn|error`.
+  Legacy `http_token`/`web_root` keys are ignored on load and never persisted.
 - `FrameworkConfig::from_toml` / `normalize_and_validate` trims every
   `api_keys[*].as_user` and rejects any empty `as_user` (fail-closed at
   startup and on every write).
@@ -449,8 +486,13 @@ All persisted edits to `config.toml` go through `ConfigStore`:
 - Process-wide `CONFIG_FILE_LOCK` serializes read-modify-write cycles.
 - Writes validate the full resulting text as `FrameworkConfig` before
   replacing the file (fail-closed).
-- Atomic write: unique sibling temp file + `fsync` + `rename` + best-effort
-  parent-directory fsync, preserving existing file permissions.
+- Atomic write: unique sibling temp file created `0600` from the start while
+  content is written + `fsync` + `rename` + best-effort parent-directory
+  fsync. Config, config-backup, and other secret files (e.g. public-link and
+  identity stores) stay owner-only `0600` (config contains password hashes and
+  plaintext API keys). General `SafeRoot` atomic writes stage `0600` then
+  apply the destination mode for existing regular files or `0644` for new
+  general files before rename.
 - The last known-good file is kept as `<config>.bak` (a corrupt current file
   never overwrites a valid backup). `restore_backup()` is an explicit recovery
   operation; normal `load()` never falls back.
@@ -479,50 +521,61 @@ Core types:
 - `ApiKey { name, key, as_user, expires_ms?, created_at }` with
   `is_expired()` and `effective_username()` (`as_user` if set, otherwise
   `api-{name}`).
-- `AuthMethod`: `Session`, `ApiKey { key_name }`, `AdminToken`, `DevMode`.
+- `AuthMethod`: `Session`, `ApiKey { key_name }`, `DevMode`.
 - `AuthContext { username, display_name, groups, method }` with:
   - `is_admin()` — member of `admin`
   - `can_write()` — member of `admin` or `user`
   - `in_group(name)`
-  - `dev_admin()` / `admin_token()` constructors.
-- `Session { token, username, display_name, expires_ms }` (`ttl_secs()`).
+  - `dev_admin()` constructor.
+- `Session { token, username, display_name, expires_ms, created_ms }` with
+  sliding idle expiry (8 h) capped by absolute expiry (7 days from
+  `created_ms`). `cookie_max_age_secs()` returns the remaining absolute
+  lifetime for the browser cookie while server-side idle expiry still applies.
 
-`UserStore` fields: `users`, `groups`, `api_keys`, in-memory `sessions`,
-`admin_token`, `session_ttl_ms` (**8 hours**), optional `config_path`, raw
-config snapshot.
+`UserStore` fields: `users` (`UserEntry` includes stable `id` UUID),
+`groups`, `api_keys`, in-memory `sessions`, `session_ttl_ms` (**8 hours idle**;
+absolute TTL 7 days), optional `config_path`, raw config snapshot,
+`mutation_lock`.
 
 | Method | Behaviour |
 |--------|-----------|
 | `needs_setup()` | True when no users exist |
-| `complete_setup(password)` | Min 8 chars; creates `admin` display "Administrator", adds it to `admin`/`user` groups, persists |
-| `hash_password` / `verify_password` | Argon2id (`OsRng`); legacy SHA-256 hashes are rejected with `VerifyError::LegacyHash` |
-| `login(username, password)` | Verifies password, creates 8 h session token |
-| `validate(token)` / `refresh(token)` / `logout(token)` | Session lookup/expiry, extend expiry, remove |
-| `authenticate_credential(cred)` | Constant-time checks: session token → non-expired API key → static `admin_token`. API key groups are resolved from `groups_for_user(key.effective_username())` — **never an implicit admin grant** |
-| `list_users` / `add_user` / `update_user` / `remove_user` | User CRUD; removing clears sessions and group memberships |
-| `list_groups` / `add_group` / `remove_group` / `add_member_to_group` / `remove_member_from_group` | Group operations; built-in groups protected |
+| `complete_setup(password)` | Min 8 chars; hashes before taking store locks (slot-capped Argon2), then serialized under `mutation_lock` with emptiness re-check so only one concurrent setup wins; creates `admin` display "Administrator", adds it to `admin`/`user` groups, persists; rolls back and errors if persist fails |
+| `hash_password` / `verify_password` | Argon2id (`OsRng`) through the 2-slot global concurrency cap; legacy SHA-256 hashes are rejected with `VerifyError::LegacyHash` |
+| `login(username, password)` | Verifies password without holding user locks; creates 8 h idle / 7-day absolute session token under a password-hash re-check so a concurrent rotation cannot leave a session for the old password |
+| `validate(token)` / `refresh(token)` / `logout(token)` | Session lookup/expiry (idle + hard), extend idle expiry capped at absolute expiry, remove |
+| `authenticate_credential(cred)` | Constant-time checks: session token → non-expired API key. API key groups are resolved from `groups_for_user(key.effective_username())` — **never an implicit admin grant** |
+| `list_users` / `add_user` / `update_user` / `remove_user` | User CRUD serialized with full-state rollback (users, groups, API keys, sessions) on save failure; `update_user` hashes before taking locks; `remove_user` also drops API keys, sessions and group memberships; password changes revoke the user's sessions |
+| `list_groups` / `add_group` / `remove_group` / `add_member_to_group` / `remove_member_from_group` | Group operations serialized with rollback on save failure; built-in groups protected |
 | `groups_for_user(username)` | Names of groups whose members include `username` |
 | `list_api_keys` | Redacted `ApiKeyInfo` (no raw key; includes `expired`) |
-| `create_api_key(name, as_user, expires_ms)` | Admin-only at HTTP layer; requires non-empty trimmed `as_user`; generates UUID v4, returns the raw key once (caller must display once) |
+| `create_api_key(name, as_user, expires_ms)` | Admin-only at HTTP layer; requires non-empty trimmed `as_user`; generates UUID v4, returns the raw key once (caller must display once). Keys are stored in plaintext in `config.toml` by design |
 | `revoke_api_key(name)` | Remove key |
-| `persist()` | Splice `[[users]]`, `[[groups]]`, `[[api_keys]]` into the current config via `ConfigStore` |
+| `persist()` | Splice `[[users]]`, `[[groups]]`, `[[api_keys]]` into the current config via `ConfigStore`; errors prefixed `persist ` map to HTTP 500 |
 | `gc()` | Drop expired sessions and API keys; persist if keys removed |
 
 ---
 
-### 4.8 `auth.rs` — Static Token Helper
+### 4.8 `ratelimit.rs` — Brute-Force Protection & Hash Slots
 
-`Auth { token }` is a small helper for the optional static `http_token`:
+Shared throttling primitives used by core login and File Browser public-link
+passwords:
 
-| Method | Behaviour |
-|--------|-----------|
-| `new(token)` | Create with token string |
-| `check(headers)` | Extract/verify `Authorization: Bearer <token>` |
-| `verify_token(provided)` | Constant-time XOR comparison |
-
-An empty token returns `true` (disabled). The same `http_token` is also
-stored in `UserStore.admin_token`, where HTTP authentication resolves it to an
-admin `AuthContext` (`username = "admin"`, groups `admin` + `user`).
+- `LOGIN_MAX_ATTEMPTS = 5`, `LOGIN_WINDOW_MS = 15 minutes`,
+  `LOGIN_IP_MAX_ATTEMPTS = 50` (per-IP aggregate across usernames, checked
+  first), `MAX_LIMITER_KEYS = 4096`, `PASSWORD_HASH_CONCURRENCY = 2`.
+- `AttemptLimiter::check_and_record(key)` is an atomic fixed-window counter:
+  up to `max_attempts` calls succeed; blocked calls return seconds until reset,
+  are not counted, and never grow the stored count. `clear(key)` forgets
+  attempts after successful authentication (login clears only the per-account
+  key, not the per-IP aggregate). The map is bounded to `MAX_LIMITER_KEYS`:
+  on insert at capacity it evicts expired entries first, then the oldest
+  `start_ms` entry (deterministic tie-break).
+- `password_hash_slot()` returns an RAII guard blocking until one of the 2
+  process-wide Argon2 hash/verify slots is free; applies to login, setup, user
+  create/update, and public-link password hashing/verification. Async handlers
+  offload Argon2 work via `spawn_blocking` and core user mutations hash
+  outside store locks.
 
 ---
 
@@ -546,6 +599,12 @@ persists every mutation through `ConfigStore::splice_shares_grants`.
   removes its config entry, marker and grants but keeps files on disk.
 - `remove_user_cascade` removes that user's direct grants and reassigns their
   owned shares to `admin`; `remove_group_cascade` removes group grants.
+- `rename_prefixes(share_id, from, to)` rewrites exact/descendant grant
+  prefixes under a renamed path (merging collisions with the stronger role);
+  `revoke_prefixes` removes grants equal to or under deleted paths. Both
+  persist atomically and keep in-memory state unchanged on persistence
+  failure; called by File Browser, Notes, and FileSync sync-applied
+  renames/deletes.
 
 Role evaluation (`role_at` / `role_at_root` / `regions_for`):
 
@@ -690,13 +749,25 @@ FileSync engines each own one). Layout:
 
 - `move_to_trash`: moves a file/directory into trash atomically, validates
   relative paths (rejects traversal, absolute paths, `.bh_filesync`,
-  symlinks), updates `index.json` atomically.
+  symlinks), updates `index.json` atomically. A failed index save rolls the
+  move back and returns an error (source preserved, not silently lost). The
+  cross-device fallback streams via `SafeRoot::copy_file_atomic` and verifies
+  the copied tree/file byte-for-byte (recursively, in 64 KiB chunks) before
+  removing the source; on failure the source stays untouched and partial
+  destination is cleaned up.
 - `restore_entry_with_dest(id, dest?)`: restores to the original path or an
   explicit relative destination; returns `TrashRestoreError::DestinationExists`
-  if occupied.
+  if occupied; file-browser restore additionally requires write access on both
+  the original path and destination.
 - `purge_entry` / `empty` / `purge_expired`: permanently remove entries;
-  expiry uses `expiry_days` (`None`/0 = keep forever). Index parsing skips
+  expiry uses `expiry_days` (`None`/0 = keep forever); index updates persist
+  first so failures keep index and payload consistent. Index parsing skips
   invalid/unsafe entries; reads/writes go through `SafeRoot`.
+- All `TrashManager` instances for the same share root share one process-wide
+  index lock (`ROOT_LOCKS`), so File Browser, FileSync and Notes cannot lose
+  each other's updates. A corrupt/unparseable `index.json` is preserved by
+  copying it to `index.corrupt-<unix_ms>.json` (never overwriting an existing
+  backup) before treating the index as empty.
 
 ---
 
@@ -749,10 +820,13 @@ Implements `Display`, `std::error::Error`, and `From<io::Error>`.
 
 - Manifest: `name = "filesync"`, `http_prefix = /api/filesync`,
   `ui_prefix = /apps/filesync`, `show_in_nav = false`.
-- Subscribes to: `core.user.deleted`, `share.created`, `share.deleted`,
-  `grant_added`, `grant_revoked`.
-- Publishes: filesync file/stats events, `filesync.client_joined`, and
-  `security.known_client.pending/approved/rejected/revoked/updated`.
+- Subscribes to: `core.user.deleted`, `core.group.created`,
+  `core.group.deleted`, `core.group.member_added`,
+  `core.group.member_removed`, `share.created`, `share.deleted`, `grant_added`,
+  `grant_revoked`.
+- Publishes: filesync file/stats events (sync-applied `file_deleted` /
+  `file_renamed` include `share_id`), `filesync.client_joined`, and
+  `security.known_client.pending/approved/resync_approved/rejected/revoked/updated`.
 - Config: `mode` (`server`/`client`), `bind_addr` (server), client
   `shares[]` (`name`, `server_addr`, `local`, `share_id`, `adopt`),
   `exclude_patterns`, `exclude_regex`, `trash_expiry_days`,
@@ -764,12 +838,40 @@ Implements `Display`, `std::error::Error`, and `From<io::Error>`.
 - Client mode validates per-share bindings, starts one `Client` thread per
   share, caches the bound `share_id` back into `[[apps.filesync.shares]]`,
   and exposes adopt/retry/trash APIs.
-- TLS is mutual TLS 1.3 only; certificates are persisted under
-  `<config_dir>/filesync/`. Fingerprints are BLAKE3 hashes of certificate DER.
-- `POST /api/filesync/client-requests` lets any authenticated user register a
-  pending known-client record with `requested_user`; admin approval sets
-  `bound_user` (defaulting to `requested_user`), and `ShareBind` requires a
-  bound user with read access to the share.
+- TLS is mutual TLS 1.3 only; certificates and private keys are persisted
+  under `<config_dir>/filesync/` (`0600` files, `0700` dirs). Fingerprints are
+  BLAKE3 hashes of certificate DER. Protocol version is **12**; `FileData` and
+  `LargeFileStart` carry optional `base_hash` for stale-base conflict copies.
+  `base_hash == manifest` still checks on-disk divergence (unsynced local edit)
+  before treating a write as clean. Synced hashes persist in
+  `.bh_filesync/synced-hashes.json` with serialized snapshot+write updates.
+  Handshake/connect timeouts apply, pre-approval frames are limited to 16 KiB
+  wire / 64 KiB decompressed, and connections are capped at 32 per IP; clients
+  raise to full frame limits only after `Hello` is accepted.
+- Known clients: pending entries cap at 100 with 7-day expiry; records add
+  `last_sync_ms`, `resync_required`, and `resync_approved_ms`; legacy allowed
+  clients migrate `last_sync_ms = last_seen_ms` at load. Stale devices
+  (offline >90 days or flagged) are rejected with `ResyncRequired` until admin
+  `POST /api/filesync/known-clients/:fp/approve-resync` (one-shot, consumed by
+  successful initial sync). `POST /api/filesync/client-requests` lets any
+  authenticated user register/update a pending record within ownership rules.
+- Deletion ledger load errors suspend share sync (`sync_suspended` /
+  `ledger_error`; bind rejected, rescan 503, corrupt file preserved). A
+  missing/unopenable share root is an error/suspension; only a missing ledger
+  file under an existing root loads as empty. Held tripwire tombstones are
+  hidden from normal paths and preserved until resolved. Holds persist in
+  `<share>/.bh_filesync/holds.json` with serialized writes/restore at startup
+  (corrupt files backed up and reconciled from legacy held tombstones);
+  `live-delete` sliding-window holds count effective deleted manifest entries
+  (directories expand their subtree), include ledger-exchange deletes, absorb
+  deletes on any actively held path (stopping journal ack), and keep only
+  their currently held batch in `paths`/`count`. Resolution is delivered once
+  to the target device then expires. All server delete-commit paths publish
+  `filesync.file_deleted` with `share_id`/paths and revoke grants (normal
+  client delete emits no duplicate); server-rescan Confirm applies local
+  deletes (removing recreated files), broadcasts, and revokes grants. Watcher
+  overflow/watch failures trigger an immediate rescan; unknown-client discard
+  resolutions clear paths across restart.
 - Standalone `filesync-gui` has its own config
   (`<platform config dir>/bytehive-filesync/config.toml`), wizard, device
   approval flow, and dashboard; it does not read framework config.
@@ -780,10 +882,14 @@ Implements `Display`, `std::error::Error`, and `From<io::Error>`.
 
 - Manifest: `name = "filebrowser"`, `http_prefix = /api/filebrowser`,
   `ui_prefix = /apps/filebrowser`, `show_in_nav = true`, `nav_label = Files`.
+- Subscribes to: `core.user.created`, `core.user.deleted`,
+  `filesync.file_deleted`, `filesync.file_renamed`, `notes.deleted`,
+  `notes.renamed`.
 - Publishes: `security.share.created`, `security.share.revoked`,
   `share.created`, `share.deleted`, `grant_added`, `grant_revoked`,
   `filebrowser.upload`, `filebrowser.download`, `filebrowser.mkdir`,
-  `filebrowser.delete`, `filebrowser.rename`.
+  `filebrowser.delete`, `filebrowser.rename`, `filebrowser.write`,
+  `filebrowser.copy`, `filebrowser.restore`.
 - Config: only `max_upload_mb` (default 200) and `allow_delete` (default
   true). App-level `root` keys are ignored; the app serves framework
   `[[shares]]` exclusively.
@@ -795,14 +901,47 @@ Implements `Display`, `std::error::Error`, and `From<io::Error>`.
   editor write; admin/owner implicit editor; directory mutation refuses if a
   descendant is below editor). `/spaces`, `/spaces/:id/adopt`, `/spaces/:id`,
   `/space-grants`, `/principals`, `/spaces-defs` manage shares and grants.
+- File responses stream bodies and support single HTTP `Range` requests
+  (206/416 with `Accept-Ranges`); ZIPs are spooled to temp files and streamed,
+  and ZIP pre-scan applies ACL filtering before counting/statting so hidden
+  entries don't trigger limits or leak sizes. User content carries
+  `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`;
+  preview/thumb force `attachment` for HTML/XHTML/SVG/XML. Uploads reject
+  `.bh_filesync` names; overwrite is allowed only when `allow_delete` and
+  moves the old file to trash first (409 otherwise); rename uses
+  `RENAME_NOREPLACE` (409 on existing destination). Editor conflict inspection
+  streams files in 64 KiB chunks to hash/size/validate UTF-8 incrementally,
+  retaining `current_content` only when UTF-8 and ≤2 MiB; `/read` returns
+  `hash` + `is_binary` (`content: null` for non-UTF-8); `/write` requires a
+  matching `base_hash` for existing files (409 conflict codes with current
+  content/hash) and binary files are read-only. Per-(share, path) locks
+  serialize editor writes, upload overwrite, rename, delete/batch-delete, and
+  trash restore. Search filters ACL during traversal before the result limit.
+- Delete/share-prune revocation persistence failures return 500: files remain
+  trashed, links are fail-closed revoked in memory, grants stay unchanged on
+  ShareStore error; external-event link persistence failures are logged with
+  links left revoked.
 - Public links (`/api/filebrowser/share`, `/batch-share`, `/shares`,
   `DELETE /share`) are persisted in `<config_dir>/filebrowser_links.json`
-  (atomic, 0600, expired/legacy pruned, Argon2id password hashes never
-  returned). `/s/:token` serves a file or ACL-filtered directory ZIP after
-  re-checking the creator's current role; optional password and expiry.
+  (atomic, 0600, rollback on write failure, expired/legacy pruned, Argon2id
+  password hashes never returned). Links store stable `created_user_id`
+  (UUID / `label:<username>` / legacy fallback) with startup migration and
+  reconciliation; label links are revoked/invalidated once a real user with
+  that username exists/is created/is deleted (subscribes
+  `core.user.created` + `core.user.deleted`). Legacy mismatched `prefix`/`path`
+  are canonicalized on load when safe; list/access require read on both served
+  path and differing non-empty prefix (fail closed). `GET /shares` lists only
+  links the caller can manage, with `can_manage`; hidden links are omitted.
+  `/s/:token` streams a file (with ranges) or ACL-filtered streamed ZIP after
+  re-resolving the creator's current identity and role; password attempts are
+  rate-limited per token + client IP (5/15 min), hashing uses the shared slot
+  cap, and password POST accepts JSON or
+  `application/x-www-form-urlencoded`. Links are revoked on creator deletion,
+  moved on renames, and revoked on deletes from handlers and external
+  FileSync/Notes events; grants are moved/revoked likewise.
 - Deletions move to the per-share `TrashManager`; trash endpoints list,
-  restore, purge, and purge-expired; `[apps.filesync].trash_expiry_days` is
-  honored.
+  restore (writer required on original + destination), purge, and
+  purge-expired; `[apps.filesync].trash_expiry_days` is honored.
 - Full API reference: [`crates/filebrowser/README.md`](../crates/filebrowser/README.md).
 
 ### 5.3 NotesApp (`crates/notes`)
@@ -816,8 +955,19 @@ Implements `Display`, `std::error::Error`, and `From<io::Error>`.
 - UI: `GET /apps/notes` and `/apps/notes/*` serve embedded `notes.html`.
 - API: GET `/list?prefix=`, `/read?path=`, `/search?q=`; POST `/write`,
   `/mkdir`, `/rename`; DELETE `/delete?path=`. All require a signed-in user.
+- In share-backed mode, delete moves the note to the share trash (restorable
+  via File Browser; trash failure returns 500 and preserves the note) and
+  revokes grant prefixes under it; if grant revocation persistence fails, the
+  note is restored from trash (attempted), 500 is returned, and no event is
+  emitted.
+  Rename uses atomic `rename_noreplace` (collision → 409); if grant-prefix
+  rename persistence fails, the filesystem rename is rolled back, 500 is
+  returned, and no event is emitted. Local JSON mode deletes permanently (no
+  share root or trash). Query/path percent-decoding uses the shared core UTF-8
+  decoder.
 - Publishes `notes.created`, `notes.updated`, `notes.deleted`,
-  `notes.renamed` with `share_id`, `path`, `user` (local mode uses
+  `notes.renamed` with `share_id`, `path`, `share_path` (plus
+  `old_share_path`/`old_path` on renames), `user` (local mode uses
   `share_id = "local"`).
 - Registered at startup only when `[apps.notes]` exists.
 
@@ -840,7 +990,6 @@ sequenceDiagram
     participant Log as logging.rs
     participant Bus as MessageBus
     participant US as UserStore
-    participant Auth as Auth
     participant Shares as ShareStore
     participant Reg as AppRegistry
     participant Apps as Bundled apps
@@ -850,8 +999,7 @@ sequenceDiagram
     Main->>Log: init RUST_LOG + TeeLogger (stderr + server.log)
     Main->>Bus: new()
     Main->>Log: spawn_bus_logger + spawn_cleanup
-    Main->>US: new(users, groups, api_keys, http_token, config_path, raw)
-    Main->>Auth: new(http_token)
+    Main->>US: new(users, groups, api_keys, config_path, raw)
     Main->>Shares: from_config(cfg, config_path)
     Main->>Reg: new(bus, cfg, user_store, config_path, shares)
     Main->>Reg: define_app catalog (filesync, filebrowser, notes)
@@ -905,12 +1053,12 @@ sequenceDiagram
     participant App as App.handle_http
 
     Client->>Axum: HTTP request
-    alt Public route (/setup, /web/*, /api/auth/login, /api/auth/setup, /s/:token, static assets)
+    alt Public route (/setup, /api/auth/login, /api/auth/setup, /s/:token, static assets)
         Axum->>Handler: Handle without auth (or share_handler → registry)
     else Authenticated route (/api/auth/me*, /api/auth/logout, /api/*, /apps/*)
         Axum->>AuthMW: auth_middleware
         AuthMW->>AuthMW: needs_setup → 302 /setup
-        AuthMW->>AuthMW: resolve identity (cc_session, then Bearer/?token=)
+        AuthMW->>AuthMW: resolve identity (cc_session, then Bearer)
         AuthMW->>AuthMW: refresh session; inject x-bytehive-user/role
         alt no auth
             AuthMW-->>Client: 401 (or 302 /?redirect= for /apps/*)
@@ -935,10 +1083,12 @@ sequenceDiagram
     end
 ```
 
-`dispatch_to_registry` performs registry routing inside `spawn_blocking` and
-records timing/body-size log lines. Public share links (`/s/:token`) are
-rewritten to `/api/filebrowser/s/:token` and dispatched through the same
-registry path without an auth context.
+`dispatch_to_registry` performs registry routing inside `spawn_blocking`,
+reads the request body with a 512 MiB limit (body errors map to 413/400
+without invoking handlers), and records timing/body-size log lines with public
+share-link tokens redacted. Public share links (`/s/:token`) are rewritten to
+`/api/filebrowser/s/:token` and dispatched through the same registry path
+without an auth context.
 
 ---
 
@@ -956,8 +1106,8 @@ sequenceDiagram
     participant Bus as MessageBus
 
     Client->>TLS: TCP connect + mutual TLS 1.3 handshake (ECDSA P-384)
-    Client->>Server: Hello node_id, protocol_version 11 (credential ignored)
-    Server->>Server: Verify version 11; fingerprint = BLAKE3(client cert DER)
+    Client->>Server: Hello node_id, protocol_version 12 (credential ignored)
+    Server->>Server: Verify version 12; fingerprint = BLAKE3(client cert DER)
     Server->>KC: Lookup/upsert client status
     alt not allowed / no client record
         Server-->>Client: ApprovalPending (unknown) or Rejected(code)
@@ -986,18 +1136,55 @@ sequenceDiagram
     end
 ```
 
-- Protocol version **11** must match exactly.
+- Protocol version **12** must match exactly.
 - Fingerprints are **BLAKE3** hashes of the certificate DER (64 lowercase hex
   chars).
 - `KnownClients` is persisted as `[[filesync_known_clients]]` with statuses
-  `pending`/`allowed`/`rejected`, optional `bound_user` and `requested_user`.
+  `pending`/`allowed`/`rejected`, optional `bound_user` and `requested_user`,
+  plus `last_sync_ms`, `resync_required`, and `resync_approved_ms` (legacy
+  allowed clients migrate `last_sync_ms = last_seen_ms` at load). Pending
+  entries are capped (100) and expire after 7 days. Devices offline >90 days
+  (or flagged) are rejected with `ResyncRequired` until an admin approves
+  resync (one-shot, consumed by successful initial sync). Active rejected or
+  revoked clients are disconnected.
 - Approval requires a `bound_user` that has read access to the target share;
   approval defaults `bound_user` from `requested_user` when the approval body
-  omits it.
-- Per-share deletion ledgers (`deletion-ledger.json`), client action journals
-  (`action-journal.jsonl`), quarantine/adopt markers, and tripwire holds
-  protect against stale resurrection and large accidental/server-rescan
-  deletions.
+  omits it. Group membership changes refresh live access without reconnecting.
+- `FileData`/`LargeFileStart` carry optional `base_hash` (v12): stale-base
+  edits produce conflict copies; `base_hash == manifest` still checks on-disk
+  divergence (unsynced local edit) before deciding clean. The baseline is
+  persisted in `.bh_filesync/synced-hashes.json` with serialized writes.
+  Large-file transfers validate chunk geometry/size (1 TiB cap), free space,
+  and chunk ranges; handshake/connect timeouts apply, pre-approval frames are
+  capped (16 KiB wire / 64 KiB decompressed), and connections are capped at
+  32 per IP. Clients raise to full frame limits only after `Hello` is
+  accepted.
+- Deletion ledgers (`deletion-ledger.json`) load errors suspend share sync
+  (`sync_suspended`/`ledger_error`; bind rejected, rescan 503, corrupt file
+  preserved). Missing/unopenable share roots are errors/suspension; only a
+  missing ledger file under an existing root loads empty. Future stamps are
+  clamped, held tombstones are hidden and preserved, and holds persist in
+  `<share>/.bh_filesync/holds.json` (serialized writes, restored at startup,
+  server-generated hold IDs, corrupt files backed up and reconciled from
+  legacy held tombstones). `live-delete` windows count effective deleted
+  manifest entries (directories expand subtree), include ledger-exchange
+  deletes, prune expired entries globally, absorb deletes on any actively held
+  path (stopping journal ack), and keep only the currently held batch in
+  `paths`/`count`; ledger merges absorb newer deletes for Held paths.
+  Resolutions are delivered once to the target device then expire; unknown
+  client discard resolutions clear paths across restart. Client action
+  journals (`action-journal.jsonl`), quarantine/adopt markers, and tripwire
+  holds protect against stale resurrection and large accidental/server-rescan
+  deletions. The watcher triggers an immediate rescan on inotify overflow or
+  watch failure. Identity private keys/dirs are `0600`/`0700`.
+- All server delete-commit paths (client delete, hold Confirm for
+  server-rescan/inbound-ledger/live-delete, converged tombstone-wins, local
+  watcher) publish `filesync.file_deleted` with `share_id`/paths and revoke
+  grants (normal client delete emits no duplicate); server-rescan Confirm also
+  applies local deletes so recreated files are removed. Sync-applied renames
+  move grants and publish `filesync.file_renamed` with `share_id` for File
+  Browser public-link/ACL maintenance.
+- Full detail: [`crates/filesync/README.md`](../crates/filesync/README.md).
 
 ### Device approval from the standalone GUI
 
@@ -1060,15 +1247,18 @@ sequenceDiagram
 | Framework / ops | `core.framework.config_updated`, `core.onboarding.completed`, `core.spaces.updated`, `core.settings.updated` |
 | Apps | `core.app.started`, `core.app.stopped`, `core.app.restarted`, `core.app.failed`, `core.app.config_updated`, `core.app.config_removed` |
 | Users & groups | `core.user.created`, `core.user.updated`, `core.user.deleted`, `core.group.created`, `core.group.deleted`, `core.group.member_added`, `core.group.member_removed` |
-| Security | `security.apikey.created`, `security.apikey.revoked`, `security.known_client.pending/approved/rejected/revoked/updated`, `security.share.created`, `security.share.revoked` |
+| Security | `security.apikey.created`, `security.apikey.revoked`, `security.known_client.pending/approved/resync_approved/rejected/revoked/updated`, `security.share.created`, `security.share.revoked` |
 | Shares / grants | `share.created`, `share.deleted`, `grant_added`, `grant_revoked` |
-| File Browser | `filebrowser.upload`, `filebrowser.download`, `filebrowser.mkdir`, `filebrowser.delete`, `filebrowser.rename` |
+| File Browser | `filebrowser.upload`, `filebrowser.download`, `filebrowser.mkdir`, `filebrowser.delete`, `filebrowser.rename`, `filebrowser.write`, `filebrowser.copy`, `filebrowser.restore` |
 | FileSync | `filesync.file_changed`, `filesync.file_deleted`, `filesync.file_renamed`, `filesync.conflict_copy`, `filesync.permission_denied`, `filesync.local_only`, `filesync.sync_complete`, `filesync.sync_stats`, `filesync.incremental_stats`, `filesync.root_stats`, `filesync.client_joined` |
 | Notes | `notes.created`, `notes.updated`, `notes.deleted`, `notes.renamed` |
 
-Every audited core mutation emits its bus event and a matching `audit`-target
-server-log line (with actor). Credentials, raw tokens, passwords and API keys
-are never placed in event payloads.
+Every audited core mutation emits its bus event and a matching `audit`-
+target server-log line (with actor). Credentials, raw tokens, passwords and
+API keys are never placed in event payloads. Dispatch log lines redact public
+share-link tokens in `/api/filebrowser/s/<token>` paths. Every server
+delete-commit path publishes `filesync.file_deleted` with `share_id`/paths and
+revokes grants; normal client delete emits no duplicate event.
 
 ### Web UI events & logs
 
@@ -1113,9 +1303,8 @@ are never placed in event payloads.
 |-------|--------|---------|-------------|
 | `/` | GET | `portal_handler` | Main SPA (`app.html`); redirects to `/setup` if no users exist |
 | `/setup` | GET | `setup_page_handler` | Standalone first-run password page (`setup.html`); redirects to `/` after setup |
-| `/api/auth/login` | POST | `login_handler` | Body `{username,password}`; creates session cookie |
+| `/api/auth/login` | POST | `login_handler` | Body `{username,password}`; rate-limited, creates session cookie |
 | `/api/auth/setup` | POST | `setup_api_handler` | Body `{password}`; only when no users exist |
-| `/web/*path` | GET | `static_handler` | Static files from `web_root` (404 if unset) |
 | `/s/:token` | GET, POST | `share_handler` | Public share link; forwarded to File Browser `/api/filebrowser/s/:token` |
 | `/bytehive-icon.svg`, `/bytehive-logo-full.svg` | GET | asset handlers | Embedded SVG branding |
 | `/bytehive_icon_32x32.png`, `/bytehive_icon_64x64.png` | GET | asset handlers | Embedded PNG icons |
@@ -1123,7 +1312,7 @@ are never placed in event payloads.
 
 ### Authenticated routes
 
-Session cookie `cc_session`, Bearer API key/token, or `?token=` query param.
+Session cookie `cc_session` or `Authorization: Bearer <api-key>` (no query-string credentials).
 
 | Route | Method | Handler | Description |
 |-------|--------|---------|-------------|
@@ -1152,8 +1341,8 @@ Session cookie `cc_session`, Bearer API key/token, or `?token=` query param.
 | `/api/core/onboarding` | GET | `{completed}` (explicit `[onboarding] completed`, else legacy non-empty `[apps]`) |
 | `/api/core/onboarding/complete` | POST | Persist `[onboarding] completed = true` |
 | `/api/core/config/export` | GET | Export TOML: users (with password hashes), groups, API keys (raw `key` omitted), shares/grants/spaces |
-| `/api/core/framework/config` | GET | Framework settings (`http_token_set` boolean, not token) |
-| `/api/core/framework/config` | PUT | Save `[framework]` (`http_addr`, `web_root`, `log_level`, optional `http_token`; restart to apply) |
+| `/api/core/framework/config` | GET | Framework settings `{config:{http_addr, log_level}}` |
+| `/api/core/framework/config` | PUT | Save `[framework]` (`http_addr`, `log_level`; restart to apply) |
 | `/api/core/events` | GET | SSE stream of all bus messages |
 | `/api/core/logs/events` | GET | Query persisted bus events |
 | `/api/core/logs/server` | GET | Query persisted server log lines |
@@ -1164,7 +1353,7 @@ Session cookie `cc_session`, Bearer API key/token, or `?token=` query param.
 | `/api/core/shares/:id` | DELETE | Delete share by id or name (files kept; marker/grants removed) |
 | `/api/core/shares/:id/folders` | GET | List nested folders in a share (safe, max depth 16 / 500 entries) |
 | `/api/core/users` | GET, POST | List users / create user (`password`, optional `display_name`, `groups` default `["user"]`) |
-| `/api/core/users/:username` | PUT, DELETE | Update (`display_name?`,`password?`) / delete user (cascades grants, reassigns shares, clears known-client bindings) |
+| `/api/core/users/:username` | PUT, DELETE | Update (`display_name?`,`password?`) / delete user (cascades grants, revokes API keys/sessions, reassigns shares, clears known-client bindings; File Browser revokes public links via `core.user.deleted`) |
 | `/api/core/groups` | GET, POST | List / create groups |
 | `/api/core/groups/:name` | DELETE | Delete group (built-ins `admin`/`user` protected; cascades group grants) |
 | `/api/core/groups/:name/members/:username` | POST, DELETE | Add/remove member |
@@ -1177,8 +1366,8 @@ Session cookie `cc_session`, Bearer API key/token, or `?token=` query param.
 |--------|-----|-------|
 | `/api/filebrowser/*` | FileBrowserApp | Status/discovery, spaces/shares/grants, file ops, public links, trash — see `crates/filebrowser/README.md` |
 | `/api/filebrowser/s/:token` | FileBrowserApp | Public link target (reached via `/s/:token`) |
-| `/api/filesync/*` | FileSyncApp | Status, manifest, rescan, known-clients, client-requests, shares adopt/retry, trash, holds — see `crates/filesync/README.md` |
-| `/api/notes/*` | NotesApp | list/read/write/mkdir/rename/search/delete |
+| `/api/filesync/*` | FileSyncApp | Status (incl. `sync_suspended`/`ledger_error`), manifest, rescan, known-clients (incl. approve-resync), client-requests, shares adopt/retry, trash, holds — see `crates/filesync/README.md` |
+| `/api/notes/*` | NotesApp | list/read/write/mkdir/rename/search/delete (share-backed delete moves to trash and revokes grants; ACL persistence failure rolls back/restores with 500 and no event) |
 
 ---
 
@@ -1194,18 +1383,33 @@ Session cookie `cc_session`, Bearer API key/token, or `?token=` query param.
 
 - Built-in groups `admin` and `user` cannot be deleted.
 - Auth resolution: valid `cc_session` cookie session first, then
-  `Authorization: Bearer <token>` (or `?token=<token>`) evaluated by
-  `authenticate_credential`: session token → non-expired API key → static
-  `admin_token`. All credential comparisons are constant-time.
-- Passwords use Argon2id; legacy SHA-256 hashes are rejected on login.
-- Sessions have an **8-hour TTL** and refresh on each authenticated request.
+  `Authorization: Bearer <token>` evaluated by `authenticate_credential`:
+  session token → non-expired API key (no query-string credentials, no static
+  admin token). All credential comparisons are constant-time.
+- Passwords use Argon2id; legacy SHA-256 hashes are rejected on login. Login
+  usernames are validated (non-empty, ≤128 bytes, no control chars). Login
+  failures are throttled at a per-IP aggregate of 50 per 15 minutes (checked
+  first) plus 5 per 15 minutes per client IP + username (bounded 4096-key
+  limiter state, atomic pre-verify counting, 429 + `Retry-After`), and
+  process-wide Argon2 concurrency is capped at 2. Client IP comes from the
+  authoritative TCP peer; forwarding headers are trusted only from loopback or
+  `BYTEHIVE_TRUSTED_PROXIES` peers (XFF parsed right-to-left skipping trusted
+  proxies, X-Real-IP fallback; invalid values ignored).
+- Sessions have an **8-hour sliding idle lifetime** refreshed on each
+  authenticated request and a **7-day absolute lifetime** from login; cookie
+  `Max-Age` is the remaining absolute lifetime, while idle expiry still
+  applies server-side. Password changes and user deletion revoke the user's
+  sessions. User/group/API-key persistence failures return 500 and roll back
+  all in-memory state (including sessions).
 - **API keys** are admin-created only (`/api/core/apikeys`). The raw key is
-  shown once. A key acts as its `as_user` label: its groups are resolved from
-  that user label's *current* group memberships. It never implicitly grants
-  admin — bind it to a user in the `admin` group for full access. Optional
-  `expires_ms`.
-- Static `http_token` (if set) is accepted as an admin token; empty disables
-  it.
+  shown once and stored in plaintext in `config.toml` (owner-only `0600`). A
+  key acts as its `as_user` label: its groups are resolved from that user
+  label's *current* group memberships. It never implicitly grants admin — bind
+  it to a user in the `admin` group for full access. Optional `expires_ms`.
+  Keys are revoked when their user is deleted.
+- HTTP is same-origin only (no CORS); session cookies get `Secure`
+  automatically when a reverse proxy sends `X-Forwarded-Proto: https` or
+  `Forwarded: proto=https`.
 
 ### Share ACL (`[[shares]]` / `[[grants]]` / `[spaces]`)
 
@@ -1221,21 +1425,44 @@ Session cookie `cc_session`, Bearer API key/token, or `?token=` query param.
 - File Browser, FileSync (server-side per-connection `AccessView` and live
   `AccessChanged`/`AccessRevoked`) and Notes (share-backed mode) all enforce
   the same `ShareStore` roles.
-- Deleting a user removes their direct grants and reassigns their shares to
-  `admin`; deleting a group removes its grants; FileSync also clears
-  `bound_user` on clients bound to a deleted user.
+- Renames (File Browser, Notes, FileSync sync-applied) move grant prefixes;
+  deletes revoke grant prefixes under the deleted path.
+- Deleting a user removes their direct grants, revokes their API keys and
+  sessions, reassigns their shares to `admin`, clears FileSync `bound_user`
+  bindings, and causes File Browser to revoke their public links via
+  `core.user.deleted`; deleting a group removes its grants.
 
 ### Public share links
 
-- Created only by a caller with editor access at the target path (or link
-  owner/admin can revoke); target must be inside an existing `ShareDef`.
-- Optional password (Argon2id, never returned by the API) and optional expiry;
-  rate-limited 5 failed attempts / 15 minutes per token.
-- Persisted at `<config_dir>/filebrowser_links.json` (atomic, 0600, pruned of
-  expired/legacy links on load and every 5 minutes).
+- Created only by a caller with editor access at the target path; creator,
+  share owner, or admin can revoke (listing additionally requires current read
+  access). Target must be inside an existing `ShareDef`.
+- Optional password (Argon2id, never returned by the API; 5 failed attempts /
+  15 minutes per token + client IP; hashing shares the process-wide 2-slot
+  cap) and optional expiry.
+- Persisted at `<config_dir>/filebrowser_links.json` (atomic, 0600, write
+  failures roll back, pruned of expired/legacy links on load and every 5
+  minutes). Each link stores a stable `created_user_id` (UUID,
+  `label:<username>`, legacy fallback) with startup migration/reconciliation;
+  label links are revoked/invalidated once a real user with that username
+  exists/is created/is deleted (`core.user.created` + `core.user.deleted`).
+  Legacy mismatched `prefix`/`path` are canonicalized on load when safe, and
+  list/access require read access on both the served path and any differing
+  non-empty prefix (fail closed).
+- `GET /shares` lists only links the caller can manage (creator, share owner,
+  or admin with current read access), with `can_manage: true`; hidden links
+  are omitted.
 - `/s/<token>` accesses the target without framework authentication, but
-  re-checks the link creator's current role on the share before serving. File
-  downloads are read-only; directory downloads are ACL-filtered ZIPs.
+  re-resolves the creator's current identity/role on the share before serving.
+  File downloads are read-only streamed responses with single Range support;
+  directory ZIPs are streamed from temp files and ACL-filtered. User content
+  carries `nosniff` and `Content-Security-Policy: sandbox`. Password POST
+  accepts JSON or `application/x-www-form-urlencoded`.
+- Links move on renames and are revoked on deletes (handlers and
+  FileSync/Notes bus events) or creator deletion. Revocation persistence
+  failures after trash moves return 500 (files stay trashed, links fail-closed
+  revoked in memory, grants unchanged on ShareStore errors); external-event
+  persistence failures are logged fail-closed.
 
 ---
 

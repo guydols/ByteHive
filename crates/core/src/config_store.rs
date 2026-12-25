@@ -224,12 +224,15 @@ impl ConfigStore {
         // Keep the last known-good file (only overwrite `.bak` with valid TOML).
         self.save_backup_locked();
 
-        let perms = fs::metadata(&self.path).ok().map(|m| m.permissions());
-        write_atomic_file(&self.path, raw, perms)
+        write_atomic_file(&self.path, raw)
             .map_err(|e| CoreError::Config(format!("cannot write {:?}: {e}", self.path)))
     }
 
     fn save_backup_locked(&self) {
+        let bak = self.backup_path();
+        // Existing backups hold secrets too; never leave them group/world
+        // readable, even if this write ends up skipping a backup rewrite.
+        tighten_owner_only(&bak);
         let current = match fs::read_to_string(&self.path) {
             Ok(s) => s,
             Err(_) => return,
@@ -238,12 +241,12 @@ impl ConfigStore {
             // Never overwrite a good backup with a corrupt current file.
             return;
         }
-        let bak = self.backup_path();
-        if fs::read_to_string(&bak).ok().as_deref() == Some(current.as_str()) {
+        let same_content =
+            fs::read_to_string(&bak).ok().as_deref() == Some(current.as_str());
+        if same_content && backup_is_owner_only(&bak) {
             return;
         }
-        let perms = fs::metadata(&self.path).ok().map(|m| m.permissions());
-        if let Err(e) = write_atomic_file(&bak, &current, perms) {
+        if let Err(e) = write_atomic_file(&bak, &current) {
             log::warn!("config: cannot update backup {:?}: {e}", bak);
         }
     }
@@ -253,6 +256,47 @@ fn effective_parent(path: &Path) -> &Path {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
+    }
+}
+
+#[cfg(unix)]
+fn tighten_owner_only(path: &Path) {
+    use rustix::fs::{fchmod, fstat, open, FileType, Mode, OFlags};
+    let Ok(fd) = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return;
+    };
+    let Ok(st) = fstat(&fd) else {
+        return;
+    };
+    if !FileType::from_raw_mode(st.st_mode).is_file() {
+        return;
+    }
+    if st.st_mode & 0o077 != 0 {
+        let _ = fchmod(&fd, Mode::from_raw_mode(0o600));
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_owner_only(_path: &Path) {}
+
+/// True when `path` is a regular file with no group/other permission bits.
+fn backup_is_owner_only(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match fs::symlink_metadata(path) {
+            Ok(m) => m.file_type().is_file() && (m.permissions().mode() & 0o077 == 0),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
     }
 }
 
@@ -277,25 +321,31 @@ fn sync_dir(dir: &Path) {
 /// Write `content` to `target` via a unique temp file in the same directory:
 /// write + `fsync` + `rename` + directory `fsync`. On failure the temp file is
 /// removed and `target` is untouched.
-fn write_atomic_file(
-    target: &Path,
-    content: &str,
-    perms: Option<fs::Permissions>,
-) -> std::io::Result<()> {
+///
+/// The config holds password hashes and plaintext API keys, so both new and
+/// existing files are always written with owner-only mode `0600` (tightening
+/// any broader pre-existing permissions on main config and backups).
+fn write_atomic_file(target: &Path, content: &str) -> std::io::Result<()> {
     let parent = effective_parent(target);
     let tmp = tmp_sibling_path(target);
 
     let result = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
         file.write_all(content.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         file.sync_all()?;
         drop(file);
-        if let Some(p) = perms {
-            let _ = fs::set_permissions(&tmp, p);
-        }
         fs::rename(&tmp, target)?;
         sync_dir(parent);
         Ok(())
